@@ -1,0 +1,87 @@
+# Variants for person-blur-bench. Each [[variant]] changes one lever of [base]; keys use the
+# same names as a config file, for example `blur.scale = "quarter"`.
+
+[base]
+backend = "gpu"
+debug = "off"
+model_path = "assets/selfie_segmentation_landscape.onnx"
+
+[base.segmentation]
+long_side = 256
+every_n_frames = 1
+temporal_alpha = 0.6
+
+[base.blur]
+scale = "half"
+kernel = "gaussian"
+radius = 8
+passes = 1
+person_step = 0.25
+
+[base.edge]
+softening = true
+radius = 2
+
+[[variant]]
+name = "baseline"
+note = "GPU, mask 256, every frame, half-res Gaussian r8, 1 pass, softening on"
+
+[[variant]]
+name = "mask-192"
+note = "segmentation.long_side = 192"
+segmentation.long_side = 192
+
+[[variant]]
+name = "mask-128"
+note = "segmentation.long_side = 128"
+segmentation.long_side = 128
+
+[[variant]]
+name = "every-2nd"
+note = "segmentation.every_n_frames = 2"
+segmentation.every_n_frames = 2
+
+[[variant]]
+name = "every-3rd"
+note = "segmentation.every_n_frames = 3"
+segmentation.every_n_frames = 3
+
+[[variant]]
+name = "blur-full"
+note = "blur.scale = full"
+blur.scale = "full"
+
+[[variant]]
+name = "blur-quarter"
+note = "blur.scale = quarter"
+blur.scale = "quarter"
+
+[[variant]]
+name = "box-kernel"
+note = "blur.kernel = box"
+blur.kernel = "box"
+
+[[variant]]
+name = "radius-4"
+note = "blur.radius = 4"
+blur.radius = 4
+
+[[variant]]
+name = "radius-16"
+note = "blur.radius = 16"
+blur.radius = 16
+
+[[variant]]
+name = "two-passes"
+note = "blur.passes = 2"
+blur.passes = 2
+
+[[variant]]
+name = "no-softening"
+note = "edge.softening = false"
+edge.softening = false
+
+[[variant]]
+name = "cpu"
+note = "backend = cpu"
+backend = "cpu"

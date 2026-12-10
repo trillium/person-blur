@@ -1,0 +1,94 @@
+// Mask-aware separable blur; a port of person-blur/src/shaders/blur.wgsl. Each pass writes the
+// weighted colour sum to rgb and the summed weight to alpha, and the composite divides one by
+// the other. The target must not blend, so alpha stays a weight.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+// r: person mask, g: edge-softened mask.
+uniform texture2d mask_tex;
+// (1, 0) for a horizontal pass, (0, 1) for a vertical one.
+uniform float2 dir;
+// One texel of the blur-resolution output in normalised coordinates.
+uniform float2 texel;
+uniform int radius;
+// Sampling step on person pixels as a fraction of the background step.
+uniform float person_step;
+// Tap k weighs weight_mul * exp(-k * k * exp_scale); a box kernel has exp_scale 0.
+uniform float weight_mul;
+uniform float exp_scale;
+
+sampler_state linear_clamp {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = v_in.uv;
+	return vert_out;
+}
+
+float step_at(float2 uv)
+{
+	float m = mask_tex.SampleLevel(linear_clamp, uv, 0.0).r;
+	return 1.0 + (person_step - 1.0) * m;
+}
+
+float tap_weight(int k)
+{
+	return weight_mul * exp(-float(k * k) * exp_scale);
+}
+
+// First pass: reads the frame and weights every tap by (1 - mask) at the tap.
+float4 PSFirst(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 offset = dir * texel * step_at(uv);
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	for (int k = -radius; k <= radius; k++) {
+		float2 suv = uv + offset * float(k);
+		float3 c = image.SampleLevel(linear_clamp, suv, 0.0).rgb;
+		float m = mask_tex.SampleLevel(linear_clamp, suv, 0.0).r;
+		float w = tap_weight(k) * (1.0 - m);
+		acc += float4(c * w, w);
+	}
+	return acc;
+}
+
+// Later passes: the taps already carry their weights, so only the kernel applies.
+float4 PSAccum(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 offset = dir * texel * step_at(uv);
+	float4 acc = float4(0.0, 0.0, 0.0, 0.0);
+	for (int k = -radius; k <= radius; k++) {
+		acc += tap_weight(k) * image.SampleLevel(linear_clamp, uv + offset * float(k), 0.0);
+	}
+	return acc;
+}
+
+technique First
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSFirst(v_in);
+	}
+}
+
+technique Accum
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSAccum(v_in);
+	}
+}

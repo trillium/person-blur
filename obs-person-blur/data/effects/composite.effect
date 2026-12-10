@@ -1,0 +1,62 @@
+// Blend the renormalised blur with the sharp frame using the mask as the weight; a port of
+// person-blur/src/shaders/composite.wgsl, with the overlay and mask debug views.
+
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d blur_tex;
+uniform texture2d mask_tex;
+// rgb: debug overlay tint, a: its strength on a full-person pixel.
+uniform float4 tint;
+uniform int softening;
+// 0 off, 1 overlay, 2 mask.
+uniform int debug_view;
+uniform float epsilon;
+
+sampler_state linear_clamp {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = v_in.uv;
+	return vert_out;
+}
+
+float4 PSComposite(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 sharp = image.SampleLevel(linear_clamp, uv, 0.0);
+	float2 mm = mask_tex.SampleLevel(linear_clamp, uv, 0.0).rg;
+	if (debug_view == 2) {
+		return float4(mm.r, mm.r, mm.r, 1.0);
+	}
+	float4 acc = blur_tex.SampleLevel(linear_clamp, uv, 0.0);
+	float3 blurred = (acc.rgb + epsilon * sharp.rgb) / (acc.a + epsilon);
+	float w = mm.r;
+	if (softening != 0) {
+		w = mm.r * mm.g;
+	}
+	float3 result = lerp(blurred, sharp.rgb, w);
+	if (debug_view == 1) {
+		result = lerp(result, tint.rgb, tint.a * mm.r);
+	}
+	return float4(clamp(result, 0.0, 1.0), sharp.a);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSComposite(v_in);
+	}
+}

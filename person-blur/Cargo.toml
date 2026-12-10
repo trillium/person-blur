@@ -1,0 +1,50 @@
+[package]
+name = "person-blur"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+description = "Person-aware background blur: keep the speaker sharp, blur the rest, on wgpu or the CPU."
+publish = false
+
+[features]
+default = ["wgpu-backend"]
+# The wgpu compute backend. The OBS plugin builds without it: OBS draws with its own renderer.
+wgpu-backend = ["dep:wgpu", "dep:pollster", "dep:bytemuck", "dep:half"]
+
+[[bin]]
+name = "person-blur-demo"
+path = "src/bin/person-blur-demo.rs"
+required-features = ["wgpu-backend"]
+
+[[bin]]
+name = "person-blur-bench"
+path = "src/bin/person-blur-bench.rs"
+required-features = ["wgpu-backend"]
+
+[[test]]
+name = "backend_parity"
+required-features = ["wgpu-backend"]
+
+[[test]]
+name = "gpu_input"
+required-features = ["wgpu-backend"]
+
+[dependencies]
+anyhow = "1"
+bytemuck = { version = "1", features = ["derive"], optional = true }
+half = { version = "2", optional = true }
+libc = "0.2"
+pollster = { version = "1", optional = true }
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tract-onnx = "0.23"
+wgpu = { version = "31", optional = true }
+
+[profile.release]
+debug = false
+
+[workspace]
+members = ["capi"]

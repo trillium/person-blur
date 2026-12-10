@@ -1,0 +1,239 @@
+//! Person-aware background blur: keep the speaker sharp and blur everything else.
+//!
+//! Per frame: a small public segmentation model gives a soft person mask at low resolution;
+//! the mask is smoothed over time and blurred once for edge softening; a separable blur
+//! weights every tap by `1 - mask` and shrinks its step on the person; the composite divides
+//! by the accumulated weight and blends with the sharp frame using the mask. The blur and
+//! composite run as wgpu compute shaders or on the CPU with the same maths.
+//!
+//! ```no_run
+//! use person_blur::{Blur, Config, Frame};
+//! let mut blur = Blur::new(Config::default())?;
+//! let frame = Frame::new(1280, 720, vec![0; 1280 * 720 * 4])?;
+//! let out: Frame = blur.process(&frame)?;
+//! # anyhow::Ok(())
+//! ```
+
+pub mod config;
+pub mod cpu;
+pub mod frame;
+#[cfg(feature = "wgpu-backend")]
+pub mod gpu;
+pub mod mask;
+pub mod segment;
+pub mod video;
+
+use std::time::Instant;
+
+use anyhow::{bail, Result};
+
+pub use config::{Backend, Config, DebugView};
+pub use frame::Frame;
+pub use mask::Mask;
+pub use segment::{SelfieSegmenter, Segmenter};
+
+use cpu::CpuRenderer;
+#[cfg(feature = "wgpu-backend")]
+use gpu::{GpuContext, GpuRenderer};
+
+enum Renderer {
+    Cpu(CpuRenderer),
+    #[cfg(feature = "wgpu-backend")]
+    Gpu(Box<GpuRenderer>),
+}
+
+#[cfg(feature = "wgpu-backend")]
+type Fill<'a> = Box<dyn FnOnce(&GpuContext, &wgpu::Texture) + 'a>;
+
+enum Input<'a> {
+    Memory(&'a Frame),
+    #[cfg(feature = "wgpu-backend")]
+    Texture { width: u32, height: u32, fill: Fill<'a> },
+}
+
+/// Timings of the last processed frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameStats {
+    /// The model ran on this frame rather than reusing the previous mask.
+    pub segmented: bool,
+    /// Writing the frame into its GPU texture, in milliseconds; 0 on the CPU backend.
+    pub upload_ms: f64,
+    /// Downscale, readback and model inference; 0 when the previous mask was reused.
+    pub segment_ms: f64,
+    /// Temporal smoothing and the edge-softening mask blur.
+    pub mask_ms: f64,
+    /// Blur and composite, waiting for the GPU to finish.
+    pub render_ms: f64,
+    /// GPU execution time of blur and composite from timestamp queries, when available.
+    pub gpu_ms: Option<f64>,
+}
+
+pub struct Blur {
+    config: Config,
+    segmenter: Box<dyn Segmenter>,
+    smoother: mask::MaskSmoother,
+    latest: Option<Mask>,
+    smoothed: Option<Mask>,
+    frame_index: u64,
+    renderer: Renderer,
+    stats: FrameStats,
+}
+
+impl Blur {
+    /// Loads the segmentation model named in the config and sets up the chosen backend.
+    pub fn new(config: Config) -> Result<Blur> {
+        let segmenter = SelfieSegmenter::load(&config.model_path)?;
+        Blur::with_segmenter(config, Box::new(segmenter))
+    }
+
+    /// Uses any [`Segmenter`], for example a fixed mask in tests.
+    pub fn with_segmenter(config: Config, segmenter: Box<dyn Segmenter>) -> Result<Blur> {
+        config.validate()?;
+        let renderer = match config.backend {
+            Backend::Cpu => Renderer::Cpu(CpuRenderer::new(&config)),
+            #[cfg(feature = "wgpu-backend")]
+            Backend::Gpu => Renderer::Gpu(Box::new(GpuRenderer::new(&config, GpuContext::new()?)?)),
+            #[cfg(not(feature = "wgpu-backend"))]
+            Backend::Gpu => bail!("this build has no wgpu backend; use backend = \"cpu\""),
+        };
+        Ok(Blur {
+            smoother: mask::MaskSmoother::new(config.segmentation.temporal_alpha),
+            config,
+            segmenter,
+            latest: None,
+            smoothed: None,
+            frame_index: 0,
+            renderer,
+            stats: FrameStats::default(),
+        })
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    /// Processes one frame and returns the result on the CPU.
+    pub fn process(&mut self, frame: &Frame) -> Result<Frame> {
+        Ok(self.run(Input::Memory(frame), true)?.expect("read back was requested"))
+    }
+
+    /// Processes one frame and leaves the result on the GPU (see [`Blur::output_texture`]);
+    /// the CPU backend returns it as usual. This is the path a display or virtual camera
+    /// takes, and the one the measurement harness times.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn process_resident(&mut self, frame: &Frame) -> Result<Option<Frame>> {
+        self.run(Input::Memory(frame), false)
+    }
+
+    /// Processes a frame that is already on the GPU, such as a camera texture, without a
+    /// trip through memory. `fill` receives the device and queue and the `width` x `height`
+    /// `Rgba8Unorm` frame texture, and must submit a copy or render pass that writes the frame
+    /// into it. With `read_back` the result is returned; otherwise it stays in
+    /// [`Blur::output_texture`]. GPU backend only.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn process_texture<'a>(
+        &mut self,
+        width: u32,
+        height: u32,
+        fill: impl FnOnce(&GpuContext, &wgpu::Texture) + 'a,
+        read_back: bool,
+    ) -> Result<Option<Frame>> {
+        if !matches!(self.renderer, Renderer::Gpu(_)) {
+            bail!("the CPU backend takes frames from memory; use Blur::process");
+        }
+        self.run(Input::Texture { width, height, fill: Box::new(fill) }, read_back)
+    }
+
+    /// The GPU device and queue, so a capture path can create textures on it.
+    #[cfg(feature = "wgpu-backend")]
+    pub fn gpu(&self) -> Option<&GpuContext> {
+        match &self.renderer {
+            Renderer::Gpu(g) => Some(g.context()),
+            Renderer::Cpu(_) => None,
+        }
+    }
+
+    #[cfg(feature = "wgpu-backend")]
+    pub fn output_texture(&self) -> Option<&wgpu::Texture> {
+        match &self.renderer {
+            Renderer::Gpu(g) => g.output_texture(),
+            Renderer::Cpu(_) => None,
+        }
+    }
+
+    /// The temporally smoothed mask used for the last frame, at model resolution.
+    pub fn current_mask(&self) -> Option<&Mask> {
+        self.smoothed.as_ref()
+    }
+
+    pub fn last_stats(&self) -> FrameStats {
+        self.stats
+    }
+
+    #[cfg_attr(not(feature = "wgpu-backend"), allow(unused_variables))]
+    fn run(&mut self, input: Input<'_>, read_back: bool) -> Result<Option<Frame>> {
+        let (width, height, memory) = match &input {
+            Input::Memory(f) => (f.width, f.height, Some(*f)),
+            #[cfg(feature = "wgpu-backend")]
+            Input::Texture { width, height, .. } => (*width, *height, None),
+        };
+        let (sw, sh) = segment::segmentation_size(width, height, self.config.segmentation.long_side);
+        let size = (sw as u32, sh as u32);
+        let segment_now = self.latest.is_none()
+            || self.frame_index.is_multiple_of(self.config.segmentation.every_n_frames as u64)
+            || self.latest.as_ref().is_some_and(|m| (m.width, m.height) != (sw, sh));
+        let mut stats = FrameStats { segmented: segment_now, ..Default::default() };
+
+        let t = Instant::now();
+        #[cfg(feature = "wgpu-backend")]
+        if let Renderer::Gpu(g) = &mut self.renderer {
+            match input {
+                Input::Memory(frame) => g.upload(frame, size, size),
+                Input::Texture { fill, .. } => g.fill_frame((width, height), size, size, fill),
+            }
+        }
+        stats.upload_ms = ms(t);
+        if segment_now {
+            let t = Instant::now();
+            let rgb = match &mut self.renderer {
+                #[cfg(feature = "wgpu-backend")]
+                Renderer::Gpu(g) => g.segmentation_input()?,
+                Renderer::Cpu(_) => segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh),
+            };
+            self.latest = Some(self.segmenter.segment(&rgb, sw, sh)?);
+            stats.segment_ms = ms(t);
+        }
+
+        let t = Instant::now();
+        let smoothed = self.smoother.update(self.latest.as_ref().expect("segmented above")).clone();
+        let soft = if self.config.edge.softening {
+            mask::blur_mask(&smoothed, self.config.edge.radius)
+        } else {
+            smoothed.clone()
+        };
+        stats.mask_ms = ms(t);
+
+        let t = Instant::now();
+        let out = match &mut self.renderer {
+            Renderer::Cpu(c) => Some(c.render(memory.expect(CPU_INPUT), &smoothed, &soft)),
+            #[cfg(feature = "wgpu-backend")]
+            Renderer::Gpu(g) => {
+                let out = g.render(&smoothed, &soft, read_back)?;
+                stats.gpu_ms = g.last_gpu_ms();
+                out
+            }
+        };
+        stats.render_ms = ms(t);
+
+        self.smoothed = Some(smoothed);
+        self.frame_index += 1;
+        self.stats = stats;
+        Ok(out)
+    }
+}
+
+const CPU_INPUT: &str = "process_texture refuses the CPU backend";
+
+fn ms(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}

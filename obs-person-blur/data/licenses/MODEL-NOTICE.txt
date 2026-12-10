@@ -1,0 +1,17 @@
+Person Blur ships a segmentation model it does not own.
+
+Model:    MediaPipe Selfie Segmentation, landscape variant
+Authors:  Google LLC (MediaPipe)
+License:  Apache License, Version 2.0 (full text in APACHE-2.0.txt beside this file)
+Obtained: ONNX export published as onnx-community/mediapipe_selfie_segmentation_landscape
+          https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape
+Original: https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter
+
+The model file is unmodified. It is downloaded by scripts/fetch-assets.sh when the plugin is
+built and is not stored in the source repository.
+
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
+in compliance with the License. Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. See the License for the specific language
+governing permissions and limitations under the License.
