@@ -63,6 +63,67 @@ other program on the machine, so the harness idles for `--idle-seconds` (default
 run and reports the difference. It runs at user-interactive QoS, the class Apple gives to work
 that refreshes what the user sees.
 
+Each run also reports the instructions and cycles the process retired per timed frame, and how
+far its footprint grew after the clip was decoded (macOS, from `proc_pid_rusage` flavor
+`rusage_info_v6`), and, unless `--no-quality` is given, how far it is from a reference run of
+the same clip: the mean difference of the masks in the outline band over every frame, and of
+the output at the `--snapshots` frames, against mask 256 with the model on every frame and
+library defaults for everything else. `--metrics` prints the median of each reading over the
+repeats as `METRIC name=value` lines instead of the table.
+
+## Tuning kit for pi-autoresearch
+
+`tuning/` holds what a [pi-autoresearch](https://github.com/davebcn87/pi-autoresearch) loop
+needs; the kit does not install it or run it. The extension keeps `.auto/` out of git, so the
+config being tuned lives in the tracked `tuning/candidate.toml`, and the scripts are copied in:
+
+```sh
+scripts/fetch-assets.sh && cargo build --release
+mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
+.auto/checks.sh --record      # once, on the untouched branch: reference stills for the output check
+.auto/measure.sh              # prints the METRIC lines of one measurement, about 90 seconds
+```
+
+- `measure.sh` plays the clip to `tuning/candidate.toml` three times (`REPEAT`) and prints the
+  medians: `instructions_m_per_frame`, `cycles_m_per_frame`, `cpu_ms_per_frame`, `cpu_mw`,
+  `frame_p50_ms`, `frame_p99_ms`, `segment_ms`, `gpu_ms`, `mask_flicker_pct`, `mem_growth_mb`,
+  `mem_steady_growth_mb`, and the quality readings `quality_mask_diff_pct`,
+  `quality_output_diff_pct` and `quality_loss`, their sum plus 0.01, because pi-autoresearch
+  discards an objective of 0 as invalid.
+- `checks.sh` runs the tests, clippy, and compares two stills rendered on the CPU backend with
+  the recorded ones (at most 2 levels, mean 0.1), so a code change cannot alter the output.
+- `prompt.md` is the session document: goal, readings and their roles, files in scope, off limits.
+
+The quality reading compares against a reference rendered by the code being measured, so it
+tells a settings change from the reference but not a code change that alters both; the
+recorded stills in `checks.sh` cover that.
+
+### Noise
+
+Ten runs of `measure.sh` (three repeats each, 600 frames, GPU backend, mask 256, every frame)
+on an M1 Ultra with other work running on the Mac, as the loop would see it:
+
+| Reading | Mean | Spread (max - min, as % of mean) |
+|---|---:|---:|
+| `instructions_m_per_frame` | 56.76 | 0.16% |
+| `gpu_ms` | 0.167 | 4.2% |
+| `cycles_m_per_frame` | 15.44 | 8.6% |
+| `mem_growth_mb` | 56.4 | 10.6% |
+| `cpu_ms_per_frame` | 8.00 | 39% |
+| `segment_ms` | 5.95 | 41% |
+| `frame_p50_ms` | 8.78 | 46% |
+| `frame_p99_ms` | 13.05 | 47% |
+| `cpu_mw` | 334 | 60% |
+
+`mask_flicker_pct` (4.97) and the quality readings (0.000, so `quality_loss` 0.010) were
+identical in all ten runs. `mem_steady_growth_mb` ranged from -18.8 to -8.0 MiB: the footprint
+falls during the timed frames on unchanged code, so only a rise above that is growth.
+
+So instructions per frame is the one reading steady enough to be the primary metric, and
+**`min_delta_percent` should be 0.5**, about three times its spread. Time and energy readings
+move by tens of percent between identical runs and belong in the loop only as guards. Measure
+again on the Mac that will run the loop, since the spread depends on what else it is doing.
+
 ## Library
 
 ```rust
@@ -132,6 +193,6 @@ at most 0.07.
 
 ```sh
 cargo test --release                          # unit tests and GPU/CPU parity (needs a GPU)
-cargo test --release -- --include-ignored     # also runs the model on the clip (needs assets/)
+cargo test --release -- --include-ignored     # also runs the model on the clip and the bench's METRIC output (needs assets/)
 cargo clippy --all-targets -- -D warnings
 ```

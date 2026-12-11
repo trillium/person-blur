@@ -20,7 +20,9 @@ pub mod frame;
 #[cfg(feature = "wgpu-backend")]
 pub mod gpu;
 pub mod mask;
+pub mod quality;
 pub mod segment;
+pub mod usage;
 pub mod video;
 
 use std::time::Instant;
