@@ -27,6 +27,10 @@ name = "backend_parity"
 required-features = ["wgpu-backend"]
 
 [[test]]
+name = "bench_metrics"
+required-features = ["wgpu-backend"]
+
+[[test]]
 name = "gpu_input"
 required-features = ["wgpu-backend"]
 

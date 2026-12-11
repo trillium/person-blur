@@ -1,0 +1,30 @@
+# The one config pi-autoresearch edits. It sits in a tracked file because the extension keeps
+# .auto/ out of git: a kept change is committed with this file, a discarded one is reverted.
+# Same shape as variants.toml; measure.sh plays the clip to the single variant below.
+# Quality is read against a reference at mask 256 with the model on every frame, so the
+# shipped values below read as zero loss.
+
+[base]
+backend = "gpu"
+debug = "off"
+model_path = "assets/selfie_segmentation_landscape.onnx"
+
+[base.segmentation]
+long_side = 256
+every_n_frames = 1
+temporal_alpha = 0.6
+
+[base.blur]
+scale = "half"
+kernel = "gaussian"
+radius = 8
+passes = 1
+person_step = 0.25
+
+[base.edge]
+softening = true
+radius = 2
+
+[[variant]]
+name = "candidate"
+note = "values under [base]"

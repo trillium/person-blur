@@ -12,6 +12,13 @@
 //! System readings include everything else running on the machine, so each run is preceded
 //! by an idle window of the same harness and reported as the difference from it. The clip is
 //! decoded into memory first so no decoder runs during measurement.
+//!
+//! Beyond those, every run reports the instructions and cycles retired per timed frame and
+//! the memory the process grew by after decoding (macOS `rusage_info_v6`), and, unless
+//! `--no-quality` is given, how far its masks and sampled output frames are from a reference
+//! run of the same clip at mask 256 with the model on every frame. `--metrics` prints the
+//! median of each reading over the repeats as `METRIC name=value` lines, the format
+//! pi-autoresearch's measure script expects, instead of the table.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -21,8 +28,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use person_blur::config::{load_variants, Variant};
+use person_blur::config::{Config, SegmentationConfig};
 use person_blur::video::{self, Decoder};
-use person_blur::{Blur, Frame, Mask};
+use person_blur::{quality, usage, Blur, Frame, Mask};
 use serde::Serialize;
 
 struct Args {
@@ -36,6 +44,8 @@ struct Args {
     idle_seconds: f64,
     snapshots: Vec<usize>,
     only: Option<Vec<String>>,
+    quality: bool,
+    metrics: bool,
 }
 
 fn parse() -> Result<Args> {
@@ -50,6 +60,8 @@ fn parse() -> Result<Args> {
         idle_seconds: 5.0,
         snapshots: vec![150, 420],
         only: None,
+        quality: true,
+        metrics: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -64,6 +76,8 @@ fn parse() -> Result<Args> {
             "--power-sampler" => a.sampler = Some(PathBuf::from(value()?)),
             "--idle-seconds" => a.idle_seconds = value()?.parse()?,
             "--snapshots" => a.snapshots = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--no-quality" => a.quality = false,
+            "--metrics" => a.metrics = true,
             "--only" => a.only = Some(value()?.split(',').map(str::to_owned).collect()),
             other => bail!("unknown argument {other}"),
         }
@@ -162,34 +176,6 @@ fn summarise_power(samples: &[PowerSample]) -> Option<Power> {
     })
 }
 
-/// CPU energy the kernel attributes to this process, in joules, from `proc_pid_rusage`.
-/// Unlike system power it leaves out other programs, and the sampler, which is a child.
-#[cfg(target_os = "macos")]
-fn cpu_energy_j() -> Option<f64> {
-    /// `struct rusage_info_v6` from the macOS SDK's <sys/resource.h>; the libc crate's
-    /// newest is v4, which has no energy counter that is filled on Apple silicon.
-    #[repr(C)]
-    struct RusageInfoV6 {
-        uuid: [u8; 16],
-        /// `ri_user_time` through `ri_pcycles`.
-        before: [u64; 40],
-        energy_nj: u64,
-        /// `ri_penergy_nj` through `ri_reserved[9]`.
-        after: [u64; 15],
-    }
-    const _: () = assert!(std::mem::size_of::<RusageInfoV6>() == 464);
-    const RUSAGE_INFO_V6: libc::c_int = 6;
-    let mut info: RusageInfoV6 = unsafe { std::mem::zeroed() };
-    // SAFETY: the kernel writes at most size_of::<RusageInfoV6>() bytes for flavor 6.
-    let rc = unsafe { libc::proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V6, (&mut info as *mut RusageInfoV6).cast()) };
-    (rc == 0).then(|| info.energy_nj as f64 / 1e9)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn cpu_energy_j() -> Option<f64> {
-    None
-}
-
 /// User plus system CPU time of this process, in seconds. Child processes such as the
 /// sampler are not included.
 fn cpu_seconds() -> f64 {
@@ -200,7 +186,7 @@ fn cpu_seconds() -> f64 {
     tv(usage.ru_utime) + tv(usage.ru_stime)
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 struct RunResult {
     variant: String,
     note: String,
@@ -225,50 +211,94 @@ struct RunResult {
     idle: Option<Power>,
     power: Option<Power>,
     mask_flicker_pct: f64,
+    /// Instructions and cycles retired by the whole process per timed frame, in millions;
+    /// macOS only. Includes the harness's own per-frame work, the same for every variant.
+    instructions_m_per_frame: Option<f64>,
+    cycles_m_per_frame: Option<f64>,
+    /// Footprint growth from just after decoding, before any reference render or model load,
+    /// to the end of this run with its pipeline alive, in MiB, less what the harness holds
+    /// (reference masks and frames, timings, snapshots).
+    mem_growth_mb: Option<f64>,
+    /// The same, from the end of the warm-up: growth while frames flow, which a leak shows in.
+    mem_steady_growth_mb: Option<f64>,
+    /// Against the reference run; absent with `--no-quality`.
+    quality: Option<Quality>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+struct Quality {
+    /// Mean outline-band difference of the masks over every frame, percent of the 0..1 range.
+    mask_diff_pct: f64,
+    /// Mean difference of the sampled output frames, percent of full range; absent without snapshots.
+    output_diff_pct: Option<f64>,
+}
+
+/// The reference render the quality reading compares against: every frame's mask and the
+/// output at the snapshot frames.
+struct Reference {
+    masks: Vec<Mask>,
+    outputs: Vec<(usize, Frame)>,
+}
+
+impl Reference {
+    /// Memory the harness itself holds for it, which the memory-growth reading leaves out.
+    fn bytes(&self) -> usize {
+        self.masks.iter().map(|m| m.data.len() * 4).sum::<usize>() + self.outputs.iter().map(|(_, f)| f.rgba.len()).sum::<usize>()
+    }
+}
+
+/// Mask 256, model on every frame, and the library's defaults for everything else, on the
+/// variant's backend and model so a backend difference is not counted as quality loss.
+fn reference_config(variant: &Config) -> Config {
+    Config {
+        backend: variant.backend,
+        model_path: variant.model_path.clone(),
+        segmentation: SegmentationConfig { long_side: 256, every_n_frames: 1, ..Default::default() },
+        ..Default::default()
+    }
+}
+
+fn reference_key(c: &Config) -> String {
+    format!("{:?}|{}", c.backend, c.model_path.display())
+}
+
+fn render_reference(config: &Config, frames: &[Frame], args: &Args) -> Result<Reference> {
+    let mut blur = Blur::new(config.clone()).context("reference run")?;
+    for f in frames.iter().take(args.warmup) {
+        blur.process_resident(f)?;
+    }
+    let mut masks = Vec::with_capacity(frames.len());
+    let mut outputs = Vec::new();
+    for (i, f) in frames.iter().enumerate() {
+        if args.snapshots.contains(&i) {
+            outputs.push((i, blur.process(f)?));
+        } else {
+            blur.process_resident(f)?;
+        }
+        masks.push(blur.current_mask().expect("a frame was processed").clone());
+    }
+    Ok(Reference { masks, outputs })
+}
+
+fn compare(reference: &Reference, mask_diff_pct: f64, snapshots: &[(usize, Frame)]) -> Quality {
+    let diffs: Vec<f64> = snapshots
+        .iter()
+        .filter_map(|(i, f)| reference.outputs.iter().find(|(j, _)| j == i).map(|(_, r)| quality::output_difference(r, f)))
+        .collect();
+    Quality {
+        mask_diff_pct,
+        output_diff_pct: (!diffs.is_empty()).then(|| diffs.iter().sum::<f64>() / diffs.len() as f64),
+    }
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
-/// Mean frame-to-frame change of the mask in the outline band, as a percentage of the
-/// full 0..1 range, measured on a common 256x144 grid so every mask size is compared alike.
-/// The speaker's own motion contributes too, equally for every variant on the same clip.
-fn mask_flicker(masks: &[Mask]) -> f64 {
-    let (gw, gh) = (256usize, 144usize);
-    let grid = |m: &Mask| -> Vec<f32> {
-        let mut out = Vec::with_capacity(gw * gh);
-        for y in 0..gh {
-            for x in 0..gw {
-                out.push(m.sample((x as f32 + 0.5) / gw as f32, (y as f32 + 0.5) / gh as f32));
-            }
-        }
-        out
-    };
-    let mut total = 0.0;
-    let mut count = 0;
-    let mut prev = grid(&masks[0]);
-    for m in &masks[1..] {
-        let cur = grid(m);
-        let (mut sum, mut n) = (0.0f64, 0usize);
-        for (a, b) in prev.iter().zip(&cur) {
-            let band = (0.1..=0.9).contains(a) || (0.1..=0.9).contains(b);
-            if band {
-                sum += (a - b).abs() as f64;
-                n += 1;
-            }
-        }
-        if n > 0 {
-            total += sum / n as f64;
-            count += 1;
-        }
-        prev = cur;
-    }
-    if count == 0 {
-        0.0
-    } else {
-        total / count as f64 * 100.0
-    }
+/// What every run is compared with: the reference render, and the process just after decoding.
+struct Baseline<'a> {
+    reference: Option<&'a Reference>,
+    usage_decoded: Option<usage::Usage>,
 }
 
 fn run_variant(
@@ -278,20 +308,23 @@ fn run_variant(
     fps: f64,
     args: &Args,
     sampler: Option<&Sampler>,
+    baseline: Baseline<'_>,
 ) -> Result<RunResult> {
+    let Baseline { reference, usage_decoded } = baseline;
     let mut blur = Blur::new(variant.config.clone()).with_context(|| format!("variant {}", variant.name))?;
     let idle_power = idle(args.idle_seconds, sampler);
     for f in frames.iter().take(args.warmup) {
         blur.process_resident(f)?;
     }
+    let usage_warm = usage::read();
     let period = Duration::from_secs_f64(1.0 / fps);
     let mut times = Vec::with_capacity(frames.len());
-    let mut masks = Vec::with_capacity(frames.len());
+    let mut readings = quality::MaskReadings::default();
     let mut snapshots = Vec::new();
     let (mut seg_ms, mut seg_n, mut gpu_ms, mut gpu_n) = (0.0, 0usize, 0.0, 0usize);
     let (mut upload_ms, mut mask_ms, mut render_ms) = (0.0, 0.0, 0.0);
     let cpu0 = cpu_seconds();
-    let energy0 = cpu_energy_j();
+    let usage0 = usage::read();
     let start = Instant::now();
     for (i, f) in frames.iter().enumerate() {
         let deadline = start + period * i as u32;
@@ -321,7 +354,8 @@ fn run_variant(
             gpu_ms += g;
             gpu_n += 1;
         }
-        masks.push(blur.current_mask().expect("a frame was processed").clone());
+        let mask = blur.current_mask().expect("a frame was processed");
+        readings.push(mask, reference.map(|r| &r.masks[i]));
     }
     let end_deadline = start + period * frames.len() as u32;
     let now = Instant::now();
@@ -330,8 +364,15 @@ fn run_variant(
     }
     let wall = start.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
-    let energy = cpu_energy_j().zip(energy0).map(|(b, a)| b - a);
+    let usage1 = usage::read();
+    let energy = usage1.zip(usage0).map(|(b, a)| b.energy_j - a.energy_j);
     let end = Instant::now();
+    let per_frame = |f: fn(&usage::Usage) -> u64| usage1.zip(usage0).map(|(b, a)| (f(&b) - f(&a)) as f64 / 1e6 / frames.len() as f64);
+    let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>() + times.capacity() * 8) as f64;
+    let held_by_reference = reference.map_or(0, Reference::bytes) as f64;
+    let growth = |from: Option<usage::Usage>, held: f64| {
+        usage1.zip(from).map(|(b, a)| (b.footprint_bytes as f64 - a.footprint_bytes as f64 - held) / 1048576.0)
+    };
 
     let dir = args.out.join("snapshots");
     std::fs::create_dir_all(&dir)?;
@@ -364,7 +405,12 @@ fn run_variant(
         gpu_ms_mean: (gpu_n > 0).then(|| gpu_ms / gpu_n as f64),
         idle: idle_power,
         power: sampler.and_then(|s| summarise_power(&s.window(start, end))),
-        mask_flicker_pct: mask_flicker(&masks),
+        mask_flicker_pct: readings.flicker_pct(),
+        instructions_m_per_frame: per_frame(|u| u.instructions),
+        cycles_m_per_frame: per_frame(|u| u.cycles),
+        mem_growth_mb: growth(usage_decoded, held_by_run + held_by_reference),
+        mem_steady_growth_mb: growth(usage_warm, held_by_run),
+        quality: reference.map(|r| compare(r, readings.difference_pct(), &snapshots)),
     })
 }
 
@@ -404,6 +450,10 @@ fn table(report: &Report) -> String {
         "| Variant | Upload ms | Segment ms (when run) | Segmented frames | Mask ms | Render ms | GPU ms |\n\
          |---|---:|---:|---:|---:|---:|---:|\n",
     );
+    let mut cost = String::from(
+        "| Variant | Instructions M/frame | Cycles M/frame | Memory growth MiB | Steady growth MiB | Mask diff % | Output diff % |\n\
+         |---|---:|---:|---:|---:|---:|---:|\n",
+    );
     for name in names {
         let runs: Vec<&RunResult> = report.runs.iter().filter(|r| r.variant == name).collect();
         let mean = |f: &dyn Fn(&RunResult) -> Option<f64>| -> Option<f64> {
@@ -427,6 +477,16 @@ fn table(report: &Report) -> String {
             fmt_opt(delta(|p| p.chip_w), 2),
             fmt_opt(mean(&|r| Some(r.mask_flicker_pct)), 2),
         ));
+        cost.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} |\n",
+            name,
+            fmt_opt(mean(&|r| r.instructions_m_per_frame), 1),
+            fmt_opt(mean(&|r| r.cycles_m_per_frame), 1),
+            fmt_opt(mean(&|r| r.mem_growth_mb), 1),
+            fmt_opt(mean(&|r| r.mem_steady_growth_mb), 1),
+            fmt_opt(mean(&|r| r.quality.map(|q| q.mask_diff_pct)), 2),
+            fmt_opt(mean(&|r| r.quality.and_then(|q| q.output_diff_pct)), 2),
+        ));
         stages.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} |\n",
             name,
@@ -447,7 +507,49 @@ fn table(report: &Report) -> String {
     }
     md.push_str("\nMean time per frame in each stage, in milliseconds:\n\n");
     md.push_str(&stages);
+    md.push_str("\nWork per timed frame, memory growth after decoding, and difference from the mask-256, every-frame reference:\n\n");
+    md.push_str(&cost);
     md
+}
+
+/// Added to the quality loss so a candidate identical to the reference reads above zero:
+/// pi-autoresearch discards an objective value of 0 as invalid.
+const QUALITY_FLOOR: f64 = 0.01;
+
+fn median(mut v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    Some(if v.len() % 2 == 1 { v[mid] } else { (v[mid - 1] + v[mid]) / 2.0 })
+}
+
+/// `METRIC name=value` lines for pi-autoresearch: the median over all runs in the report of
+/// each reading, which assumes one variant. A reading that no run has is left out.
+fn metric_lines(report: &Report) -> String {
+    let med = |f: &dyn Fn(&RunResult) -> Option<f64>| median(report.runs.iter().filter_map(f).collect());
+    let mask = med(&|r| r.quality.map(|q| q.mask_diff_pct));
+    let output = med(&|r| r.quality.and_then(|q| q.output_diff_pct));
+    let rows: Vec<(&str, Option<f64>, usize)> = vec![
+        ("instructions_m_per_frame", med(&|r| r.instructions_m_per_frame), 2),
+        ("cycles_m_per_frame", med(&|r| r.cycles_m_per_frame), 2),
+        ("cpu_ms_per_frame", med(&|r| Some(r.cpu_pct / 100.0 * 1000.0 / report.fps)), 3),
+        ("cpu_mw", med(&|r| r.cpu_w.map(|w| w * 1000.0)), 1),
+        ("frame_p50_ms", med(&|r| Some(r.frame_p50_ms)), 2),
+        ("frame_p99_ms", med(&|r| Some(r.frame_p99_ms)), 2),
+        ("segment_ms", med(&|r| Some(r.segment_ms_mean)), 3),
+        ("gpu_ms", med(&|r| r.gpu_ms_mean), 3),
+        ("mask_flicker_pct", med(&|r| Some(r.mask_flicker_pct)), 2),
+        ("mem_growth_mb", med(&|r| r.mem_growth_mb), 1),
+        ("mem_steady_growth_mb", med(&|r| r.mem_steady_growth_mb), 1),
+        ("quality_mask_diff_pct", mask, 3),
+        ("quality_output_diff_pct", output, 3),
+        ("quality_loss", mask.map(|m| m + output.unwrap_or(0.0) + QUALITY_FLOOR), 3),
+    ];
+    rows.into_iter()
+        .filter_map(|(name, v, digits)| v.map(|v| format!("METRIC {name}={v:.digits$}\n")))
+        .collect()
 }
 
 /// Live video is work the user watches frame by frame, which Apple's QoS guide places in the
@@ -482,10 +584,25 @@ fn main() -> Result<()> {
     let gpu_adapter = person_blur::gpu::GpuContext::new()
         .ok()
         .map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
+    // Rendered before any timed run, so its load and heat are over by the idle window.
+    let usage_decoded = usage::read();
+    let mut references: Vec<(String, Reference)> = Vec::new();
+    if args.quality {
+        for v in &variants {
+            let config = reference_config(&v.config);
+            let key = reference_key(&config);
+            if !references.iter().any(|(k, _)| *k == key) {
+                eprintln!("rendering the mask-256, every-frame reference ({key})");
+                references.push((key, render_reference(&config, &frames, &args)?));
+            }
+        }
+    }
     let mut runs = Vec::new();
     for rep in 0..args.repeat {
         for v in &variants {
-            let r = run_variant(v, rep, &frames, info.fps, &args, sampler.as_ref())?;
+            let key = reference_key(&reference_config(&v.config));
+            let reference = references.iter().find(|(k, _)| *k == key).map(|(_, r)| r);
+            let r = run_variant(v, rep, &frames, info.fps, &args, sampler.as_ref(), Baseline { reference, usage_decoded })?;
             eprintln!(
                 "{:>14} rep {}: cpu {:5.1}%  {} W  p50 {:6.2} ms  p99 {:6.2} ms  seg {:5.2} ms  gpu {} ms  chip {} W over idle {} W  flicker {:.2}%",
                 r.variant,
@@ -515,6 +632,63 @@ fn main() -> Result<()> {
     std::fs::write(args.out.join("results.json"), serde_json::to_string_pretty(&report)?)?;
     let md = table(&report);
     std::fs::write(args.out.join("results.md"), &md)?;
-    println!("{md}");
+    if args.metrics {
+        print!("{}", metric_lines(&report));
+    } else {
+        println!("{md}");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(cpu_pct: f64, instr: f64, mask: f64, output: Option<f64>) -> RunResult {
+        RunResult {
+            cpu_pct,
+            instructions_m_per_frame: Some(instr),
+            quality: Some(Quality { mask_diff_pct: mask, output_diff_pct: output }),
+            ..Default::default()
+        }
+    }
+
+    fn report(runs: Vec<RunResult>) -> Report {
+        Report { clip: "c".into(), width: 1280, height: 720, fps: 30.0, frames: 600, gpu_adapter: None, runs }
+    }
+
+    fn value(lines: &str, name: &str) -> Option<f64> {
+        lines.lines().find_map(|l| l.strip_prefix(&format!("METRIC {name}="))?.parse().ok())
+    }
+
+    /// Intent: pi-autoresearch reads the median of the repeats, so one outlier run must not move it.
+    #[test]
+    fn metrics_are_the_median_over_the_repeats() {
+        let r = report(vec![run(20.0, 100.0, 1.0, None), run(24.0, 90.0, 1.0, None), run(80.0, 95.0, 1.0, None)]);
+        let lines = metric_lines(&r);
+        assert_eq!(value(&lines, "instructions_m_per_frame"), Some(95.0));
+        // 24% of one core over a 30 fps frame is 8 ms.
+        assert_eq!(value(&lines, "cpu_ms_per_frame"), Some(8.0));
+    }
+
+    /// Intent: pi-autoresearch discards an objective of 0 as invalid, and a candidate equal to
+    /// the reference reads 0 for the quality differences.
+    #[test]
+    fn quality_loss_is_never_zero_and_adds_both_differences() {
+        let same = metric_lines(&report(vec![run(10.0, 1.0, 0.0, Some(0.0))]));
+        assert_eq!(value(&same, "quality_loss"), Some(QUALITY_FLOOR));
+        let worse = metric_lines(&report(vec![run(10.0, 1.0, 2.0, Some(0.5))]));
+        assert_eq!(value(&worse, "quality_loss"), Some(2.51));
+    }
+
+    #[test]
+    fn readings_no_run_has_are_left_out() {
+        let mut r = run(10.0, 1.0, 0.0, None);
+        r.instructions_m_per_frame = None;
+        r.quality = None;
+        let lines = metric_lines(&report(vec![r]));
+        assert_eq!(value(&lines, "instructions_m_per_frame"), None);
+        assert_eq!(value(&lines, "quality_loss"), None);
+        assert!(value(&lines, "cpu_ms_per_frame").is_some());
+    }
 }
