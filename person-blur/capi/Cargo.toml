@@ -1,0 +1,17 @@
+[package]
+name = "person-blur-capi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+description = "C API over person-blur's mask pipeline, for the OBS Person Blur filter."
+publish = false
+
+[lib]
+name = "person_blur_capi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# The plugin draws with OBS's own renderer, so it takes the crate without wgpu.
+person-blur = { path = "..", default-features = false }
+anyhow = "1"
