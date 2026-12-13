@@ -12,6 +12,12 @@
 # only for a trusted project, and print mode cannot ask, so every run passes --approve. Print mode
 # exits once /autoresearch returns, before its loop runs; /wait-until-settled holds it until the
 # loop's agent run settles.
+#
+# ultra-night stops a run whose output has not grown for 30 minutes, and pi's text mode prints
+# nothing until it exits. So pi runs with --mode json through scripts/pi-progress.mjs, which prints
+# a line per tool start and end, per model turn end and per error, and "model writing" at most once
+# a minute while the model streams. A hung model server prints nothing and still reads as a stall.
+# In JSON mode pi exits 0 after a failed model turn too; the log's error lines say so.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -55,8 +61,9 @@ while :; do
   before=$(logged)
   [ "$before" -lt "$MAX_EXPERIMENTS" ] || break
   [ -z "${ULTRA_NIGHT_DEADLINE:-}" ] || [ "$(date +%s)" -lt "$ULTRA_NIGHT_DEADLINE" ] || break
-  pi -p --approve --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
-    /wait-until-settled || echo "pi exited with status $?" >&2
+  pi -p --approve --mode json --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
+    /wait-until-settled | node scripts/pi-progress.mjs \
+    || echo "pi exited with status ${PIPESTATUS[0]} (progress filter: ${PIPESTATUS[1]})" >&2
   if [ "$(logged)" -gt "$before" ]; then stalled=0; else stalled=$((stalled + 1)); fi
   [ "$stalled" -lt "$STALLED_RUNS" ] || { echo "$STALLED_RUNS pi runs in a row logged no experiment; stopping" >&2; exit 1; }
 done
