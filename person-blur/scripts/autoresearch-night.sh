@@ -18,6 +18,11 @@
 # a line per tool start and end, per model turn end and per error, and "model writing" at most once
 # a minute while the model streams. A hung model server prints nothing and still reads as a stall.
 # In JSON mode pi exits 0 after a failed model turn too; the log's error lines say so.
+#
+# Every run is also kept in the run store (scripts/autoresearch-runs.mjs, AUTORESEARCH_RUNS), whose
+# page compares the runs: its model and start at once, its log after every pi run, its end on exit,
+# and pi's session files, which pi writes there. A failure to record only prints: it never stops
+# the loop.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -33,7 +38,16 @@ pi --list-models 2>/dev/null | grep -q 'ollama-local.*qwen3-coder:30b' \
   || { echo "tree is not clean: commit or discard first" >&2; exit 1; }
 
 scripts/fetch-assets.sh >/dev/null
-git switch -c "autoresearch/$(date +%Y%m%d-%H%M)"
+STAMP=$(date +%Y%m%d-%H%M)
+git switch -c "autoresearch/$STAMP"
+
+RUNS=${AUTORESEARCH_RUNS:-${XDG_DATA_HOME:-$HOME/.local/share}/person-blur/autoresearch-runs}
+RUN_DIR="$RUNS/$STAMP"
+record() {
+  { node scripts/autoresearch-runs.mjs record "$RUN_DIR" "$@" && node scripts/autoresearch-runs.mjs page "$RUNS" >/dev/null; } \
+    || echo "could not update the run store at $RUN_DIR" >&2
+}
+record --model "$MODEL" --started "$(date +%s)"
 
 mkdir -p .auto
 cp autoresearch.md .auto/prompt.md
@@ -46,7 +60,11 @@ summary() {
   echo "experiments logged: $(jq -s 'map(select(.status != null)) | length' .auto/log.jsonl)"
   jq -r 'select(.status != null) | .status' .auto/log.jsonl | sort | uniq -c
 }
-trap summary EXIT
+on_exit() {
+  summary
+  record --log .auto/log.jsonl --ended "$(date +%s)"
+}
+trap on_exit EXIT
 
 # One pi run ends when an agent run logs no experiment or a model turn fails. Each new run is a
 # fresh session that resumes from .auto/prompt.md and .auto/log.jsonl, with the same baseline.
@@ -61,9 +79,10 @@ while :; do
   before=$(logged)
   [ "$before" -lt "$MAX_EXPERIMENTS" ] || break
   [ -z "${ULTRA_NIGHT_DEADLINE:-}" ] || [ "$(date +%s)" -lt "$ULTRA_NIGHT_DEADLINE" ] || break
-  pi -p --approve --mode json --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
+  pi -p --approve --mode json --model "$MODEL" --session-dir "$RUN_DIR/sessions" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
     /wait-until-settled | node scripts/pi-progress.mjs \
     || echo "pi exited with status ${PIPESTATUS[0]} (progress filter: ${PIPESTATUS[1]})" >&2
+  record --log .auto/log.jsonl
   if [ "$(logged)" -gt "$before" ]; then stalled=0; else stalled=$((stalled + 1)); fi
   [ "$stalled" -lt "$STALLED_RUNS" ] || { echo "$STALLED_RUNS pi runs in a row logged no experiment; stopping" >&2; exit 1; }
 done
