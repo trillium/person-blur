@@ -208,5 +208,20 @@ so other heavy runs wait. `.pi/settings.json` pins `pi-autoresearch` 2.4.0 and t
 
 `scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
 to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
-another model, branches, and runs `pi -p` with `MAX_EXPERIMENTS` (default 100). Each experiment is a line
-in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and `checks_failed` also revert).
+another model, branches, and runs `pi -p --approve "/autoresearch ..." /wait-until-settled` with
+`MAX_EXPERIMENTS` (default 100). pi reads the project's `.pi/` only for a trusted project and print mode
+cannot ask, so without `--approve` neither pi-autoresearch nor the extensions in `.pi/extensions/` load.
+Print mode exits as soon as `/autoresearch` returns, which aborts the loop it just started;
+`/wait-until-settled` (`.pi/extensions/wait-until-settled/`) holds pi until that loop's agent run
+settles. A pi run ends when a model turn fails or an agent run logs nothing, so the script starts a
+fresh one that resumes from `.auto/`, until the cap, `ULTRA_NIGHT_DEADLINE` (epoch seconds), or
+`STALLED_RUNS` (default 5) runs in a row that log nothing.
+Each experiment is a line in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and
+`checks_failed` also revert).
+
+qwen3-coder sometimes starts an answer with a bare `<function=NAME>` block, without the opening
+`<tool_call>` tag; Ollama's qwen3-coder parser (0.40.21) passes that through as text, and pi would take
+it as the final answer. `.pi/extensions/qwen3-coder-tool-calls/` turns such a block into a real tool
+call when it names one of pi's active tools (`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`).
+A call Ollama cannot parse at all fails the model turn instead (`XML syntax error ... unexpected EOF`,
+upstream ollama/ollama#14834); the next pi run picks the loop up again.
