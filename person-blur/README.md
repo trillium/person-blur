@@ -265,3 +265,31 @@ in `.pi/extensions/qwen3-coder-tool-calls/`
   strings, such as `expect("sized above")` copied from the code, which pi would otherwise refuse, and
   a bare `<function=NAME>` block written without `<tool_call>`. A raw quote ends a string only where
   the text after it goes on as JSON, and a key always ends at its first quote.
+
+### Runs page
+
+Every run of the night script is kept in a run store, `$AUTORESEARCH_RUNS` (by default
+`~/.local/share/person-blur/autoresearch-runs`), one folder per run named after its branch:
+`run.json` (model, start, end), a copy of `.auto/log.jsonl`, and pi's session files, which the
+script has pi write there with `--session-dir`. The script records the start at once, the log after
+every pi run and the end on exit, including when ultra-night stops it, then redraws
+`site/index.html`. A failure to record only prints; it never stops the loop.
+
+`scripts/autoresearch-runs.mjs` (`node --test scripts/autoresearch-runs.test.mjs`) draws that page:
+one self-contained HTML file, readable on a phone, that compares the runs side by side and charts
+each run's experiments. For each run it shows the model, the effort (thinking level and model
+turns), the time and how much of it went to the benchmark, the expense (pi's cost of every model
+turn, and tokens in and out), the experiments logged, kept, discarded and failed, and the gain of
+the best kept reading against the run's baseline. `.auto/log.jsonl` outlives a run, since the next
+run in the same checkout resumes its session, so a run counts only the experiments logged between
+its start and end, and its baseline is the best kept reading when it began.
+
+```sh
+node scripts/autoresearch-runs.mjs page                 # redraw the page from the store
+node scripts/autoresearch-runs.mjs record <store>/<run> --model ollama-local/qwen3-coder:30b \
+  --started <epoch s> --ended <epoch s> --log path/to/log.jsonl --sessions path/to/pi/sessions
+```
+
+`record` also takes a run that did not go through the night script: `--sessions` copies pi's session
+files of the run, `--progress` the night script's output when the session files are gone (tokens
+only), and `--title` and `--note` label it. Serve `site/` to read the page from another device.
