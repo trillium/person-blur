@@ -208,11 +208,14 @@ so other heavy runs wait. `.pi/settings.json` pins `pi-autoresearch` 2.4.0 and t
 
 `scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
 to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
-another model, branches, and runs `pi -p --approve` with `MAX_EXPERIMENTS` (default 100). pi reads the
-project's `.pi/` only for a trusted project and print mode cannot ask, so without `--approve` neither
-pi-autoresearch nor the extension below loads. A pi run ends when a model turn fails or an agent run
-logs nothing, so the script starts a fresh one that resumes from `.auto/`, until the cap,
-`ULTRA_NIGHT_DEADLINE` (epoch seconds), or `STALLED_RUNS` (default 5) runs in a row that log nothing.
+another model, branches, and runs `pi -p --approve "/autoresearch ..." /wait-until-settled` with
+`MAX_EXPERIMENTS` (default 100). pi reads the project's `.pi/` only for a trusted project and print mode
+cannot ask, so without `--approve` neither pi-autoresearch nor the extensions in `.pi/extensions/` load.
+Print mode exits as soon as `/autoresearch` returns, which aborts the loop it just started;
+`/wait-until-settled` (`.pi/extensions/wait-until-settled/`) holds pi until that loop's agent run
+settles. A pi run ends when a model turn fails or an agent run logs nothing, so the script starts a
+fresh one that resumes from `.auto/`, until the cap, `ULTRA_NIGHT_DEADLINE` (epoch seconds), or
+`STALLED_RUNS` (default 5) runs in a row that log nothing.
 Each experiment is a line in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and
 `checks_failed` also revert).
 

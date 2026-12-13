@@ -6,8 +6,10 @@
 #
 # Experiments are logged to .auto/log.jsonl (pi-autoresearch 2.x), each as keep or discard.
 #
-# pi loads the project's .pi/ (the pinned pi-autoresearch and the qwen3-coder tool-call
-# extension) only for a trusted project, and print mode cannot ask, so every run passes --approve.
+# pi loads the project's .pi/ (the pinned pi-autoresearch and the extensions in .pi/extensions/)
+# only for a trusted project, and print mode cannot ask, so every run passes --approve. Print mode
+# exits once /autoresearch returns, before its loop runs; /wait-until-settled holds it until the
+# loop's agent run settles.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -52,7 +54,7 @@ while :; do
   [ "$before" -lt "$MAX_EXPERIMENTS" ] || break
   [ -z "${ULTRA_NIGHT_DEADLINE:-}" ] || [ "$(date +%s)" -lt "$ULTRA_NIGHT_DEADLINE" ] || break
   pi -p --approve --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Run up to $MAX_EXPERIMENTS experiments, then stop." \
-    || echo "pi exited with status $?" >&2
+    /wait-until-settled || echo "pi exited with status $?" >&2
   if [ "$(logged)" -gt "$before" ]; then stalled=0; else stalled=$((stalled + 1)); fi
   [ "$stalled" -lt "$STALLED_RUNS" ] || { echo "$STALLED_RUNS pi runs in a row logged no experiment; stopping" >&2; exit 1; }
 done
