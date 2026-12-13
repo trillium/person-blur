@@ -196,3 +196,17 @@ cargo test --release                          # unit tests and GPU/CPU parity (n
 cargo test --release -- --include-ignored     # also runs the model on the clip and the bench's METRIC output (needs assets/)
 cargo clippy --all-targets -- -D warnings
 ```
+
+### Overnight loop on ultra
+
+`autoresearch.md` is the session document (metric `instructions_m_per_frame`, lower is better, the
+quality floor, the files the loop may edit). `scripts/autoresearch-bench.sh` is the experiment: release
+build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720p30.mp4` with at least
+3 repeats; it prints one `METRIC` line, or exits 1 if a test fails, `mask_flicker_pct` rises above 5.02 or
+`quality_loss` leaves its floor. Inside Infinitary it runs under `infinitary-load-axi run --processors 20`,
+so other heavy runs wait. `.pi/settings.json` pins `pi-autoresearch` 2.4.0 and the local model.
+
+`scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
+to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
+another model, branches, and runs `pi -p` with `MAX_EXPERIMENTS` (default 100). Each experiment is a line
+in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and `checks_failed` also revert).
