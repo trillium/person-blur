@@ -261,5 +261,7 @@ in `.pi/extensions/qwen3-coder-tool-calls/`
   as nested `oldText`/`newText` parameters, so the model could not change code. The extension adds
   `</tool_call>` to each request's stop list, so Ollama returns the call as text, and reads it the
   way Qwen's reference parser does, nested edits included.
-- It also reads an `edits` list written as JSON with raw line breaks inside its strings, which pi
-  would otherwise refuse, and a bare `<function=NAME>` block written without `<tool_call>`.
+- It also reads an `edits` list written as JSON with raw line breaks or raw double quotes inside its
+  strings, such as `expect("sized above")` copied from the code, which pi would otherwise refuse, and
+  a bare `<function=NAME>` block written without `<tool_call>`. A raw quote ends a string only where
+  the text after it goes on as JSON, and a key always ends at its first quote.
