@@ -42,8 +42,7 @@ summary() {
 }
 trap summary EXIT
 
-# One pi run ends when an agent run logs no experiment or a model turn fails; Ollama rejects
-# some qwen3-coder tool calls outright ("XML syntax error ... unexpected EOF"). Each new run is a
+# One pi run ends when an agent run logs no experiment or a model turn fails. Each new run is a
 # fresh session that resumes from .auto/prompt.md and .auto/log.jsonl, with the same baseline.
 # The loop stops at the experiment cap, at ULTRA_NIGHT_DEADLINE, or after STALLED_RUNS runs in a
 # row logged nothing.

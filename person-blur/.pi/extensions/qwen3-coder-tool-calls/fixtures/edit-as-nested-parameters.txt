@@ -1,0 +1,33 @@
+Based on my analysis of the code and the prompt instructions, I'll now run an experiment to optimize for `instructions_m_per_frame` by reusing input tensors instead of building a new Vec each frame, as suggested in the notes section.
+
+Let me make this optimization to the segment.rs file:<tool_call>
+<function=edit>
+<parameter=path>
+src/segment.rs
+</parameter>
+<parameter=edits>
+<parameter=oldText>
+impl Segmenter for SelfieSegmenter {
+    fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb.to_vec())?.into_tensor();
+        let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
+        let alphas = outputs[0].to_plain_array_view::<f32>()?;
+        ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
+        Ok(Mask::new(width, height, alphas.iter().map(|v| v.clamp(0.0, 1.0)).collect()))
+    }
+}
+</parameter>
+<parameter=newText>
+impl Segmenter for SelfieSegmenter {
+    fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb.to_vec())?.into_tensor();
+        let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
+        let alphas = outputs[0].to_plain_array_view::<f32>()?;
+        ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
+        Ok(Mask::new(width, height, alphas.iter().map(|v| v.clamp(0.0, 1.0)).collect()))
+    }
+}
+</parameter>
+</function>

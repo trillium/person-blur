@@ -234,9 +234,14 @@ does not do by itself (`node --test .pi/extensions/autoresearch-session/session.
   baseline; after it, `experiment` is refused while nothing under `src/` differs from the last kept
   commit.
 
-qwen3-coder sometimes starts an answer with a bare `<function=NAME>` block, without the opening
-`<tool_call>` tag; Ollama's qwen3-coder parser (0.40.21) passes that through as text, and pi would take
-it as the final answer. `.pi/extensions/qwen3-coder-tool-calls/` turns such a block into a real tool
-call when it names one of pi's active tools (`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`).
-A call Ollama cannot parse at all fails the model turn instead (`XML syntax error ... unexpected EOF`,
-upstream ollama/ollama#14834); the next pi run picks the loop up again.
+pi reads qwen3-coder's tool calls itself rather than through Ollama's qwen3-coder parser (0.40.21),
+in `.pi/extensions/qwen3-coder-tool-calls/`
+(`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`):
+
+- Ollama's parser fails the whole model turn (`XML syntax error ... unexpected EOF`, upstream
+  ollama/ollama#14834) when a parameter is left open. qwen3-coder does that on every edit it writes
+  as nested `oldText`/`newText` parameters, so the model could not change code. The extension adds
+  `</tool_call>` to each request's stop list, so Ollama returns the call as text, and reads it the
+  way Qwen's reference parser does, nested edits included.
+- It also reads an `edits` list written as JSON with raw line breaks inside its strings, which pi
+  would otherwise refuse, and a bare `<function=NAME>` block written without `<tool_call>`.

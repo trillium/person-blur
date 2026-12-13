@@ -1,5 +1,6 @@
 // node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { recoverToolCalls } from "./recover.ts";
 
@@ -15,6 +16,76 @@ const bash = {
     },
   },
 };
+
+// pi 1.8's own edit tool, as its request to Ollama sent it.
+const edit = {
+  name: "edit",
+  parameters: {
+    type: "object",
+    required: ["path", "edits"],
+    properties: {
+      path: { type: "string", description: "Path to the file to edit (relative or absolute)" },
+      edits: {
+        type: "array",
+        items: {
+          type: "object",
+          required: ["oldText", "newText"],
+          properties: {
+            oldText: { type: "string", description: "Exact text for one targeted replacement." },
+            newText: { type: "string", description: "Replacement text for this targeted edit." },
+          },
+        },
+      },
+    },
+  },
+};
+
+// The fixtures are qwen3-coder:30b answers from the overnight loop's own pi session, taken from
+// Ollama with </tool_call> as a stop so they arrive as text, as index.ts asks for them.
+const fixture = (name: string) => readFileSync(new URL(`fixtures/${name}`, import.meta.url), "utf8");
+
+const segmentImpl = `impl Segmenter for SelfieSegmenter {
+    fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb.to_vec())?.into_tensor();
+        let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
+        let alphas = outputs[0].to_plain_array_view::<f32>()?;
+        ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
+        Ok(Mask::new(width, height, alphas.iter().map(|v| v.clamp(0.0, 1.0)).collect()))
+    }
+}`;
+
+// The bug: Ollama 0.40.21 failed every request whose answer wrote the edits this way, with
+// "XML syntax error on line 30: unexpected EOF", because the edits parameter is never closed.
+test("edits written as nested parameters become one edit of pi's edit tool", () => {
+  const recovered = recoverToolCalls(fixture("edit-as-nested-parameters.txt"), [edit]);
+
+  assert.deepEqual(recovered?.calls, [
+    { name: "edit", arguments: { path: "src/segment.rs", edits: [{ oldText: segmentImpl, newText: segmentImpl }] } },
+  ]);
+  assert.equal(
+    recovered?.text,
+    "Based on my analysis of the code and the prompt instructions, I'll now run an experiment to optimize for " +
+      "`instructions_m_per_frame` by reusing input tensors instead of building a new Vec each frame, as suggested " +
+      "in the notes section.\n\nLet me make this optimization to the segment.rs file:",
+  );
+});
+
+// The bug: pi refused this call with "edits.0: expected object, got string", since JSON allows no
+// raw line break inside a string.
+test("edits written as JSON with raw line breaks keep the code's line breaks", () => {
+  const recovered = recoverToolCalls(fixture("edit-as-json-with-line-breaks.txt"), [edit]);
+
+  const reused = segmentImpl.replace(
+    "        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb.to_vec())?.into_tensor();",
+    "        let mut input_vec = Vec::new();\n" +
+      "        input_vec.extend_from_slice(rgb);\n" +
+      "        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), input_vec)?.into_tensor();",
+  );
+  assert.deepEqual(recovered?.calls, [
+    { name: "edit", arguments: { path: "src/segment.rs", edits: [{ oldText: segmentImpl, newText: reused }] } },
+  ]);
+});
 
 // The bug: qwen3-coder:30b on Ollama 0.40.21 answered pi's "list the files using your bash tool"
 // with this text, no opening <tool_call>, so pi saw an answer and no call.

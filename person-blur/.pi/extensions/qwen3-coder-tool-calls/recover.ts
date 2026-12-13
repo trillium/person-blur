@@ -1,6 +1,9 @@
-// Reads qwen3-coder tool calls out of answer text. Ollama's qwen3-coder parser only takes a call
-// that opens with <tool_call>; when the model starts its answer with a bare <function=NAME> block,
-// Ollama returns the block as plain text, and pi ends the run as if the model had answered.
+// Reads qwen3-coder tool calls out of answer text. index.ts has Ollama stop each qwen3-coder answer
+// at </tool_call>, so Ollama's own parser never reads a call and every call arrives here as text.
+// That parser rewrites a call as XML and fails the whole request ("XML syntax error ... unexpected
+// EOF") when a parameter is left open, which qwen3-coder does when it writes the items of pi's
+// edit `edits` list as nested parameters (below). A call can also arrive as a bare
+// <function=NAME> block with no <tool_call> before it.
 //
 // The format is the one Ollama's qwen3-coder renderer asks for:
 //
@@ -15,6 +18,21 @@
 // Parsing follows Qwen's reference parser rather than an XML parser: a parameter ends at its
 // </parameter>, at the next <parameter=, or at </function>, and one newline is trimmed from each
 // end of its value, so text inside a value (code, markup) is taken as it is.
+//
+// Two more forms are read, both written by qwen3-coder:30b for pi's edit tool:
+// - A list of objects written as one nested parameter per field, the list's own parameter often
+//   left open. A field name seen again starts the next object.
+//
+//     <parameter=edits>
+//     <parameter=oldText>
+//     ...
+//     </parameter>
+//     <parameter=newText>
+//     ...
+//     </parameter>
+//     </function>
+//
+// - A list or object written as JSON with raw line breaks inside its strings.
 
 export interface ToolSchema {
   name: string;
@@ -31,8 +49,13 @@ export interface Recovered {
   calls: RecoveredCall[];
 }
 
+interface PropertySchema {
+  type?: string | string[];
+  anyOf?: { type?: string | string[] }[];
+  items?: { properties?: Record<string, PropertySchema> };
+}
+
 const FUNCTION_BLOCK = /<function=([^>\n]+)>([\s\S]*?)(?:<\/function>|$)/g;
-const PARAMETER = /<parameter=([^>\n]+)>([\s\S]*?)(?:<\/parameter>|(?=<parameter=)|$)/g;
 const CALL_TAG = /<\/?tool_call>/g;
 
 /**
@@ -45,16 +68,65 @@ export function recoverToolCalls(text: string, tools: readonly ToolSchema[]): Re
   for (const [, rawName, body] of text.matchAll(FUNCTION_BLOCK)) {
     const tool = byName.get(rawName.trim());
     if (!tool) return undefined;
-    const args: Record<string, unknown> = {};
-    for (const [, rawKey, rawValue] of body.matchAll(PARAMETER)) {
-      const key = rawKey.trim();
-      args[key] = typed(trimOneNewline(rawValue), propertyTypes(tool, key));
-    }
-    calls.push({ name: tool.name, arguments: args });
+    const schema = (tool.parameters ?? {}) as { properties?: Record<string, PropertySchema> };
+    calls.push({ name: tool.name, arguments: readParameters(body, schema.properties ?? {}) });
   }
   if (calls.length === 0) return undefined;
   const rest = text.replace(FUNCTION_BLOCK, "").replace(CALL_TAG, "").trim();
   return { text: rest, calls };
+}
+
+interface Read {
+  value: unknown;
+  /** Where reading goes on in the function body. */
+  end: number;
+}
+
+function readParameters(body: string, properties: Record<string, PropertySchema>): Record<string, unknown> {
+  const args: Record<string, unknown> = {};
+  const open = /<parameter=([^>\n]+)>/g;
+  for (let match = open.exec(body); match; match = open.exec(body)) {
+    const key = match[1].trim();
+    const read = readNestedList(body, open.lastIndex, properties[key]) ?? readValue(body, open.lastIndex, properties[key]);
+    args[key] = read.value;
+    open.lastIndex = read.end;
+  }
+  return args;
+}
+
+function readValue(body: string, from: number, property: PropertySchema | undefined): Read {
+  const end = /<\/parameter>|<parameter=|$/g;
+  end.lastIndex = from;
+  const match = end.exec(body) as RegExpExecArray;
+  const value = typed(trimOneNewline(body.slice(from, match.index)), typesOf(property));
+  return { value, end: match[0] === "</parameter>" ? end.lastIndex : match.index };
+}
+
+// Undefined unless `property` is a list of objects and its value opens with one of their fields.
+function readNestedList(body: string, from: number, property: PropertySchema | undefined): Read | undefined {
+  const fields = property && typesOf(property).includes("array") ? property.items?.properties : undefined;
+  if (!fields) return undefined;
+  const items: Record<string, unknown>[] = [];
+  let item: Record<string, unknown> = {};
+  let at = from;
+  for (;;) {
+    const open = /\s*<parameter=([^>\n]+)>/y;
+    open.lastIndex = at;
+    const key = open.exec(body)?.[1].trim();
+    if (key === undefined || !Object.hasOwn(fields, key)) break;
+    if (Object.hasOwn(item, key)) {
+      items.push(item);
+      item = {};
+    }
+    const field = readValue(body, open.lastIndex, fields[key]);
+    item[key] = field.value;
+    at = field.end;
+  }
+  if (Object.keys(item).length === 0) return undefined;
+  items.push(item);
+  const close = /\s*<\/parameter>/y;
+  close.lastIndex = at;
+  return { value: items, end: close.test(body) ? close.lastIndex : at };
 }
 
 function trimOneNewline(value: string): string {
@@ -63,20 +135,13 @@ function trimOneNewline(value: string): string {
   return out;
 }
 
-function propertyTypes(tool: ToolSchema, key: string): string[] {
-  const schema = (tool.parameters ?? {}) as { properties?: Record<string, PropertySchema> };
-  const property = schema.properties?.[key];
+function typesOf(property: PropertySchema | undefined): string[] {
   if (!property) return [];
-  const own = typesOf(property.type);
-  return own.length > 0 ? own : (property.anyOf ?? []).flatMap((branch) => typesOf(branch.type));
+  const own = typeList(property.type);
+  return own.length > 0 ? own : (property.anyOf ?? []).flatMap((branch) => typeList(branch.type));
 }
 
-interface PropertySchema {
-  type?: string | string[];
-  anyOf?: { type?: string | string[] }[];
-}
-
-function typesOf(type: string | string[] | undefined): string[] {
+function typeList(type: string | string[] | undefined): string[] {
   if (type === undefined) return [];
   return Array.isArray(type) ? type : [type];
 }
@@ -91,14 +156,38 @@ function typed(raw: string, types: readonly string[]): unknown {
     if (Number.isFinite(value) && (types.includes("number") || Number.isInteger(value))) return value;
   }
   if (types.includes("array") || types.includes("object")) {
-    try {
-      const value: unknown = JSON.parse(raw);
-      if (Array.isArray(value) ? types.includes("array") : value !== null && typeof value === "object" && types.includes("object")) {
-        return value;
-      }
-    } catch {
-      // Not JSON: pi's argument check reports the mismatch to the model, which can call again.
+    const value = parseJson(raw) ?? parseJson(escapeControlCharactersInStrings(raw));
+    if (Array.isArray(value) ? types.includes("array") : value !== null && typeof value === "object" && types.includes("object")) {
+      return value;
     }
   }
+  // Not the declared type: pi's argument check reports the mismatch to the model, which can call again.
   return raw;
+}
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+// JSON allows no raw control characters inside a string; escaping them there keeps the line
+// breaks of the code the model wrote.
+function escapeControlCharactersInStrings(json: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+  for (const char of json) {
+    if (inString && !escaped && char < " ") {
+      out += JSON.stringify(char).slice(1, -1);
+      continue;
+    }
+    out += char;
+    if (escaped) escaped = false;
+    else if (char === "\\") escaped = inString;
+    else if (char === '"') inString = !inString;
+  }
+  return out;
 }
