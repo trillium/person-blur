@@ -107,7 +107,11 @@ impl Segmenter for SelfieSegmenter {
         let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
         let alphas = outputs[0].to_plain_array_view::<f32>()?;
         ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
-        Ok(Mask::new(width, height, alphas.iter().map(|v| v.clamp(0.0, 1.0)).collect()))
+        let mut data = Vec::with_capacity(width * height);
+        for v in alphas.iter() {
+            data.push(v.clamp(0.0, 1.0));
+        }
+        Ok(Mask::new(width, height, data))
     }
 }
 
