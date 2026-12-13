@@ -12,11 +12,26 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
 
 - Metric: `instructions_m_per_frame`, instructions retired per timed frame in millions.
 - Direction: lower is better. The unchanged code reads about 56.8.
-- It repeats to within 0.16%, and is unaffected by other programs and clock speed, so keep a
-  change only when it is at least 0.5% lower (`min_delta_percent`).
+- It repeats to within 0.16%, and is unaffected by other programs and clock speed, so a change
+  is kept only when it is at least 0.5% better than the best kept run (`min_delta_percent` 0.5:
+  the best kept reading divided by the new one is at least 1.005).
 - One experiment is `scripts/autoresearch-bench.sh`, about 75 seconds with the build and tests.
+  It prints the metric and `quality_loss`.
 
-Set the session up with one metric, unit `M`, direction `lower`, `min_delta_percent` 0.5.
+## How one experiment goes
+
+1. Pick one idea and change the code for it with the edit or write tool, in a file you may edit.
+   The `experiment` tool only builds and measures what is on disk; it never changes code.
+2. Call `experiment` with a description of the change you made.
+3. A kept change is committed. Anything else is reverted to the last kept code, so the next idea
+   starts from a clean tree.
+
+Call `experiment_set` once at the start of every pi run, before `experiment`. In this project it
+always applies the same setup, whatever you pass: `instructions_m_per_frame` with the 0.5% margin,
+and `quality_loss` as a second objective with a negligible weight, there only so that
+pi-autoresearch applies the margin. Once the session has results it keeps them and its baseline.
+The first `experiment` of a session measures the unchanged code as the baseline. After it, an
+`experiment` with nothing changed under `src/` is refused.
 
 ## Quality floor (a run that breaks it is a failure and is reverted)
 
