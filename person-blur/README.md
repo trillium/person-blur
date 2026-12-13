@@ -202,9 +202,10 @@ cargo clippy --all-targets -- -D warnings
 `autoresearch.md` is the session document (metric `instructions_m_per_frame`, lower is better, the
 quality floor, the files the loop may edit). `scripts/autoresearch-bench.sh` is the experiment: release
 build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720p30.mp4` with at least
-3 repeats; it prints one `METRIC` line, or exits 1 if a test fails, `mask_flicker_pct` rises above 5.02 or
-`quality_loss` leaves its floor. Inside Infinitary it runs under `infinitary-load-axi run --processors 20`,
-so other heavy runs wait. `.pi/settings.json` pins `pi-autoresearch` 2.4.0 and the local model.
+3 repeats; it prints `METRIC` lines for the metric and `quality_loss`, or exits 1 if a test fails,
+`mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor. Inside Infinitary it runs under
+`infinitary-load-axi run --processors 20`, so other heavy runs wait. `.pi/settings.json` pins
+`pi-autoresearch` 2.4.0 and the local model.
 
 `scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
 to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
@@ -217,11 +218,32 @@ settles. A pi run ends when a model turn fails or an agent run logs nothing, so 
 fresh one that resumes from `.auto/`, until the cap, `ULTRA_NIGHT_DEADLINE` (epoch seconds), or
 `STALLED_RUNS` (default 5) runs in a row that log nothing.
 Each experiment is a line in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and
-`checks_failed` also revert).
+`checks_failed` also revert). A kept experiment is committed on the loop's branch.
 
-qwen3-coder sometimes starts an answer with a bare `<function=NAME>` block, without the opening
-`<tool_call>` tag; Ollama's qwen3-coder parser (0.40.21) passes that through as text, and pi would take
-it as the final answer. `.pi/extensions/qwen3-coder-tool-calls/` turns such a block into a real tool
-call when it names one of pi's active tools (`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`).
-A call Ollama cannot parse at all fails the model turn instead (`XML syntax error ... unexpected EOF`,
-upstream ollama/ollama#14834); the next pi run picks the loop up again.
+`.pi/extensions/autoresearch-session/` holds the loop to `autoresearch.md`, which pi-autoresearch 2.4.0
+does not do by itself (`node --test .pi/extensions/autoresearch-session/session.test.ts`):
+
+- A keep needs the 0.5% margin. pi-autoresearch applies `min_delta_percent` only with two or more
+  objectives, and a new pi process reads the objectives back without it. So every `experiment_set`
+  call gets the session's fixed setup instead of its own arguments: the metric with the margin,
+  plus `quality_loss` at a negligible weight, and a `mode`, so a call in a restarted pi run keeps
+  the results and baseline already logged instead of measuring a new baseline. A call that stops
+  or pauses the loop keeps only its `mode`, so the model can end a pi run; the night script starts
+  the next. `experiment` is refused until `experiment_set` has run in the pi process.
+- Each experiment measures a code change. qwen3-coder would call `experiment` without editing, as
+  if the tool made the change. The session's first experiment measures the unchanged code as its
+  baseline; after it, `experiment` is refused while no committed file under `src/` differs from the
+  last kept commit. A new file alone builds the same code, so it counts only with an edit to a file
+  that uses it, such as a `mod` line in `src/lib.rs`.
+
+pi reads qwen3-coder's tool calls itself rather than through Ollama's qwen3-coder parser (0.40.21),
+in `.pi/extensions/qwen3-coder-tool-calls/`
+(`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`):
+
+- Ollama's parser fails the whole model turn (`XML syntax error ... unexpected EOF`, upstream
+  ollama/ollama#14834) when a parameter is left open. qwen3-coder does that on every edit it writes
+  as nested `oldText`/`newText` parameters, so the model could not change code. The extension adds
+  `</tool_call>` to each request's stop list, so Ollama returns the call as text, and reads it the
+  way Qwen's reference parser does, nested edits included.
+- It also reads an `edits` list written as JSON with raw line breaks inside its strings, which pi
+  would otherwise refuse, and a bare `<function=NAME>` block written without `<tool_call>`.

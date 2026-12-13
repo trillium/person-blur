@@ -1,8 +1,10 @@
 #!/bin/bash
 # The benchmark pi-autoresearch runs after every experiment (it is .auto/measure.sh's body).
 # Release build, the GPU/CPU parity tests, then person-blur-bench on the 720p30 clip with
-# at least 3 repeats. Prints one metric line and exits 0, or exits 1 and prints none when
-# the quality floor is broken, which the loop records as a crash and reverts.
+# at least 3 repeats. Prints the metric and quality_loss and exits 0, or exits 1 and prints
+# neither when the quality floor is broken, which the loop records as a crash and reverts.
+# The session lists quality_loss as a second objective only so that pi-autoresearch applies
+# its keep margin (.pi/extensions/autoresearch-session/session.ts).
 #
 # Floor: the parity tests pass, and mask flicker (mask_flicker_pct) does not rise above
 # FLICKER_MAX. 4.97 was the same in 10 of 10 unchanged runs, so 5.02 leaves room only for
@@ -50,3 +52,4 @@ if awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }'; then
 fi
 
 echo "METRIC instructions_m_per_frame=$metric"
+echo "METRIC quality_loss=$quality"

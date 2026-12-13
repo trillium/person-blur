@@ -5,6 +5,8 @@
 # the model is missing the run fails, it never falls back to another model.
 #
 # Experiments are logged to .auto/log.jsonl (pi-autoresearch 2.x), each as keep or discard.
+# .pi/extensions/autoresearch-session/ holds them to autoresearch.md: one baseline per night,
+# then each experiment measures a change under src/, kept only when 0.5% better than the best.
 #
 # pi loads the project's .pi/ (the pinned pi-autoresearch and the extensions in .pi/extensions/)
 # only for a trusted project, and print mode cannot ask, so every run passes --approve. Print mode
@@ -40,10 +42,10 @@ summary() {
 }
 trap summary EXIT
 
-# One pi run ends when an agent run logs no experiment or a model turn fails; Ollama rejects
-# some qwen3-coder tool calls outright ("XML syntax error ... unexpected EOF"). Each new run is a
-# fresh session that resumes from .auto/prompt.md and .auto/log.jsonl. The loop stops at the
-# experiment cap, at ULTRA_NIGHT_DEADLINE, or after STALLED_RUNS runs in a row logged nothing.
+# One pi run ends when an agent run logs no experiment or a model turn fails. Each new run is a
+# fresh session that resumes from .auto/prompt.md and .auto/log.jsonl, with the same baseline.
+# The loop stops at the experiment cap, at ULTRA_NIGHT_DEADLINE, or after STALLED_RUNS runs in a
+# row logged nothing.
 STALLED_RUNS=${STALLED_RUNS:-5}
 logged() {
   if [ -f .auto/log.jsonl ]; then jq -s 'map(select(.status != null)) | length' .auto/log.jsonl; else echo 0; fi
@@ -53,7 +55,7 @@ while :; do
   before=$(logged)
   [ "$before" -lt "$MAX_EXPERIMENTS" ] || break
   [ -z "${ULTRA_NIGHT_DEADLINE:-}" ] || [ "$(date +%s)" -lt "$ULTRA_NIGHT_DEADLINE" ] || break
-  pi -p --approve --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Run up to $MAX_EXPERIMENTS experiments, then stop." \
+  pi -p --approve --model "$MODEL" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
     /wait-until-settled || echo "pi exited with status $?" >&2
   if [ "$(logged)" -gt "$before" ]; then stalled=0; else stalled=$((stalled + 1)); fi
   [ "$stalled" -lt "$STALLED_RUNS" ] || { echo "$STALLED_RUNS pi runs in a row logged no experiment; stopping" >&2; exit 1; }
