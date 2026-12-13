@@ -48,9 +48,19 @@ test("once a session has its baseline, an experiment with no change under src/ i
   const baseline = hasBaseline([FIRST_CONFIG, BASELINE_RUN].join("\n"));
   assert.equal(baseline, true);
 
-  assert.match(experimentRefusal({ setUp: true, baseline, changed: [] }) ?? "", /Nothing under src\/ differs/);
-  assert.match(experimentRefusal({ setUp: true, baseline, changed: ["README.md"] }) ?? "", /Nothing under src\/ differs/);
-  assert.equal(experimentRefusal({ setUp: true, baseline, changed: ["src/segment.rs"] }), undefined);
+  assert.match(experimentRefusal({ setUp: true, baseline, edited: [], added: [] }) ?? "", /No committed file under src\/ differs/);
+  assert.match(experimentRefusal({ setUp: true, baseline, edited: ["README.md"], added: [] }) ?? "", /No committed file under src\/ differs/);
+  assert.equal(experimentRefusal({ setUp: true, baseline, edited: ["src/segment.rs"], added: [] }), undefined);
+});
+
+// A later night run's experiment 3 was measured with only a new file, src/mask_optimized.rs, that no
+// module declared, so it built the same code; its model also left notes in src/optimization_notes.md.
+test("a new file under src/ that no committed file uses is not a code change", () => {
+  const baseline = hasBaseline([FIRST_CONFIG, BASELINE_RUN].join("\n"));
+  for (const added of [["src/mask_optimized.rs"], ["src/optimization_notes.md"]]) {
+    assert.match(experimentRefusal({ setUp: true, baseline, edited: [], added }) ?? "", new RegExp(`New files \\(${added[0]}\\)`));
+  }
+  assert.equal(experimentRefusal({ setUp: true, baseline, edited: ["src/lib.rs"], added: ["src/mask_optimized.rs"] }), undefined);
 });
 
 // A restart must not measure a second baseline: the settings line experiment_set writes in a
@@ -63,17 +73,18 @@ test("a settings line keeps the baseline and a new-segment config line drops it"
 
 // The baseline is what each change is measured against, so it measures the code as it was.
 test("a session's first experiment runs only on the unchanged code", () => {
-  assert.equal(experimentRefusal({ setUp: true, baseline: false, changed: [] }), undefined);
-  assert.match(experimentRefusal({ setUp: true, baseline: false, changed: ["src/lib.rs"] }) ?? "", /src\/lib\.rs/);
+  assert.equal(experimentRefusal({ setUp: true, baseline: false, edited: [], added: [] }), undefined);
+  assert.match(experimentRefusal({ setUp: true, baseline: false, edited: ["src/lib.rs"], added: [] }) ?? "", /src\/lib\.rs/);
+  assert.match(experimentRefusal({ setUp: true, baseline: false, edited: [], added: ["src/frame_pool.rs"] }) ?? "", /src\/frame_pool\.rs/);
 });
 
 // The 0.5% margin lasts only for the pi process whose experiment_set set it (see session.ts).
 test("an experiment waits for experiment_set in each pi process", () => {
-  assert.match(experimentRefusal({ setUp: false, baseline: true, changed: ["src/lib.rs"] }) ?? "", /Call experiment_set first/);
+  assert.match(experimentRefusal({ setUp: false, baseline: true, edited: ["src/lib.rs"], added: [] }) ?? "", /Call experiment_set first/);
 });
 
 // The project is a folder below the repository's top, as person-blur is.
-test("changed files are listed relative to the project folder, .auto/ and ignored files left out", (t) => {
+test("edited and new files are listed relative to the project folder, .auto/ and ignored files left out", (t) => {
   const repo = mkdtempSync(join(tmpdir(), "autoresearch-session-"));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const project = join(repo, "person-blur");
@@ -94,7 +105,7 @@ test("changed files are listed relative to the project folder, .auto/ and ignore
   writeFileSync(join(project, "target", "build.log"), "");
   writeFileSync(join(repo, "README.md"), "outside the project\n");
 
-  assert.deepEqual(changedFiles(project).sort(), ["src/frame_pool.rs", "src/lib.rs"]);
+  assert.deepEqual(changedFiles(project), { edited: ["src/lib.rs"], added: ["src/frame_pool.rs"] });
 });
 
 // The session document's rule: keep a change only when it beats the best kept run by 0.5%. This

@@ -29,7 +29,7 @@ export default function (pi: ExtensionAPI) {
     const reason = experimentRefusal({
       setUp,
       baseline: hasBaseline(readLog(ctx.cwd)),
-      changed: changedFiles(ctx.cwd),
+      ...changedFiles(ctx.cwd),
     });
     return reason ? { block: true, reason } : undefined;
   });

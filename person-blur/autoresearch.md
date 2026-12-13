@@ -31,8 +31,10 @@ always applies the same setup, whatever you pass: `instructions_m_per_frame` wit
 and `quality_loss` as a second objective with a negligible weight, there only so that
 pi-autoresearch applies the margin. Once the session has results it keeps them and its baseline.
 The first `experiment` of a session measures the unchanged code as the baseline. After it, an
-`experiment` with nothing changed under `src/` is refused. When you have no idea left, call
-`experiment_set` with only `mode` `off`: that ends this pi run, and the next one resumes the session.
+`experiment` is refused unless a file already committed under `src/` changed: a new file changes
+nothing until such a file uses it, such as a `mod` line in `src/lib.rs`. When you have no idea
+left, call `experiment_set` with only `mode` `off`: that ends this pi run, and the next one resumes
+the session.
 
 ## Quality floor (a run that breaks it is a failure and is reverted)
 

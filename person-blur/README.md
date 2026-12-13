@@ -232,8 +232,9 @@ does not do by itself (`node --test .pi/extensions/autoresearch-session/session.
   the next. `experiment` is refused until `experiment_set` has run in the pi process.
 - Each experiment measures a code change. qwen3-coder would call `experiment` without editing, as
   if the tool made the change. The session's first experiment measures the unchanged code as its
-  baseline; after it, `experiment` is refused while nothing under `src/` differs from the last kept
-  commit.
+  baseline; after it, `experiment` is refused while no committed file under `src/` differs from the
+  last kept commit. A new file alone builds the same code, so it counts only with an edit to a file
+  that uses it, such as a `mod` line in `src/lib.rs`.
 
 pi reads qwen3-coder's tool calls itself rather than through Ollama's qwen3-coder parser (0.40.21),
 in `.pi/extensions/qwen3-coder-tool-calls/`

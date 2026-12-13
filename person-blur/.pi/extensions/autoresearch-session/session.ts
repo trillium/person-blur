@@ -71,17 +71,23 @@ export function hasBaseline(logText: string): boolean {
   return [...segment].some(([run, status]) => status === "keep" && !ignored.has(run));
 }
 
-export interface ExperimentState {
+/** Files that differ from the last commit, relative to the project folder, .auto/ left out. */
+export interface Changes {
+  /** Committed files whose content differs. */
+  edited: readonly string[];
+  /** New files git does not ignore. */
+  added: readonly string[];
+}
+
+export interface ExperimentState extends Changes {
   /** experiment_set has applied SESSION_SETUP in this pi process. */
   setUp: boolean;
   /** The current segment has a baseline (`hasBaseline`). */
   baseline: boolean;
-  /** Files that differ from the last commit, relative to the project folder, .auto/ left out. */
-  changed: readonly string[];
 }
 
 /** Why `experiment` may not run now, or undefined when it may. Written for the model. */
-export function experimentRefusal({ setUp, baseline, changed }: ExperimentState): string | undefined {
+export function experimentRefusal({ setUp, baseline, edited, added }: ExperimentState): string | undefined {
   if (!setUp) {
     return (
       "Call experiment_set first. In this project it applies the session's fixed setup, with its 0.5% keep " +
@@ -89,6 +95,7 @@ export function experimentRefusal({ setUp, baseline, changed }: ExperimentState)
     );
   }
   if (!baseline) {
+    const changed = [...edited, ...added];
     if (changed.length === 0) return undefined;
     return (
       "The session has no baseline yet, and its first experiment must measure the unchanged code. " +
@@ -96,9 +103,17 @@ export function experimentRefusal({ setUp, baseline, changed }: ExperimentState)
       "Undo them (git checkout -- <file>, and delete new files), then call experiment again."
     );
   }
-  if (changed.some((file) => file.startsWith("src/"))) return undefined;
+  // A new file changes the build only through a committed one that uses it (a mod line, an
+  // include_str!), so a new file alone, such as notes or a module nothing declares, measures the
+  // same code again.
+  if (edited.some((file) => file.startsWith("src/"))) return undefined;
+  const addedInSrc = added.filter((file) => file.startsWith("src/"));
   return (
-    "Nothing under src/ differs from the last kept commit, so this experiment would measure the same code again. " +
+    "No committed file under src/ differs from the last kept commit, so this experiment would measure the same code again. " +
+    (addedInSrc.length > 0
+      ? `New files (${addedInSrc.join(", ")}) change nothing until a file the build already uses refers to them, ` +
+        "such as a mod line in src/lib.rs. "
+      : "") +
     "The experiment tool only builds and measures what is on disk; it never changes code. " +
     "First change one file you may edit (see .auto/prompt.md) with the edit or write tool, " +
     "then call experiment with a description of that change."
@@ -106,16 +121,16 @@ export function experimentRefusal({ setUp, baseline, changed }: ExperimentState)
 }
 
 /**
- * Tracked files that differ from HEAD and untracked files git does not ignore, relative to `cwd`,
- * .auto/ left out. git status would give them relative to the repository's top, which is above
- * the project folder.
+ * What differs from HEAD in `cwd`, relative to it. git status would give paths relative to the
+ * repository's top, which is above the project folder.
  */
-export function changedFiles(cwd: string): string[] {
+export function changedFiles(cwd: string): Changes {
   const git = (...args: string[]) =>
-    execFileSync("git", args, { cwd, encoding: "utf8" }).split("\0").filter((path) => path !== "");
-  const files = [
-    ...git("diff", "--name-only", "-z", "--relative", "HEAD", "--"),
-    ...git("ls-files", "-z", "--others", "--exclude-standard"),
-  ];
-  return [...new Set(files)].filter((path) => !path.startsWith(".auto/"));
+    execFileSync("git", args, { cwd, encoding: "utf8" })
+      .split("\0")
+      .filter((path) => path !== "" && !path.startsWith(".auto/"));
+  return {
+    edited: git("diff", "--name-only", "-z", "--relative", "HEAD", "--"),
+    added: git("ls-files", "-z", "--others", "--exclude-standard"),
+  };
 }
