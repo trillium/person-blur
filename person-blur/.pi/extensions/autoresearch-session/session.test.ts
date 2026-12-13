@@ -6,7 +6,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { SESSION_SETUP, changedFiles, experimentRefusal, hasBaseline } from "./session.ts";
+import { SESSION_SETUP, changedFiles, experimentRefusal, experimentSetInput, hasBaseline } from "./session.ts";
 
 // .auto/log.jsonl lines from a 15-minute night run on pi-autoresearch 2.4.0 (timing and notes cut).
 // Each restarted pi run called experiment_set with a metric, which wrote a config line that starts
@@ -22,7 +22,27 @@ const RESTART_CONFIG =
 const SETTINGS_CONFIG =
   '{"type":"config","name":"person-blur: fewer instructions per frame","metricName":"instructions_m_per_frame","metricUnit":"M","bestDirection":"lower","selectionStrategy":"geomean","maxRegressionPercent":null,"maxIterations":100,"experimentTimeGoalSeconds":240,"objectives":[{"name":"instructions_m_per_frame","unit":"M","direction":"lower","weight":1,"minDeltaPercent":0.5},{"name":"quality_loss","unit":"","direction":"lower","weight":0.000001}],"resetBaseline":false}';
 
-// The bug: in that run the model called experiment 10 times without editing a file, so every
+// A later night run's first experiment_set call and the one its model then made 98 times in 27
+// minutes: each was turned into the setup, whose mode "on" kept the loop going.
+const FIRST_SET_CALL = {
+  metric_name: "instructions_m_per_frame",
+  metric_unit: "millions",
+  direction: "lower",
+  min_delta_percent: "0.5",
+  objectives: [
+    { name: "instructions_m_per_frame", direction: "lower", unit: "millions", weight: 1 },
+    { name: "quality_loss", direction: "lower", unit: "", weight: 0.0001 },
+  ],
+  max_iterations: 100,
+};
+const STOP_CALL = { mode: "off" };
+
+test("experiment_set runs with the session's setup, except a call that stops the loop", () => {
+  assert.deepEqual(experimentSetInput(FIRST_SET_CALL), SESSION_SETUP);
+  assert.deepEqual(experimentSetInput(STOP_CALL), { mode: "off" });
+});
+
+// The bug: in the 15-minute run the model called experiment 10 times without editing a file, so every
 // logged experiment measured the unchanged code.
 test("once a session has its baseline, an experiment with no change under src/ is refused", () => {
   const baseline = hasBaseline([FIRST_CONFIG, BASELINE_RUN].join("\n"));

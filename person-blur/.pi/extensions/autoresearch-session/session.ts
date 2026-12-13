@@ -28,6 +28,18 @@ export const SESSION_SETUP = {
   mode: "on",
 } as const;
 
+/**
+ * The arguments experiment_set runs with in place of the model's `input`: the setup above, or only
+ * the mode when the call stops or pauses the loop.
+ */
+export function experimentSetInput(input: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  // The model stops its pi run this way when it has no idea left; the setup's mode "on" would
+  // undo that, and the model would call again until the night's deadline. A call with only a mode
+  // writes no config line, and the night script's next pi run resumes the session.
+  if (input.mode === "off" || input.mode === "paused") return { mode: input.mode };
+  return structuredClone(SESSION_SETUP) as Record<string, unknown>;
+}
+
 /** Whether the session's current segment, as .auto/log.jsonl records it, has a kept run: its baseline. */
 export function hasBaseline(logText: string): boolean {
   // Read the way pi-autoresearch 2.4.0 reads it (jsonl.ts, reconstructJsonlState): a config line

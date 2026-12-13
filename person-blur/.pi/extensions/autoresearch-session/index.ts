@@ -1,24 +1,28 @@
 // Holds the overnight loop to its session document: every experiment_set applies the session's
-// fixed setup (see session.ts for why pi-autoresearch 2.4.0 needs it in every pi process), and an
-// experiment runs only on a code change once the session has its baseline. Loads with the project's
-// other pi settings, which need project trust (`pi --approve`).
+// fixed setup (see session.ts for why pi-autoresearch 2.4.0 needs it in every pi process) unless
+// it stops or pauses the loop, and an experiment runs only on a code change once the session has
+// its baseline. Loads with the project's other pi settings, which need project trust
+// (`pi --approve`).
 //
 // Files are read relative to pi's working directory, the project folder the night script starts
 // pi in; .auto/config.json must not move pi-autoresearch elsewhere with `workingDir`.
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { SESSION_SETUP, changedFiles, experimentRefusal, hasBaseline } from "./session.ts";
+import { SESSION_SETUP, changedFiles, experimentRefusal, experimentSetInput, hasBaseline } from "./session.ts";
 
 export default function (pi: ExtensionAPI) {
   // Per pi process on purpose: the margin experiment_set sets is lost on the next process's reload.
   let setUp = false;
+  const setupCalls = new Set<string>();
 
   pi.on("tool_call", (event, ctx) => {
     if (event.toolName === "experiment_set") {
       const input = event.input as Record<string, unknown>;
+      const replacement = experimentSetInput(input);
       for (const key of Object.keys(input)) delete input[key];
-      Object.assign(input, structuredClone(SESSION_SETUP));
+      Object.assign(input, replacement);
+      if (replacement.mode === SESSION_SETUP.mode) setupCalls.add(event.toolCallId);
       return;
     }
     if (event.toolName !== "experiment") return;
@@ -31,7 +35,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("tool_result", (event) => {
-    if (event.toolName !== "experiment_set") return;
+    if (event.toolName !== "experiment_set" || !setupCalls.delete(event.toolCallId)) return;
     const text = event.content.flatMap((block) => (block.type === "text" ? [block.text] : [])).join("");
     // pi-autoresearch reports its own failures as text starting with ❌ or ⚠️, not as isError.
     if (event.isError || !text.startsWith("✅")) return;

@@ -227,8 +227,9 @@ does not do by itself (`node --test .pi/extensions/autoresearch-session/session.
   objectives, and a new pi process reads the objectives back without it. So every `experiment_set`
   call gets the session's fixed setup instead of its own arguments: the metric with the margin,
   plus `quality_loss` at a negligible weight, and a `mode`, so a call in a restarted pi run keeps
-  the results and baseline already logged instead of measuring a new baseline. `experiment` is
-  refused until `experiment_set` has run in the pi process.
+  the results and baseline already logged instead of measuring a new baseline. A call that stops
+  or pauses the loop keeps only its `mode`, so the model can end a pi run; the night script starts
+  the next. `experiment` is refused until `experiment_set` has run in the pi process.
 - Each experiment measures a code change. qwen3-coder would call `experiment` without editing, as
   if the tool made the change. The session's first experiment measures the unchanged code as its
   baseline; after it, `experiment` is refused while nothing under `src/` differs from the last kept
