@@ -88,14 +88,19 @@ test(
     // Node strips types only outside node_modules; pareto.ts imports nothing, so it loads alone.
     const source = stripTypeScriptTypes(readFileSync(pareto, "utf8"));
     const { classifyGeoMeanCandidate } = await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
-    // As experiment_set turns its objectives argument into the session's objectives.
-    const objectives = SESSION_SETUP.objectives.map((o) => ({
-      name: o.name,
-      unit: o.unit,
-      direction: o.direction,
-      weight: "weight" in o ? o.weight : 1,
-      ...("min_delta_percent" in o ? { minDeltaPercent: o.min_delta_percent } : {}),
-    }));
+    // As experiment_set turns its objectives argument into the session's objectives (index.ts):
+    // with fewer than 2 of weight above 0 it keeps none, and experiment then uses its one-metric
+    // rule, which has no margin.
+    const active = SESSION_SETUP.objectives
+      .map((o) => ({
+        name: o.name,
+        unit: o.unit,
+        direction: o.direction,
+        weight: "weight" in o ? o.weight : 1,
+        ...("min_delta_percent" in o ? { minDeltaPercent: o.min_delta_percent } : {}),
+      }))
+      .filter((o) => o.weight > 0);
+    const objectives = active.length >= 2 ? active : [];
     // The night run's third baseline and its floor quality reading.
     const kept = [{ run: 3, commit: "d4d92e9", description: "Baseline measurement", values: { instructions_m_per_frame: 56.81, quality_loss: 0.01 } }];
     const verdict = (instructions: number) =>
