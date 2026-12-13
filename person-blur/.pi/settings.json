@@ -1,0 +1,5 @@
+{
+  "packages": ["npm:pi-autoresearch@2.4.0"],
+  "defaultProvider": "ollama-local",
+  "defaultModel": "qwen3-coder:30b"
+}
