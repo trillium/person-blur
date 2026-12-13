@@ -17,8 +17,8 @@ const BASELINE_RUN =
   '{"run":1,"commit":"d4d92e9","metric":57.03,"metrics":{},"status":"keep","description":"Baseline measurement","timestamp":1797137344979,"segment":0,"confidence":null,"metricName":"instructions_m_per_frame","metricUnit":"M","direction":"lower"}';
 const RESTART_CONFIG =
   '{"type":"config","name":"Optimizing person-blur for lower instructions per frame","metricName":"instructions_m_per_frame","metricUnit":"M","bestDirection":"lower","selectionStrategy":"geomean","maxRegressionPercent":null,"maxIterations":100,"experimentTimeGoalSeconds":240}';
-// What experiment_set writes when the call names a mode (pi-autoresearch's configEntryPayload): a
-// settings line that keeps the segment.
+// The line experiment_set wrote in a restarted pi run of a later night run, once this project's
+// setup named a mode: a settings line that keeps the segment.
 const SETTINGS_CONFIG =
   '{"type":"config","name":"person-blur: fewer instructions per frame","metricName":"instructions_m_per_frame","metricUnit":"M","bestDirection":"lower","selectionStrategy":"geomean","maxRegressionPercent":null,"maxIterations":100,"experimentTimeGoalSeconds":240,"objectives":[{"name":"instructions_m_per_frame","unit":"M","direction":"lower","weight":1,"minDeltaPercent":0.5},{"name":"quality_loss","unit":"","direction":"lower","weight":0.000001}],"resetBaseline":false}';
 
