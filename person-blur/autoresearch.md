@@ -11,7 +11,7 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
 20 second, 600 frame clip `assets/speaker-720p30.mp4`, played at 30 fps to the GPU backend.
 
 - Metric: `instructions_m_per_frame`, instructions retired per timed frame in millions.
-- Direction: lower is better. The unchanged code reads about 56.8.
+- Direction: lower is better. The unchanged code reads about 56.1.
 - It repeats to within 0.16%, and is unaffected by other programs and clock speed, so a change
   is kept only when it is at least 0.5% better than the best kept run (`min_delta_percent` 0.5:
   the best kept reading divided by the new one is at least 1.005).
