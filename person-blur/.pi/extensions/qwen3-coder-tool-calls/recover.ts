@@ -32,7 +32,8 @@
 //     </parameter>
 //     </function>
 //
-// - A list or object written as JSON with raw line breaks inside its strings.
+// - A list or object written as JSON with raw line breaks inside its strings, and sometimes raw
+//   double quotes too: the code goes in as it stands, as in "oldText":"...expect("sized above")...".
 
 export interface ToolSchema {
   name: string;
@@ -156,7 +157,7 @@ function typed(raw: string, types: readonly string[]): unknown {
     if (Number.isFinite(value) && (types.includes("number") || Number.isInteger(value))) return value;
   }
   if (types.includes("array") || types.includes("object")) {
-    const value = parseJson(raw) ?? parseJson(escapeControlCharactersInStrings(raw));
+    const value = parseJson(raw) ?? parseJson(repairJson(raw));
     if (Array.isArray(value) ? types.includes("array") : value !== null && typeof value === "object" && types.includes("object")) {
       return value;
     }
@@ -165,7 +166,8 @@ function typed(raw: string, types: readonly string[]): unknown {
   return raw;
 }
 
-function parseJson(text: string): unknown {
+function parseJson(text: string | undefined): unknown {
+  if (text === undefined) return undefined;
   try {
     return JSON.parse(text);
   } catch {
@@ -173,21 +175,114 @@ function parseJson(text: string): unknown {
   }
 }
 
-// JSON allows no raw control characters inside a string; escaping them there keeps the line
-// breaks of the code the model wrote.
-function escapeControlCharactersInStrings(json: string): string {
-  let out = "";
-  let inString = false;
-  let escaped = false;
-  for (const char of json) {
-    if (inString && !escaped && char < " ") {
-      out += JSON.stringify(char).slice(1, -1);
+type Expect = "value" | "value or ]" | "key" | "key or }" | ":" | "after value";
+
+interface Choice {
+  /** Where the raw quote read as a string's end stands. */
+  quote: number;
+  stack: string;
+  written: number;
+}
+
+const JSON_SPACE = /[ \t\n\r]*/y;
+const JSON_ESCAPE = /\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})/y;
+const JSON_LITERAL = /-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/y;
+// Each wrong end costs a few steps when the text after it stops reading as JSON at once, as code
+// does. A text built to read on for long after many wrong ends could take time exponential in
+// its quotes; past this many steps it stays text. A model answer is far shorter than this, so a
+// text read without going back always finishes.
+const STEP_LIMIT = 1_000_000;
+
+// The JSON the model meant: `json` with each raw control character (a line break, a tab) or raw
+// double quote inside a string escaped, or undefined when no reading of its quotes is JSON. A raw
+// quote inside a value is first read as the value's end. When the text after it then stops reading
+// as JSON, reading goes back to the latest quote so read and takes it as part of the value. A key
+// ends at its first quote, so Rust code such as `.args(["-v", "error"])` inside a value cannot pass
+// for `"-v"` ending the value and `"error"` starting the next key.
+function repairJson(json: string): string | undefined {
+  const written: string[] = [];
+  const choices: Choice[] = [];
+  let stack = ""; // the closing bracket of each open list or object, innermost last
+  let expect: Expect = "value";
+  let inString: "key" | "value" | undefined;
+  let at = 0;
+
+  const readOutsideString = (): boolean => {
+    JSON_SPACE.lastIndex = at;
+    JSON_SPACE.exec(json);
+    written.push(json.slice(at, JSON_SPACE.lastIndex));
+    at = JSON_SPACE.lastIndex;
+    const char = json[at];
+    const wantsValue = expect === "value" || expect === "value or ]";
+    if (char === undefined) return false;
+    if (char === '"' && (wantsValue || expect === "key" || expect === "key or }")) {
+      inString = wantsValue ? "value" : "key";
+    } else if ((char === "{" || char === "[") && wantsValue) {
+      stack += char === "{" ? "}" : "]";
+      expect = char === "{" ? "key or }" : "value or ]";
+    } else if (
+      (char === "]" && expect === "value or ]") ||
+      (char === "}" && expect === "key or }") ||
+      (char === stack.at(-1) && expect === "after value")
+    ) {
+      stack = stack.slice(0, -1);
+      expect = "after value";
+    } else if (char === ":" && expect === ":") {
+      expect = "value";
+    } else if (char === "," && stack !== "" && expect === "after value") {
+      expect = stack.endsWith("}") ? "key" : "value";
+    } else if (wantsValue) {
+      JSON_LITERAL.lastIndex = at;
+      const literal = JSON_LITERAL.exec(json)?.[0];
+      if (!literal) return false;
+      written.push(literal);
+      at += literal.length;
+      expect = "after value";
+      return true;
+    } else {
+      return false;
+    }
+    written.push(char);
+    at += 1;
+    return true;
+  };
+
+  const readInString = (): boolean => {
+    const char = json[at];
+    if (char === undefined) return false;
+    if (char === "\\") {
+      JSON_ESCAPE.lastIndex = at;
+      const escape = JSON_ESCAPE.exec(json)?.[0];
+      if (!escape) return false;
+      written.push(escape);
+      at += escape.length;
+      return true;
+    }
+    if (char === '"') {
+      if (inString === "value") choices.push({ quote: at, stack, written: written.length });
+      expect = inString === "key" ? ":" : "after value";
+      inString = undefined;
+    }
+    written.push(char < " " ? JSON.stringify(char).slice(1, -1) : char);
+    at += 1;
+    return true;
+  };
+
+  for (let step = 0; step < STEP_LIMIT; step++) {
+    if (!inString && expect === "after value" && stack === "") {
+      JSON_SPACE.lastIndex = at;
+      JSON_SPACE.exec(json);
+      if (JSON_SPACE.lastIndex === json.length) return written.join("") + json.slice(at);
+    } else if (inString ? readInString() : readOutsideString()) {
       continue;
     }
-    out += char;
-    if (escaped) escaped = false;
-    else if (char === "\\") escaped = inString;
-    else if (char === '"') inString = !inString;
+    const choice = choices.pop();
+    if (!choice) return undefined;
+    stack = choice.stack;
+    written.length = choice.written;
+    written.push('\\"');
+    at = choice.quote + 1;
+    inString = "value";
   }
-  return out;
+  return undefined;
 }
