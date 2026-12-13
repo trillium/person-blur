@@ -26,3 +26,15 @@ test("a bare function block from qwen3-coder becomes a bash call", () => {
     calls: [{ name: "bash", arguments: { command: "ls -la" } }],
   });
 });
+
+// The same model answered a request with a short system message this way, the sentence first.
+test("the sentence before a bare function block stays as the answer's text", () => {
+  const answer =
+    "I'll use the bash tool to list the files in the current directory.\n\n" +
+    "<function=bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>";
+
+  assert.deepEqual(recoverToolCalls(answer, [bash]), {
+    text: "I'll use the bash tool to list the files in the current directory.",
+    calls: [{ name: "bash", arguments: { command: "ls -la" } }],
+  });
+});
