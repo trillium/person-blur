@@ -209,7 +209,7 @@ build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720
 
 `scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
 to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
-another model, branches, and runs `pi -p --approve "/autoresearch ..." /wait-until-settled` with
+another model, branches, and runs `pi -p --approve --mode json "/autoresearch ..." /wait-until-settled` with
 `MAX_EXPERIMENTS` (default 100). pi reads the project's `.pi/` only for a trusted project and print mode
 cannot ask, so without `--approve` neither pi-autoresearch nor the extensions in `.pi/extensions/` load.
 Print mode exits as soon as `/autoresearch` returns, which aborts the loop it just started;
@@ -219,6 +219,22 @@ fresh one that resumes from `.auto/`, until the cap, `ULTRA_NIGHT_DEADLINE` (epo
 `STALLED_RUNS` (default 5) runs in a row that log nothing.
 Each experiment is a line in `.auto/log.jsonl` with status `keep` or `discard` (`crash` and
 `checks_failed` also revert). A kept experiment is committed on the loop's branch.
+
+ultra-night stops a job whose output has not grown for 30 minutes, and pi's text mode prints nothing
+until it exits. So pi's JSON event stream goes through `scripts/pi-progress.mjs`
+(`node --test scripts/pi-progress.test.mjs`), which prints one line per tool start and end, per model
+turn end and per error, each after the local time, as in this experiment of a run on ultra:
+
+```
+21:19:01 tool experiment start: Try reusing input tensor in model call
+21:20:18 tool experiment end (ok, 77.1 s): ✅ KEEP #2: Try reusing input tensor in model call
+21:20:18 turn end (toolUse, 78.9 s, 8105 tokens in, 70 out): Now let me run a second experiment with a potential optimization:
+```
+
+Token deltas print nothing themselves; while they arrive, a `model writing` line follows once a minute
+has passed since the last line. Nothing prints on a timer, so a model server that hangs still leaves the
+log silent and ultra-night stops it as a stall. The pipe keeps pi's exit status, but in JSON mode pi exits
+0 after a failed model turn too; its `turn end (error, ...)` and `error:` lines say so.
 
 `.pi/extensions/autoresearch-session/` holds the loop to `autoresearch.md`, which pi-autoresearch 2.4.0
 does not do by itself (`node --test .pi/extensions/autoresearch-session/session.test.ts`):
