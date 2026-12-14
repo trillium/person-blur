@@ -9,9 +9,10 @@
 #                     again), or an OAuth client secret ending in ?ephemeral=true&preauthorized=true.
 #                     It is written to a 0600 file for `tailscale up --auth-key=file:` and deleted
 #                     once up returns, so it is never on a command line.
-#   TS_TAG            the tag the node must carry (default tag:autoresearch). Joining fails when the
-#                     key may not use it, and the box leaves again when it comes up without it, so an
-#                     untagged key never gives the box a user's access.
+#   TS_TAG            the tag the node must carry (default tag:autoresearch). An auth key brings its
+#                     own tags; an OAuth client secret asks for this one. Either way the box leaves
+#                     again when it comes up without it, so an untagged key never gives the box a
+#                     user's access.
 #   TS_CONTROL_URL    another control server (the tests use a local headscale); default Tailscale's
 #   TAILNET_MODE      auto (default): a kernel TUN interface when /dev/net/tun exists and the box has
 #                     root, otherwise userspace networking; or tun, or userspace
@@ -107,8 +108,11 @@ up() {
   [ -S "$sock" ] || { tail -n 20 "$dir/tailscaled.log" >&2; down; echo "tailnet: tailscaled did not start" >&2; return 1; }
 
   ( umask 077 && printf '%s' "$TS_AUTHKEY" >"$dir/authkey" )
-  local up_args=(up --auth-key="file:$dir/authkey" --advertise-tags="$tag" --hostname="${TS_HOSTNAME:-autoresearch-$(hostname -s 2>/dev/null || echo box)-$$}"
+  local up_args=(up --auth-key="file:$dir/authkey" --hostname="${TS_HOSTNAME:-autoresearch-$(hostname -s 2>/dev/null || echo box)-$$}"
     --shields-up --accept-dns=false --accept-routes=false --timeout=90s)
+  # Tailscale registers a node from an OAuth client secret only when it asks for its tags. An auth
+  # key's own tags are the node's, and headscale refuses any tag asked for on top of them.
+  case $TS_AUTHKEY in tskey-client-*) up_args+=(--advertise-tags="$tag") ;; esac
   [ -z "${TS_CONTROL_URL:-}" ] || up_args+=(--login-server="$TS_CONTROL_URL")
   if ! ts "${up_args[@]}" >"$dir/up.log" 2>&1; then
     rm -f "$dir/authkey"

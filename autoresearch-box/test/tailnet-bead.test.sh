@@ -105,7 +105,9 @@ derp:
   urls:
     - https://controlplane.tailscale.com/derpmap/default
   auto_update_enabled: false
-ephemeral_node_inactivity_timeout: 65s
+node:
+  ephemeral:
+    inactivity_timeout: 65s
 database:
   type: sqlite
   sqlite:
