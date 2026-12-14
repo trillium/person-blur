@@ -72,33 +72,56 @@ pub fn kernel_weights(kernel: Kernel, radius: u32) -> Vec<f32> {
 }
 
 /// Separable Gaussian blur of the mask with clamp-to-edge borders; radius 0 copies it.
+///
+/// Each output value sums its taps in the same order, `-radius..=radius`, as a plain per-pixel
+/// loop would, so the result is the same to the bit; the interior skips the edge clamp and the
+/// vertical pass runs a whole row at a time.
 pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
     if radius == 0 {
         return mask.clone();
     }
     let weights = kernel_weights(Kernel::Gaussian, radius);
-    let r = radius as isize;
-    let (w, h) = (mask.width as isize, mask.height as isize);
+    let r = radius as usize;
+    let (w, h) = (mask.width, mask.height);
     let mut tmp = vec![0.0f32; mask.data.len()];
-    for y in 0..h {
-        for x in 0..w {
+    for (src, dst) in mask.data.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+        let clamped = |x: usize, k: usize| src[(x + k).saturating_sub(r).min(w - 1)];
+        let edge = |x: usize| {
             let mut acc = 0.0;
-            for k in -r..=r {
-                let sx = (x + k).clamp(0, w - 1);
-                acc += weights[(k + r) as usize] * mask.data[(y * w + sx) as usize];
+            for (k, &wk) in weights.iter().enumerate() {
+                acc += wk * clamped(x, k);
             }
-            tmp[(y * w + x) as usize] = acc;
+            acc
+        };
+        if w > 2 * r {
+            for x in 0..r {
+                dst[x] = edge(x);
+            }
+            for (x, out) in dst.iter_mut().enumerate().take(w - r).skip(r) {
+                let taps = &src[x - r..=x + r];
+                let mut acc = 0.0;
+                for (&wk, &v) in weights.iter().zip(taps) {
+                    acc += wk * v;
+                }
+                *out = acc;
+            }
+            for x in w - r..w {
+                dst[x] = edge(x);
+            }
+        } else {
+            for (x, out) in dst.iter_mut().enumerate() {
+                *out = edge(x);
+            }
         }
     }
     let mut out = vec![0.0f32; mask.data.len()];
-    for y in 0..h {
-        for x in 0..w {
-            let mut acc = 0.0;
-            for k in -r..=r {
-                let sy = (y + k).clamp(0, h - 1);
-                acc += weights[(k + r) as usize] * tmp[(sy * w + x) as usize];
+    for (y, row) in out.chunks_exact_mut(w).enumerate() {
+        for (k, &wk) in weights.iter().enumerate() {
+            let sy = (y + k).saturating_sub(r).min(h - 1);
+            let src = &tmp[sy * w..(sy + 1) * w];
+            for (o, &v) in row.iter_mut().zip(src) {
+                *o += wk * v;
             }
-            out[(y * w + x) as usize] = acc;
         }
     }
     Mask::new(mask.width, mask.height, out)

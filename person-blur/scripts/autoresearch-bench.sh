@@ -51,6 +51,9 @@ fi
 KEEP_RATIO=${KEEP_RATIO:-1.005}
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
 
+# On a Linux box with no GPU, install the software Vulkan driver, ffmpeg and valgrind when missing.
+scripts/linux-setup.sh
+
 source scripts/resource-guard.sh
 wait_for_headroom
 

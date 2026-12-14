@@ -10,7 +10,7 @@ src=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 mkdir -p "$work/scripts" "$work/tuning" "$work/bin" "$work/.auto"
-cp "$src/scripts/autoresearch-bench.sh" "$src/scripts/resource-guard.sh" "$work/scripts/"
+cp "$src/scripts/autoresearch-bench.sh" "$src/scripts/resource-guard.sh" "$src/scripts/linux-setup.sh" "$work/scripts/"
 printf '#!/bin/bash\nexit 0\n' > "$work/bin/cargo"
 cat > "$work/tuning/measure.sh" <<'M'
 #!/bin/bash
@@ -29,7 +29,7 @@ fail=0
 run() { # run <readings...>: prints the bench's stdout, stderr after it
   rm -f "$work/calls"
   printf '%s\n' "$@" > "$work/readings"
-  (cd "$work" && env -u INFINITARY_LOAD_HOLD PATH="$work/bin:$PATH" INFINITARY_LOAD_HOLD=1 MIN_FREE_MEM_MIB=1 MAX_LOAD_PER_CPU=1000 GUARD_POLL_S=0.2 scripts/autoresearch-bench.sh 2>&1)
+  (cd "$work" && env -u INFINITARY_LOAD_HOLD PATH="$work/bin:$PATH" INFINITARY_LOAD_HOLD=1 AUTORESEARCH_SKIP_LINUX_SETUP=1 MIN_FREE_MEM_MIB=1 MAX_LOAD_PER_CPU=1000 GUARD_POLL_S=0.2 scripts/autoresearch-bench.sh 2>&1)
   echo "calls=$(cat "$work/calls")"
 }
 expect() { # expect <name> <pattern> <output>
