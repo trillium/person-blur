@@ -109,10 +109,18 @@ impl Segmenter for SelfieSegmenter {
         ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
         // A push loop rather than map(..).collect(): with rustc 1.100 it measured about 1.2%
         // fewer instructions per frame in scripts/autoresearch-bench.sh for the same values.
-        let mut data = Vec::with_capacity(width * height);
-        for v in alphas.iter() {
-            data.push(v.clamp(0.0, 1.0));
-        }
+        // The output is contiguous, so clamp through a plain slice, which the compiler can
+        // vectorize; the ndarray iterator stays as the fallback for a strided view.
+        let data: Vec<f32> = match alphas.as_slice() {
+            Some(values) => values.iter().map(|v| v.clamp(0.0, 1.0)).collect(),
+            None => {
+                let mut data = Vec::with_capacity(width * height);
+                for v in alphas.iter() {
+                    data.push(v.clamp(0.0, 1.0));
+                }
+                data
+            }
+        };
         Ok(Mask::new(width, height, data))
     }
 }
