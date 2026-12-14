@@ -204,7 +204,9 @@ quality floor, the files the loop may edit). `scripts/autoresearch-bench.sh` is 
 build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720p30.mp4` with at least
 3 repeats; it prints `METRIC` lines for the metric and `quality_loss`, or exits 1 if a test fails,
 `mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor. Inside Infinitary it runs under
-`infinitary-load-axi run --processors 20`, so other heavy runs wait. `.pi/settings.json` pins
+`infinitary-load-axi run --processors 20`, so other heavy runs wait. A night already inside a hold
+(`INFINITARY_LOAD_HOLD` set) runs it directly, since a nested run from pi-autoresearch's detached
+spawn is refused, so that hold must declare at least 20 processors and 4096 MiB. `.pi/settings.json` pins
 `pi-autoresearch` 2.4.0 and the local model.
 
 `scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied

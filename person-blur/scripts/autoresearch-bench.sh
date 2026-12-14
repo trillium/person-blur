@@ -10,13 +10,15 @@
 # FLICKER_MAX. 4.97 was the same in 10 of 10 unchanged runs, so 5.02 leaves room only for
 # rounding. Output differing from a mask-256, every-frame reference is also a failure.
 #
-# Run from anywhere. When the Infinitary load line is present it re-runs itself inside
-# `infinitary-load-axi run --processors 20`, so other heavy runs wait and the reading is clean.
+# Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
+# itself inside `infinitary-load-axi run --processors 20`, so other heavy runs wait and the reading
+# is clean. Inside a hold (INFINITARY_LOAD_HOLD set, as in a night run) it runs directly, because a
+# nested run from a detached spawn (pi-autoresearch's) is refused; that night's own hold must
+# declare at least 20 processors and 4096 MiB.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ -z "${AUTORESEARCH_BENCH_LOADED:-}" ] && command -v infinitary-load-axi >/dev/null 2>&1; then
-  export AUTORESEARCH_BENCH_LOADED=1
+if [ -z "${INFINITARY_LOAD_HOLD:-}" ] && command -v infinitary-load-axi >/dev/null 2>&1; then
   exec infinitary-load-axi run --processors 20 --memory-mib 4096 -- "$0" "$@"
 fi
 
