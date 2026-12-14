@@ -107,10 +107,10 @@ impl Segmenter for SelfieSegmenter {
         let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
         let alphas = outputs[0].to_plain_array_view::<f32>()?;
         ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
-        // A push loop rather than map(..).collect(): with rustc 1.100 it measured about 1.2%
-        // fewer instructions per frame in scripts/autoresearch-bench.sh for the same values.
         // The output is contiguous, so clamp through a plain slice, which the compiler can
-        // vectorize; the ndarray iterator stays as the fallback for a strided view.
+        // vectorize. A strided view falls back to the ndarray iterator, filled with a push loop:
+        // over that iterator, with rustc 1.100, a push loop measured about 1.2% fewer
+        // instructions per frame than map(..).collect() in scripts/autoresearch-bench.sh.
         let data: Vec<f32> = match alphas.as_slice() {
             Some(values) => values.iter().map(|v| v.clamp(0.0, 1.0)).collect(),
             None => {
