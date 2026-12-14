@@ -17,7 +17,7 @@ CLIP=${CLIP:-assets/speaker-720p30.mp4}
 # Frames whose output is compared with the reference run's: spread over the clip.
 SNAPSHOTS=${SNAPSHOTS:-30,150,300,450,570}
 
-[ -f "$CLIP" ] || { echo "missing $CLIP: run scripts/fetch-assets.sh" >&2; exit 1; }
+[ -f "$CLIP" ] || { echo "missing $CLIP" >&2; exit 1; }
 log=$(mktemp)
 trap 'rm -f "$log"; rm -rf "${out:-}"' EXIT
 out=$(mktemp -d)

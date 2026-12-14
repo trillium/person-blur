@@ -42,7 +42,6 @@ pi --list-models 2>/dev/null | grep -q 'ollama-local.*qwen3-coder:30b' \
 [ -z "$(git status --porcelain --untracked-files=no -- .)" ] \
   || { echo "tree is not clean: commit or discard first" >&2; exit 1; }
 
-scripts/fetch-assets.sh >/dev/null
 STAMP=$(date +%Y%m%d-%H%M)
 git switch -c "autoresearch/$STAMP"
 

@@ -1,5 +1,5 @@
 //! The tuning kit's readings, end to end: the bench on the real model and clip prints the
-//! METRIC lines pi-autoresearch reads. Needs `assets/` and a GPU, so it is ignored by default:
+//! METRIC lines pi-autoresearch reads. Needs a GPU, so it is ignored by default:
 //! `cargo test --release --test bench_metrics -- --include-ignored`.
 
 use std::collections::HashMap;
@@ -31,7 +31,7 @@ fn metrics(variants: &Path) -> HashMap<String, f64> {
 /// Intent: a candidate equal to the reference reads at the quality floor, and cutting the mask
 /// size and the model cadence reads as quality lost and instructions saved.
 #[test]
-#[ignore = "needs assets/ and a GPU"]
+#[ignore = "needs a GPU"]
 fn the_shipped_candidate_reads_no_quality_loss_and_a_cheaper_one_reads_some() {
     let shipped = metrics(Path::new("tuning/candidate.toml"));
     assert!(shipped["quality_mask_diff_pct"] <= 0.001, "{shipped:?}");

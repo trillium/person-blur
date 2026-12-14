@@ -108,7 +108,7 @@ impl Default for EdgeConfig {
 pub struct Config {
     pub backend: Backend,
     pub debug: DebugView,
-    /// The segmentation model, fetched by `scripts/fetch-assets.sh`.
+    /// The segmentation model; the repository keeps it in `assets/`.
     pub model_path: PathBuf,
     pub segmentation: SegmentationConfig,
     pub blur: BlurConfig,

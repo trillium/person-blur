@@ -1,8 +1,6 @@
 //! Source: the plugin brief, "a small C API (create from config and model path, push a small
 //! RGBA frame at model size, read the smoothed and edge-softened mask pair, destroy) reusing
 //! SelfieSegmenter, MaskSmoother, blur_mask and every_n_frames unchanged".
-//! Tests that load the model are ignored by default: run `scripts/fetch-assets.sh` and then
-//! `cargo test --release -p person-blur-capi -- --include-ignored`.
 
 use std::ffi::{c_char, CString};
 use std::path::{Path, PathBuf};
@@ -14,7 +12,7 @@ use person_blur_capi::*;
 
 fn asset(name: &str) -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets").join(name);
-    assert!(p.exists(), "{} is missing; run scripts/fetch-assets.sh", p.display());
+    assert!(p.exists(), "{} is missing from the checkout", p.display());
     p
 }
 
@@ -90,7 +88,6 @@ fn read(h: *mut PbHandle, w: usize, hh: usize) -> Vec<f32> {
 }
 
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn the_mask_pair_matches_the_crates_own_pipeline_after_the_mask_settles() {
     let (frame, rgba) = clip_frame_at_model_size();
     let (w, h) = (256usize, 144usize);
@@ -127,7 +124,6 @@ fn the_mask_pair_matches_the_crates_own_pipeline_after_the_mask_settles() {
 }
 
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn the_model_runs_only_on_every_nth_frame() {
     let (_, rgba) = clip_frame_at_model_size();
     let mut cfg = pb_default_config();
@@ -145,7 +141,6 @@ fn the_model_runs_only_on_every_nth_frame() {
 }
 
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn a_frame_that_is_not_a_model_size_is_refused_with_a_message() {
     let (handle, msg) = create(pb_default_config(), &asset("selfie_segmentation_landscape.onnx"));
     assert!(!handle.is_null(), "{msg}");
@@ -165,7 +160,6 @@ fn a_frame_that_is_not_a_model_size_is_refused_with_a_message() {
 // A caller that follows the header (push when wanted, skip when not) must see the model run on
 // every nth frame and the smoothed mask keep moving in between.
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn a_caller_that_skips_unwanted_frames_keeps_the_mask_updating_every_nth_frame() {
     let (_, rgba) = clip_frame_at_model_size();
     let mut cfg = pb_default_config();
@@ -198,7 +192,6 @@ fn a_caller_that_skips_unwanted_frames_keeps_the_mask_updating_every_nth_frame()
 }
 
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn a_skip_before_any_frame_is_refused_and_levers_change_in_place() {
     let (_, rgba) = clip_frame_at_model_size();
     let (handle, msg) = create(pb_default_config(), &asset("selfie_segmentation_landscape.onnx"));

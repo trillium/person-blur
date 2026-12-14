@@ -9,15 +9,14 @@ Choices, measurements and sources are in [REPORT.md](./REPORT.md).
 ## Set up
 
 ```sh
-scripts/fetch-assets.sh          # model and test clip into assets/, checksums verified
-                                 # (--model-only skips the clip and needs no ffmpeg)
 cargo build --release
 ```
 
-`fetch-assets.sh` downloads two public files, neither of which is committed:
+`assets/` holds the two inputs, so nothing is downloaded (sources, licenses and checksums in
+[assets/README.md](./assets/README.md)):
 
-- MediaPipe Selfie Segmentation, landscape variant, as an ONNX export (Apache-2.0).
-- A public-domain NIOSH interview from Wikimedia Commons, cut to a 20 second 720p30 clip.
+- MediaPipe Selfie Segmentation, landscape variant, as an ONNX export (Apache-2.0, 451 KiB).
+- A public-domain NIOSH interview from Wikimedia Commons, cut to a 20 second 720p30 clip (11.2 MiB).
 
 The demo and harness read and write video through the `ffmpeg` and `ffprobe` command-line tools.
 The harness reads power through [`macmon`](https://github.com/vladkens/macmon) when given
@@ -78,7 +77,7 @@ needs; the kit does not install it or run it. The extension keeps `.auto/` out o
 config being tuned lives in the tracked `tuning/candidate.toml`, and the scripts are copied in:
 
 ```sh
-scripts/fetch-assets.sh && cargo build --release
+cargo build --release
 mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
 .auto/checks.sh --record      # once, on the untouched branch: reference stills for the output check
 .auto/measure.sh              # prints the METRIC lines of one measurement, about 90 seconds
@@ -192,8 +191,8 @@ at most 0.07.
 ## Tests
 
 ```sh
-cargo test --release                          # unit tests and GPU/CPU parity (needs a GPU)
-cargo test --release -- --include-ignored     # also runs the model on the clip and the bench's METRIC output (needs assets/)
+cargo test --release                          # unit tests, the model on the clip, and GPU/CPU parity (needs a GPU)
+cargo test --release -- --include-ignored     # also runs the bench on the clip and checks its METRIC output (needs a GPU)
 cargo clippy --all-targets -- -D warnings
 ```
 

@@ -16,13 +16,12 @@ The model runs on the CPU. The mask goes back up as a small float texture.
 obs-person-blur/scripts/build-bundle.sh
 ```
 
-One script fetches the model (and its Apache-2.0 license text) with
-`person-blur/scripts/fetch-assets.sh --model-only`, builds the Rust static library, builds the
-filter with CMake against the libobs headers of OBS 32.0 and the SIMDe headers they need,
-assembles `dist/person-blur.plugin` and signs it ad hoc. No keychain or certificate is used.
-The headers are 32.0 on purpose: OBS refuses a plugin built for a newer release than it runs,
-and a 32.0 plugin loads in every 32.x. Needs cargo, cmake, git, curl and the Xcode command
-line tools. Nothing it downloads is committed: not the model, not the OBS sources.
+One script builds the Rust static library, builds the filter with CMake against the libobs
+headers of OBS 32.0 and the SIMDe headers they need, assembles `dist/person-blur.plugin` with the
+model and its Apache-2.0 license text from `person-blur/assets/`, and signs it ad hoc. No keychain
+or certificate is used. The headers are 32.0 on purpose: OBS refuses a plugin built for a newer
+release than it runs, and a 32.0 plugin loads in every 32.x. Needs cargo, cmake, git and the
+Xcode command line tools. The OBS and SIMDe sources it clones are not committed.
 
 ## Install
 
@@ -63,7 +62,7 @@ obs-person-blur/scripts/check.sh live   /path/to/OBS.app   # moving source, sett
 ```
 
 All three run through `harness/pb-harness.c`, a headless libobs program using the OBS release's own
-libobs with the OpenGL renderer. All three need `person-blur/scripts/fetch-assets.sh` run first (the clip and the model).
+libobs with the OpenGL renderer. All three read the clip and the model from `person-blur/assets/`.
 
 ## Limits
 

@@ -270,7 +270,6 @@ mod tests {
     // every_n after the config's own `true`. The pending lever is staged by hand here, with wants
     // left false, to stand in for that overwrite.
     #[test]
-    #[ignore = "needs assets from scripts/fetch-assets.sh"]
     fn a_refused_skip_leaves_the_next_call_a_push() {
         let model = CString::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../assets/selfie_segmentation_landscape.onnx")).unwrap();
         let mut cfg = pb_default_config();
