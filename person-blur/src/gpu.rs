@@ -58,7 +58,12 @@ impl GpuContext {
             power_preference: wgpu::PowerPreference::LowPower,
             ..Default::default()
         }))
-        .map_err(|e| anyhow!("no GPU adapter: {e}"))?;
+        .map_err(|e| {
+            anyhow!(
+                "no GPU adapter: {e}. Without a GPU, install Mesa's software Vulkan driver \
+                 (lavapipe; on Ubuntu the mesa-vulkan-drivers package)"
+            )
+        })?;
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
         let required_features = if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -69,6 +74,12 @@ impl GpuContext {
         }))
         .context("requesting GPU device")?;
         Ok(GpuContext { device, queue, adapter: adapter.get_info(), timestamps })
+    }
+
+    /// The adapter is a software renderer running on the CPU, such as Mesa's lavapipe, which
+    /// wgpu picks on a machine without a GPU. Its GPU times are not a GPU's.
+    pub fn is_software(&self) -> bool {
+        self.adapter.device_type == wgpu::DeviceType::Cpu
     }
 
     fn wait(&self) -> Result<()> {

@@ -14,12 +14,14 @@ cp "$src/scripts/autoresearch-bench.sh" "$src/scripts/resource-guard.sh" "$work/
 printf '#!/bin/bash\nexit 0\n' > "$work/bin/cargo"
 cat > "$work/tuning/measure.sh" <<'M'
 #!/bin/bash
-# Prints the next line of $READINGS: "metric flicker quality mem_steady cpu_ms".
+# Prints the next line of $READINGS: "metric flicker quality mem_steady cpu_ms [software_gpu_instructions]".
 dir=$(dirname "$0")/..
 n=$(cat "$dir/calls" 2>/dev/null || echo 0)
 echo $((n + 1)) > "$dir/calls"
-read -r metric flicker quality mem cpu < <(sed -n "$((n + 1))p" "$dir/readings")
+read -r metric flicker quality mem cpu sw < <(sed -n "$((n + 1))p" "$dir/readings")
 printf 'METRIC instructions_m_per_frame=%s\nMETRIC mask_flicker_pct=%s\nMETRIC quality_loss=%s\nMETRIC mem_steady_growth_mb=%s\nMETRIC cpu_ms_per_frame=%s\n' "$metric" "$flicker" "$quality" "$mem" "$cpu"
+# As the bench prints them on a machine whose GPU is a software renderer.
+[ -z "$sw" ] || printf 'METRIC software_gpu=1\nMETRIC software_gpu_instructions_m_per_frame=%s\n' "$sw"
 M
 chmod +x "$work/bin/cargo" "$work/tuning/measure.sh" "$work/scripts/"*.sh
 
@@ -56,9 +58,24 @@ expect "a reading the second time shows no gain is reported at that" "instructio
 
 out=$(run "56.5 4.97 0.010 -16")
 expect_not "a worse reading is not repeated" "calls=2" "$out"
+expect_not "a hardware GPU's readings carry no software mark" "software_gpu" "$out"
 
-out=$(run "55.5 4.97 0.010 3")
-expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 3" "$out"
+# On a machine without a GPU, readings from its software renderer stay marked in what the loop records.
+out=$(run "56.5 4.97 0.010 -16 7.9 1060.80")
+expect "a software GPU's readings are marked" "^METRIC software_gpu=1$" "$out"
+expect "and its own count passes through" "^METRIC software_gpu_instructions_m_per_frame=1060.80$" "$out"
+
+if [ "$(uname -s)" = Linux ]; then
+  # The cloud-box request: the loop runs on a Linux machine without a GPU, where the steady reading
+  # is resident memory, 3.4 MiB on the unchanged code, so that reading must not fail the run.
+  out=$(run "56.5 4.97 0.010 3.4")
+  expect_not "on Linux the unchanged code's resident memory passes" "floor broken" "$out"
+  out=$(run "55.5 4.97 0.010 13")
+  expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 13 above 12" "$out"
+else
+  out=$(run "55.5 4.97 0.010 3")
+  expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 3 above 0" "$out"
+fi
 expect_not "and prints no metric" "^METRIC" "$out"
 
 out=$(run "55.5 5.5 0.010 -16")

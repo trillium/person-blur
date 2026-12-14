@@ -6,6 +6,9 @@
 # Beside them it prints what the bench run cost, which the loop records without deciding on:
 # cpu_ms_per_frame (the bench's own CPU time per timed frame), peak_rss_mb (the most resident memory
 # the bench run held, polled by the guard) and wall_s (the bench run's wall-clock seconds).
+# On a machine without a GPU, where the shaders run on Mesa's software renderer, it also passes on
+# software_gpu=1 and software_gpu_instructions_m_per_frame, so the loop's log marks those readings
+# as this CPU's work rather than a GPU's speed.
 # The session lists quality_loss as a second objective only so that pi-autoresearch applies
 # its keep margin (.pi/extensions/autoresearch-session/session.ts).
 #
@@ -35,8 +38,15 @@ REPEAT=${REPEAT:-3}
 [ "$REPEAT" -ge 3 ] || { echo "REPEAT must be at least 3, got $REPEAT" >&2; exit 2; }
 FLICKER_MAX=${FLICKER_MAX:-5.02}
 QUALITY_MAX=${QUALITY_MAX:-0.011}
-# mem_steady_growth_mb is about -16 on the unchanged code: only a rise is growth.
-MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-0}
+# mem_steady_growth_mb reads the footprint on macOS, which falls after warm-up: -18.8 to -8.0 MiB
+# in ten runs of the unchanged code, so only a rise is growth. On Linux it reads resident memory,
+# 2.1 to 3.6 MiB on the unchanged code: a one-time 3.5 MiB of shared memory appears in the first
+# 100 timed frames. Its floor there sits the same 8 MiB above the highest unchanged reading.
+if [ "$(uname -s)" = Linux ]; then
+  MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-12}
+else
+  MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-0}
+fi
 # The session's keep margin (autoresearch.md): best kept / new must reach 1.005.
 KEEP_RATIO=${KEEP_RATIO:-1.005}
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
@@ -66,6 +76,8 @@ take_reading() {
   metric=$(reading instructions_m_per_frame)
   mem_steady=$(reading mem_steady_growth_mb)
   cpu=$(reading cpu_ms_per_frame)
+  software_gpu=$(reading software_gpu)
+  software_gpu_instructions=$(reading software_gpu_instructions_m_per_frame)
   peak_rss=$GUARD_PEAK_RSS_MIB
   wall=$GUARD_WALL_S
   [ -n "$flicker" ] && [ -n "$quality" ] && [ -n "$metric" ] || { echo "bench printed no readings" >&2; exit 1; }
@@ -110,3 +122,5 @@ echo "METRIC quality_loss=$quality"
 [ -z "$cpu" ] || echo "METRIC cpu_ms_per_frame=$cpu"
 echo "METRIC peak_rss_mb=$peak_rss"
 echo "METRIC wall_s=$wall"
+[ -z "$software_gpu" ] || echo "METRIC software_gpu=$software_gpu"
+[ -z "$software_gpu_instructions" ] || echo "METRIC software_gpu_instructions_m_per_frame=$software_gpu_instructions"

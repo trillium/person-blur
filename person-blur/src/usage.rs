@@ -1,25 +1,50 @@
-//! Per-process resource counters from macOS `proc_pid_rusage`, flavor `rusage_info_v6`.
+//! Per-process resource counters.
 //!
-//! Instructions and cycles retired do not move with clock speed or with other programs
-//! sharing the machine, so they are the steadiest reading of how much work a frame costs.
-//! Other platforms return `None`.
+//! macOS: `proc_pid_rusage`, flavor `rusage_info_v6`. Instructions and cycles retired do not
+//! move with clock speed or with other programs sharing the machine, so they are the steadiest
+//! reading of how much work a frame costs.
+//!
+//! Linux: resident memory from `/proc/self/statm`. Most virtual machines give a process no
+//! hardware instruction counter (no PMU is passed through, and Ubuntu's `perf_event_paranoid` of
+//! 4 refuses `perf_event_open` anyway), so there instructions come from a run under valgrind's
+//! callgrind, which the bench starts and steers through [`valgrind`].
+//!
+//! Peak resident memory comes from `getrusage` on both. Other platforms return `None`.
 
 /// A reading of this process's counters; they only grow, except the footprint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
-    /// Instructions retired on every core (`ri_instructions`).
-    pub instructions: u64,
-    /// CPU cycles on every core (`ri_cycles`).
-    pub cycles: u64,
-    /// Physical footprint now, in bytes (`ri_phys_footprint`): what the process is charged for.
+    /// Instructions retired on every core (`ri_instructions`); macOS only.
+    pub instructions: Option<u64>,
+    /// CPU cycles on every core (`ri_cycles`); macOS only.
+    pub cycles: Option<u64>,
+    /// Memory the process is charged for now, in bytes: the physical footprint on macOS
+    /// (`ri_phys_footprint`), resident memory on Linux.
     pub footprint_bytes: u64,
-    /// CPU energy billed to the process, in joules (`ri_energy_nj`).
-    pub energy_j: f64,
+    /// Highest resident memory since the process started, in bytes (`ru_maxrss`).
+    pub peak_bytes: u64,
+    /// CPU energy billed to the process, in joules (`ri_energy_nj`); macOS only.
+    pub energy_j: Option<f64>,
+}
+
+/// `ru_maxrss`: bytes on macOS, KiB on Linux.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn peak_resident_bytes() -> u64 {
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: getrusage only writes into the struct we pass.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let max = usage.ru_maxrss.max(0) as u64;
+    if cfg!(target_os = "macos") {
+        max
+    } else {
+        max * 1024
+    }
 }
 
 /// Word positions in `struct rusage_info_v6` (macOS SDK <sys/resource.h>) after the 16-byte
 /// uuid, counting 8-byte fields up to `ri_pcycles`. The libc crate stops at v4, which has no
 /// energy counter that is filled on Apple silicon.
+#[cfg(target_os = "macos")]
 mod field {
     pub const PHYS_FOOTPRINT: usize = 7;
     pub const INSTRUCTIONS: usize = 29;
@@ -47,24 +72,122 @@ pub fn read() -> Option<Usage> {
     // SAFETY: the kernel writes at most size_of::<RusageInfoV6>() bytes for flavor 6.
     let rc = unsafe { libc::proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V6, (&mut info as *mut RusageInfoV6).cast()) };
     (rc == 0).then(|| Usage {
-        instructions: info.before[field::INSTRUCTIONS],
-        cycles: info.before[field::CYCLES],
+        instructions: Some(info.before[field::INSTRUCTIONS]),
+        cycles: Some(info.before[field::CYCLES]),
         footprint_bytes: info.before[field::PHYS_FOOTPRINT],
-        energy_j: info.energy_nj as f64 / 1e9,
+        peak_bytes: peak_resident_bytes(),
+        energy_j: Some(info.energy_nj as f64 / 1e9),
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+pub fn read() -> Option<Usage> {
+    // statm: total program size, then resident pages.
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let resident: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf has no preconditions.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(Usage {
+        instructions: None,
+        cycles: None,
+        footprint_bytes: resident * page.max(0) as u64,
+        peak_bytes: peak_resident_bytes(),
+        energy_j: None,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn read() -> Option<Usage> {
     None
 }
 
-#[cfg(all(test, target_os = "macos"))]
+/// Client requests to valgrind (valgrind.h and callgrind.h, Valgrind 3.22). Outside valgrind the
+/// request sequence is a few register rotations that sum to a full turn, so it changes nothing
+/// and every request returns its default.
+pub mod valgrind {
+    const RUNNING_ON_VALGRIND: u64 = 0x1001;
+    /// `VG_USERREQ_TOOL_BASE('C','T')`; callgrind's requests count up from it.
+    const CALLGRIND_BASE: u64 = (b'C' as u64) << 24 | (b'T' as u64) << 16;
+    const CALLGRIND_START_INSTRUMENTATION: u64 = CALLGRIND_BASE + 4;
+    const CALLGRIND_STOP_INSTRUMENTATION: u64 = CALLGRIND_BASE + 5;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn request(code: u64, default: u64) -> u64 {
+        let args: [u64; 6] = [code, 0, 0, 0, 0, 0];
+        let mut result = default;
+        // SAFETY: valgrind's amd64 sequence: four rotations of rdi by 128 bits in all, then
+        // `xchg rbx, rbx`, which leaves rbx as it was. Valgrind reads the arguments at rax and
+        // writes the answer to rdx; natively rdx keeps the default.
+        unsafe {
+            std::arch::asm!(
+                "rol rdi, 3", "rol rdi, 13", "rol rdi, 61", "rol rdi, 51",
+                "xchg rbx, rbx",
+                in("rax") args.as_ptr(),
+                inout("rdx") result,
+                out("rdi") _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    fn request(code: u64, default: u64) -> u64 {
+        let args: [u64; 6] = [code, 0, 0, 0, 0, 0];
+        let mut result = default;
+        // SAFETY: valgrind's arm64 sequence: four rotations of x12 by 128 bits in all, then
+        // `orr x10, x10, x10`, which leaves x10 as it was. Valgrind reads the arguments at x4 and
+        // writes the answer to x3; natively x3 keeps the default.
+        unsafe {
+            std::arch::asm!(
+                "ror x12, x12, #3", "ror x12, x12, #13", "ror x12, x12, #51", "ror x12, x12, #61",
+                "orr x10, x10, x10",
+                in("x4") args.as_ptr(),
+                inout("x3") result,
+                out("x12") _,
+                options(nostack),
+            );
+        }
+        result
+    }
+
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    fn request(_code: u64, default: u64) -> u64 {
+        default
+    }
+
+    /// Whether this process runs under valgrind (any tool).
+    pub fn running() -> bool {
+        request(RUNNING_ON_VALGRIND, 0) != 0
+    }
+
+    /// Under callgrind started with `--instr-atstart=no`, counts from here on every thread.
+    pub fn start_counting() {
+        request(CALLGRIND_START_INSTRUMENTATION, 0);
+    }
+
+    /// Stops what [`start_counting`] started.
+    pub fn stop_counting() {
+        request(CALLGRIND_STOP_INSTRUMENTATION, 0);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Touches `mib` MiB page by page, so every page becomes resident.
+    fn touch(mib: usize) -> Vec<u8> {
+        let mut block = vec![0u8; mib << 20];
+        for page in block.chunks_mut(4096) {
+            page[0] = 1;
+        }
+        block
+    }
+
     /// Intent: the bench reports instructions, cycles and memory growth per run, so each
     /// reading must follow real work of the matching size.
+    #[cfg(target_os = "macos")]
     #[test]
     fn counters_follow_real_work_and_memory() {
         let a = read().expect("proc_pid_rusage answers for this process");
@@ -73,21 +196,48 @@ mod tests {
             acc = std::hint::black_box(acc.wrapping_mul(31).wrapping_add(i));
         }
         std::hint::black_box(acc);
-        let mut block = vec![0u8; 256 << 20];
-        for page in block.chunks_mut(4096) {
-            page[0] = 1;
-        }
+        let block = touch(256);
         let b = read().unwrap();
         std::hint::black_box(&block);
 
         // The loop is at least three instructions per iteration.
-        let instr = b.instructions - a.instructions;
+        let instr = b.instructions.unwrap() - a.instructions.unwrap();
         assert!(instr >= 600_000_000, "instructions grew by only {instr}");
         // A dependent multiply-add chain retires about one instruction per cycle or fewer.
-        let cycles = b.cycles - a.cycles;
+        let cycles = b.cycles.unwrap() - a.cycles.unwrap();
         assert!(cycles >= instr / 8 && cycles <= instr * 8, "cycles grew by {cycles} for {instr} instructions");
         let grown = b.footprint_bytes.saturating_sub(a.footprint_bytes);
         assert!(grown >= 200 << 20, "footprint grew by only {grown} bytes after touching 256 MiB");
-        assert!(b.energy_j >= a.energy_j);
+        assert!(b.energy_j.unwrap() >= a.energy_j.unwrap());
+    }
+
+    /// Intent: the bench reports memory growth and peak memory on Linux, so
+    /// both must follow memory the process really touched.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resident_and_peak_memory_follow_touched_memory() {
+        let a = read().expect("/proc/self/statm answers for this process");
+        let block = touch(256);
+        let b = read().unwrap();
+        std::hint::black_box(&block);
+        let grown = b.footprint_bytes.saturating_sub(a.footprint_bytes);
+        assert!(grown >= 200 << 20, "resident memory grew by only {grown} bytes after touching 256 MiB");
+        // The kernel keeps both readings in per-CPU batches, so the peak can trail the resident
+        // reading taken a moment earlier by a few hundred KiB; compare against what was touched.
+        let high = a.footprint_bytes + (200 << 20);
+        assert!(b.peak_bytes >= high, "peak {} below resident before plus 200 MiB, {high}", b.peak_bytes);
+        drop(block);
+        let c = read().unwrap();
+        assert!(c.peak_bytes >= high, "peak {} fell below the high-water mark {high} after freeing", c.peak_bytes);
+        assert_eq!((c.instructions, c.cycles, c.energy_j), (None, None, None));
+    }
+
+    /// Intent: the bench sends these requests on every machine, so outside
+    /// valgrind they must do nothing and answer "not under valgrind".
+    #[test]
+    fn valgrind_requests_do_nothing_outside_valgrind() {
+        valgrind::start_counting();
+        valgrind::stop_counting();
+        assert!(!valgrind::running());
     }
 }
