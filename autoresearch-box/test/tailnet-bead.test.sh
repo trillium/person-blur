@@ -7,7 +7,7 @@
 #   - reads a bead's description byte for byte (non-ASCII, quotes, backslash, tab, CRLF),
 #   - adds a comment byte for byte,
 #   - can reach the beads server's SQL port and not another port on it,
-#   - leaves the tailnet after down,
+#   - leaves the tailnet after down, and can join again, as a run's deliver step does,
 #   - refuses to stay on the tailnet when its key does not give it the tag.
 # headscale and Dolt are downloaded into a scratch folder; tailscale, node and the mariadb client
 # come from setup.sh.
@@ -19,7 +19,7 @@ DOLT_VERSION=${DOLT_VERSION:-2.8.3}
 work=$(mktemp -d)
 pids=()
 cleanup() {
-  for mode in userspace tun; do TAILNET_DIR=$work/box-$mode bash "$box/tailnet.sh" down >/dev/null 2>&1; done
+  for box_dir in box-userspace box-tun box-untagged; do TAILNET_DIR=$work/$box_dir bash "$box/tailnet.sh" down >/dev/null 2>&1; done
   for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null; done
   sleep 1
   sudo -n rm -rf "$work" 2>/dev/null || rm -rf "$work"
@@ -156,9 +156,11 @@ modes=(userspace)
 if [ -c /dev/net/tun ] && sudo -n true 2>/dev/null; then modes+=(tun); else echo "skip tun mode: no /dev/net/tun or no passwordless sudo"; fi
 for mode in "${modes[@]}"; do
   dir=$work/box-$mode
-  up=$(TS_AUTHKEY=$box_key TAILNET_MODE=$mode TAILNET_DIR=$dir TS_HOSTNAME=autoresearch-$mode bash "$box/tailnet.sh" up 2>&1)
-  check "$mode: the box joins with the tag" 'printf "%s" "$up" | grep -q "up in $mode mode as 100\..*tags tag:autoresearch"'
-  if ! printf '%s' "$up" | grep -q "up in $mode mode"; then
+  join() { TS_AUTHKEY=$box_key TAILNET_MODE=$mode TAILNET_DIR=$dir TS_HOSTNAME=autoresearch-$mode bash "$box/tailnet.sh" up 2>&1; }
+  up=$(join)
+  up_status=$?
+  check "$mode: the box joins with the tag" '[ "$up_status" = 0 ] && printf "%s" "$up" | grep -q "up in $mode mode as 100\..*tags tag:autoresearch"'
+  if [ "$up_status" != 0 ]; then
     printf '%s\n' "--- tailnet.sh up said:" "$up" "--- its tailscaled log:"
     sudo -n tail -n 30 "$dir/tailscaled.log" 2>/dev/null || tail -n 30 "$dir/tailscaled.log" 2>/dev/null
     echo "--- headscale log:"
@@ -189,6 +191,12 @@ for mode in "${modes[@]}"; do
   check "$mode: another port on the beads server does not" '[ "$(reach 3306)" -eq 0 ]'
   check "$mode: that port's service is up, so its silence is the policy's" 'curl -fsS -o /dev/null http://127.0.0.1:3306/'
 
+  TAILNET_DIR=$dir bash "$box/tailnet.sh" down >/dev/null
+  # A run joins twice: once for the brief and once to comment when it is done.
+  again=$(join)
+  again_status=$?
+  check "$mode: the box joins again after leaving" '[ "$again_status" = 0 ] && printf "%s" "$again" | grep -q "up in $mode mode"'
+  [ "$again_status" = 0 ] || printf '%s\n' "--- the second tailnet.sh up said:" "$again"
   TAILNET_DIR=$dir bash "$box/tailnet.sh" down >/dev/null
   check "$mode: the node leaves the tailnet" 'wait_for 120 bash -c "! nodes | grep -qx autoresearch-$mode"'
 done
