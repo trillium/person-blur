@@ -1,0 +1,8 @@
+{
+  "workdir": ".",
+  "bench": "bench.sh",
+  "goal": "Make count_primes in primes.py faster while it still returns the same counts.",
+  "metric": { "name": "primes_ms", "direction": "lower" },
+  "scope": ["primes.py"],
+  "experiment_seconds": 30
+}
