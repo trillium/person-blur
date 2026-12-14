@@ -1,0 +1,115 @@
+# One autoresearch run on a fresh GitHub-hosted runner, as autoresearch-box/README.md describes:
+# the machine report, the brief from its bead over the tailnet, the project's loop with hosted
+# models inside a budget, and the best result as a pull request that a person merges.
+#
+# Each step gets only the secrets it needs. On a public repository this job's log and artifacts
+# are public: the scripts print no brief, plan or secret, and only the run folder's public/ part
+# is uploaded.
+name: Autoresearch box
+
+on:
+  workflow_dispatch:
+    inputs:
+      bead:
+        description: The bead whose description is the run's whole brief
+        required: true
+      repo:
+        description: The project as owner/name (default this repository)
+        required: false
+      budget_usd:
+        description: Model budget in US dollars (at most 70)
+        default: "20"
+      max_experiments:
+        description: Experiment cap
+        default: "30"
+      planner_model:
+        description: pi model for the planner
+        default: anthropic/claude-opus-5-5
+      worker_model:
+        description: pi model for the worker
+        default: anthropic/claude-sonnet-5-5
+  schedule:
+    - cron: "0 10 * * *"
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: autoresearch-box
+  cancel-in-progress: false
+
+jobs:
+  run:
+    # The nightly run happens only once the repository names its bead.
+    if: github.event_name == 'workflow_dispatch' || vars.AUTORESEARCH_NIGHTLY_BEAD != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    env:
+      AUTORESEARCH_BEAD: ${{ inputs.bead || vars.AUTORESEARCH_NIGHTLY_BEAD }}
+      AUTORESEARCH_REPO: ${{ inputs.repo || vars.AUTORESEARCH_NIGHTLY_REPO || github.repository }}
+      AUTORESEARCH_BUDGET_USD: ${{ inputs.budget_usd || vars.AUTORESEARCH_BUDGET_USD || '20' }}
+      AUTORESEARCH_MAX_EXPERIMENTS: ${{ inputs.max_experiments || vars.AUTORESEARCH_MAX_EXPERIMENTS || '30' }}
+      AUTORESEARCH_PLANNER_MODEL: ${{ inputs.planner_model || vars.AUTORESEARCH_PLANNER_MODEL || 'anthropic/claude-opus-5-5' }}
+      AUTORESEARCH_WORKER_MODEL: ${{ inputs.worker_model || vars.AUTORESEARCH_WORKER_MODEL || 'anthropic/claude-sonnet-5-5' }}
+      AUTORESEARCH_HOURS: "5"
+      TS_TAG: tag:autoresearch
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          path: box
+
+      - name: Install the box's tools
+        run: |
+          echo "AUTORESEARCH_RUN_DIR=$RUNNER_TEMP/autoresearch-run" >>"$GITHUB_ENV"
+          bash box/autoresearch-box/setup.sh
+
+      - name: Machine report
+        env:
+          AUTORESEARCH_SECRET_NAMES: >-
+            ${{ secrets.ANTHROPIC_API_KEY != '' && 'ANTHROPIC_API_KEY' || '' }}
+            ${{ secrets.TS_AUTHKEY != '' && 'TS_AUTHKEY' || '' }}
+            ${{ secrets.BEADS_PASSWORD != '' && 'BEADS_PASSWORD' || '' }}
+            ${{ secrets.AUTORESEARCH_GH_TOKEN != '' && 'AUTORESEARCH_GH_TOKEN' || 'GITHUB_TOKEN' }}
+        run: bash box/autoresearch-box/run.sh hello
+
+      - name: Brief and project
+        id: prepare
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          BEADS_HOST: ${{ secrets.BEADS_HOST }}
+          BEADS_PORT: ${{ vars.BEADS_PORT || '3307' }}
+          BEADS_USER: ${{ secrets.BEADS_USER }}
+          BEADS_PASSWORD: ${{ secrets.BEADS_PASSWORD }}
+          BEADS_DATABASE: ${{ secrets.BEADS_DATABASE }}
+          AUTORESEARCH_GH_TOKEN: ${{ secrets.AUTORESEARCH_GH_TOKEN || github.token }}
+        run: bash box/autoresearch-box/run.sh prepare
+
+      - name: Experiments
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: bash box/autoresearch-box/run.sh loop
+
+      - name: Pull request and bead comment
+        if: always() && steps.prepare.outcome == 'success'
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          BEADS_HOST: ${{ secrets.BEADS_HOST }}
+          BEADS_PORT: ${{ vars.BEADS_PORT || '3307' }}
+          BEADS_USER: ${{ secrets.BEADS_USER }}
+          BEADS_PASSWORD: ${{ secrets.BEADS_PASSWORD }}
+          BEADS_DATABASE: ${{ secrets.BEADS_DATABASE }}
+          AUTORESEARCH_GH_TOKEN: ${{ secrets.AUTORESEARCH_GH_TOKEN || github.token }}
+        run: bash box/autoresearch-box/run.sh deliver
+
+      - name: Leave the tailnet
+        if: always()
+        run: bash box/autoresearch-box/tailnet.sh down
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: autoresearch-run
+          path: ${{ runner.temp }}/autoresearch-run/public/
+          if-no-files-found: ignore

@@ -1,0 +1,19 @@
+{
+  "workdir": "person-blur",
+  "bench": "scripts/autoresearch-bench.sh",
+  "goal": "Lower instructions_m_per_frame without breaking the quality floor in .auto/prompt.md.",
+  "metric": { "name": "instructions_m_per_frame", "direction": "lower" },
+  "readings": { "cpu": "cpu_ms_per_frame", "memory": "peak_rss_mb", "wall": "wall_s" },
+  "session": "autoresearch.md",
+  "tools": "read,grep,find,ls,edit,write,cargo_check,experiment*",
+  "targets": { "file": "tuning/targets.json", "env": "PERSON_BLUR_TARGET" },
+  "worker_notes": "After each edit call cargo_check and fix what it reports, then call experiment.",
+  "apt": ["mesa-vulkan-drivers", "libvulkan1", "ffmpeg", "valgrind"],
+  "path": ["~/.cargo/bin"],
+  "setup": [
+    "command -v cargo >/dev/null || curl --proto '=https' -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal",
+    "cargo build --release --bin person-blur-bench -q"
+  ],
+  "experiment_seconds": 240,
+  "title_scope": "person-blur"
+}
