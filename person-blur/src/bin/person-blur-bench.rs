@@ -13,12 +13,23 @@
 //! by an idle window of the same harness and reported as the difference from it. The clip is
 //! decoded into memory first so no decoder runs during measurement.
 //!
-//! Beyond those, every run reports the instructions and cycles retired per timed frame and
-//! the memory the process grew by after decoding (macOS `rusage_info_v6`), and, unless
-//! `--no-quality` is given, how far its masks and sampled output frames are from a reference
-//! run of the same clip at mask 256 with the model on every frame. `--metrics` prints the
-//! median of each reading over the repeats as `METRIC name=value` lines, the format
-//! pi-autoresearch's measure script expects, instead of the table.
+//! Beyond those, every run reports the instructions and cycles retired per timed frame (macOS
+//! `rusage_info_v6`), the memory the process grew by after decoding and its peak resident memory
+//! (macOS and Linux), and, unless `--no-quality` is given, how far its masks and sampled output
+//! frames are from a reference run of the same clip at mask 256 with the model on every frame.
+//! `--metrics` prints the median of each reading over the repeats as `METRIC name=value` lines,
+//! the format pi-autoresearch's measure script expects, instead of the table.
+//!
+//! On a machine without a GPU, wgpu runs the shaders on Mesa's software Vulkan driver
+//! (lavapipe). Every reading from such a run is marked: `(software GPU)` after the variant in the
+//! tables, `software_gpu` in `results.json`, and a `METRIC software_gpu=1` line. Its GPU, frame
+//! and CPU times are the CPU's, not a GPU's.
+//!
+//! `--count-instructions` (Linux) plays each variant again under valgrind's callgrind, counting
+//! the instructions of the timed frames, which repeat to a few thousandths of a percent. The
+//! thread that calls the library is counted apart from the rest, which on the GPU backend are the
+//! software GPU's own threads. Callgrind is slow, about 35 seconds for 12 frames on 4 cores, so
+//! pass a short `--frames`. See [`count_instructions`].
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -28,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use person_blur::config::{load_variants, Variant};
-use person_blur::config::{Config, SegmentationConfig};
+use person_blur::config::{Backend, Config, SegmentationConfig};
 use person_blur::video::{self, Decoder};
 use person_blur::{quality, usage, Blur, Frame, Mask};
 use serde::Serialize;
@@ -46,6 +57,7 @@ struct Args {
     only: Option<Vec<String>>,
     quality: bool,
     metrics: bool,
+    count_instructions: bool,
 }
 
 fn parse() -> Result<Args> {
@@ -62,6 +74,7 @@ fn parse() -> Result<Args> {
         only: None,
         quality: true,
         metrics: false,
+        count_instructions: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -75,9 +88,12 @@ fn parse() -> Result<Args> {
             "--repeat" => a.repeat = value()?.parse()?,
             "--power-sampler" => a.sampler = Some(PathBuf::from(value()?)),
             "--idle-seconds" => a.idle_seconds = value()?.parse()?,
-            "--snapshots" => a.snapshots = value()?.split(',').map(str::parse).collect::<Result<_, _>>()?,
+            "--snapshots" => {
+                a.snapshots = value()?.split(',').filter(|s| !s.is_empty()).map(str::parse).collect::<Result<_, _>>()?
+            }
             "--no-quality" => a.quality = false,
             "--metrics" => a.metrics = true,
+            "--count-instructions" => a.count_instructions = true,
             "--only" => a.only = Some(value()?.split(',').map(str::to_owned).collect()),
             other => bail!("unknown argument {other}"),
         }
@@ -211,6 +227,8 @@ struct RunResult {
     idle: Option<Power>,
     power: Option<Power>,
     mask_flicker_pct: f64,
+    /// The variant ran on the GPU backend and the GPU is a software renderer on the CPU.
+    software_gpu: bool,
     /// Instructions and cycles retired by the whole process per timed frame, in millions;
     /// macOS only. Includes the harness's own per-frame work, the same for every variant.
     instructions_m_per_frame: Option<f64>,
@@ -221,6 +239,11 @@ struct RunResult {
     mem_growth_mb: Option<f64>,
     /// The same, from the end of the warm-up: growth while frames flow, which a leak shows in.
     mem_steady_growth_mb: Option<f64>,
+    /// Highest resident memory of the bench process so far, at the end of this run, in MiB, from
+    /// the kernel's own high-water mark (`ru_maxrss`). It holds the decoded clip, about 2.1 GiB for
+    /// 600 frames of 720p. Named apart from autoresearch-bench.sh's `peak_rss_mb`, which polls
+    /// the whole measure script.
+    bench_peak_rss_mb: Option<f64>,
     /// Against the reference run; absent with `--no-quality`.
     quality: Option<Quality>,
 }
@@ -325,6 +348,10 @@ fn run_variant(
     let (mut upload_ms, mut mask_ms, mut render_ms) = (0.0, 0.0, 0.0);
     let cpu0 = cpu_seconds();
     let usage0 = usage::read();
+    let counting = args.count_instructions && usage::valgrind::running();
+    if counting {
+        usage::valgrind::start_counting();
+    }
     let start = Instant::now();
     for (i, f) in frames.iter().enumerate() {
         let deadline = start + period * i as u32;
@@ -357,6 +384,9 @@ fn run_variant(
         let mask = blur.current_mask().expect("a frame was processed");
         readings.push(mask, reference.map(|r| &r.masks[i]));
     }
+    if counting {
+        usage::valgrind::stop_counting();
+    }
     let end_deadline = start + period * frames.len() as u32;
     let now = Instant::now();
     if now < end_deadline {
@@ -365,9 +395,11 @@ fn run_variant(
     let wall = start.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
     let usage1 = usage::read();
-    let energy = usage1.zip(usage0).map(|(b, a)| b.energy_j - a.energy_j);
+    let energy = usage1.zip(usage0).and_then(|(b, a)| Some(b.energy_j? - a.energy_j?));
     let end = Instant::now();
-    let per_frame = |f: fn(&usage::Usage) -> u64| usage1.zip(usage0).map(|(b, a)| (f(&b) - f(&a)) as f64 / 1e6 / frames.len() as f64);
+    let per_frame = |f: fn(&usage::Usage) -> Option<u64>| {
+        usage1.zip(usage0).and_then(|(b, a)| Some((f(&b)? - f(&a)?) as f64 / 1e6 / frames.len() as f64))
+    };
     let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>() + times.capacity() * 8) as f64;
     let held_by_reference = reference.map_or(0, Reference::bytes) as f64;
     let growth = |from: Option<usage::Usage>, held: f64| {
@@ -406,10 +438,12 @@ fn run_variant(
         idle: idle_power,
         power: sampler.and_then(|s| summarise_power(&s.window(start, end))),
         mask_flicker_pct: readings.flicker_pct(),
+        software_gpu: blur.gpu().is_some_and(|g| g.is_software()),
         instructions_m_per_frame: per_frame(|u| u.instructions),
         cycles_m_per_frame: per_frame(|u| u.cycles),
         mem_growth_mb: growth(usage_decoded, held_by_run + held_by_reference),
         mem_steady_growth_mb: growth(usage_warm, held_by_run),
+        bench_peak_rss_mb: usage1.map(|u| u.peak_bytes as f64 / 1048576.0),
         quality: reference.map(|r| compare(r, readings.difference_pct(), &snapshots)),
     })
 }
@@ -428,6 +462,8 @@ struct Report {
     fps: f64,
     frames: usize,
     gpu_adapter: Option<String>,
+    /// The adapter is a software renderer on the CPU, such as Mesa's lavapipe.
+    gpu_software: Option<bool>,
     runs: Vec<RunResult>,
 }
 
@@ -456,6 +492,7 @@ fn table(report: &Report) -> String {
     );
     for name in names {
         let runs: Vec<&RunResult> = report.runs.iter().filter(|r| r.variant == name).collect();
+        let label = if runs[0].software_gpu { format!("{name} {SOFTWARE_MARK}") } else { name.to_owned() };
         let mean = |f: &dyn Fn(&RunResult) -> Option<f64>| -> Option<f64> {
             let v: Vec<f64> = runs.iter().filter_map(|r| f(r)).collect();
             (!v.is_empty()).then(|| v.iter().sum::<f64>() / v.len() as f64)
@@ -465,7 +502,7 @@ fn table(report: &Report) -> String {
         };
         main.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
-            name,
+            label,
             runs[0].note,
             fmt_opt(mean(&|r| Some(r.cpu_pct)), 1),
             fmt_opt(mean(&|r| r.gpu_pct), 1),
@@ -479,7 +516,7 @@ fn table(report: &Report) -> String {
         ));
         cost.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} |\n",
-            name,
+            label,
             fmt_opt(mean(&|r| r.instructions_m_per_frame), 1),
             fmt_opt(mean(&|r| r.cycles_m_per_frame), 1),
             fmt_opt(mean(&|r| r.mem_growth_mb), 1),
@@ -489,7 +526,7 @@ fn table(report: &Report) -> String {
         ));
         stages.push_str(&format!(
             "| {} | {} | {} | {} | {} | {} | {} |\n",
-            name,
+            label,
             fmt_opt(mean(&|r| Some(r.upload_ms_mean)), 2),
             fmt_opt(mean(&|r| Some(r.segment_ms_mean)), 2),
             fmt_opt(mean(&|r| Some(r.segmented_frames as f64)), 0),
@@ -499,7 +536,8 @@ fn table(report: &Report) -> String {
         ));
     }
     let idle: Vec<f64> = report.runs.iter().filter_map(|r| r.idle.as_ref().map(|p| p.chip_w)).collect();
-    let mut md = main;
+    let mut md = software_note(report).map(|n| format!("{n}\n\n")).unwrap_or_default();
+    md.push_str(&main);
     if !idle.is_empty() {
         let lo = idle.iter().copied().fold(f64::INFINITY, f64::min);
         let hi = idle.iter().copied().fold(f64::NEG_INFINITY, f64::max);
@@ -510,6 +548,21 @@ fn table(report: &Report) -> String {
     md.push_str("\nWork per timed frame, memory growth after decoding, and difference from the mask-256, every-frame reference:\n\n");
     md.push_str(&cost);
     md
+}
+
+/// Follows the variant name of every row whose shaders ran on a software GPU.
+const SOFTWARE_MARK: &str = "(software GPU)";
+
+/// The line above the tables when any run used a software GPU.
+fn software_note(report: &Report) -> Option<String> {
+    report.runs.iter().any(|r| r.software_gpu).then(|| {
+        format!(
+            "**Software GPU.** {} is a software renderer running on the CPU. Rows marked {SOFTWARE_MARK} ran \
+             their shaders on it: their GPU, frame and CPU times and instructions are this CPU's work, not a GPU's \
+             speed, so compare them only with runs on the same machine.",
+            report.gpu_adapter.as_deref().unwrap_or("The GPU adapter")
+        )
+    })
 }
 
 /// Added to the quality loss so a candidate identical to the reference reads above zero:
@@ -526,7 +579,8 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// `METRIC name=value` lines for pi-autoresearch: the median over all runs in the report of
-/// each reading, which assumes one variant. A reading that no run has is left out.
+/// each reading, which assumes one variant; `bench_peak_rss_mb` is the highest. A reading that no run
+/// has is left out. `software_gpu=1` marks a report with a run on a software GPU.
 fn metric_lines(report: &Report) -> String {
     let med = |f: &dyn Fn(&RunResult) -> Option<f64>| median(report.runs.iter().filter_map(f).collect());
     let mask = med(&|r| r.quality.map(|q| q.mask_diff_pct));
@@ -543,9 +597,11 @@ fn metric_lines(report: &Report) -> String {
         ("mask_flicker_pct", med(&|r| Some(r.mask_flicker_pct)), 2),
         ("mem_growth_mb", med(&|r| r.mem_growth_mb), 1),
         ("mem_steady_growth_mb", med(&|r| r.mem_steady_growth_mb), 1),
+        ("bench_peak_rss_mb", report.runs.iter().filter_map(|r| r.bench_peak_rss_mb).reduce(f64::max), 1),
         ("quality_mask_diff_pct", mask, 3),
         ("quality_output_diff_pct", output, 3),
         ("quality_loss", mask.map(|m| m + output.unwrap_or(0.0) + QUALITY_FLOOR), 3),
+        ("software_gpu", report.runs.iter().any(|r| r.software_gpu).then_some(1.0), 0),
     ];
     rows.into_iter()
         .filter_map(|(name, v, digits)| v.map(|v| format!("METRIC {name}={v:.digits$}\n")))
@@ -563,7 +619,201 @@ fn camera_qos() {
 #[cfg(not(target_os = "macos"))]
 fn camera_qos() {}
 
+/// Mesa's software Vulkan driver filters 8-bit textures in 8-bit fixed point unless told
+/// otherwise, which fails the GPU/CPU parity tests; they get the floating-point setting from
+/// `.cargo/config.toml`, so the bench measures the software GPU those tests check, however it is
+/// started. Only Mesa's llvmpipe reads the variable. It is set before any thread starts, since
+/// changing the environment is unsafe while another thread may read it.
+fn software_gpu_as_tested() {
+    if std::env::var_os("GALLIVM_PERF").is_none() {
+        std::env::set_var("GALLIVM_PERF", "no_aos_sampling");
+    }
+}
+
+/// Where callgrind writes, inside each variant's folder; `--separate-threads=yes` adds `-NN`.
+const CALLGRIND_OUT: &str = "callgrind.out";
+
+/// One variant's instructions per timed frame under callgrind, in millions.
+#[derive(Clone, Debug, Serialize)]
+struct InstructionCount {
+    variant: String,
+    frames: usize,
+    gpu_backend: bool,
+    software_gpu: bool,
+    /// The thread that calls the library, valgrind's thread 1.
+    calling_thread_m_per_frame: f64,
+    /// Every other thread.
+    other_threads_m_per_frame: f64,
+}
+
+impl InstructionCount {
+    fn new(variant: &Variant, frames: usize, software_gpu: bool, threads: &[(u32, u64)]) -> InstructionCount {
+        let m_per_frame = |ir: u64| ir as f64 / 1e6 / frames as f64;
+        let calling: u64 = threads.iter().filter(|(t, _)| *t == 1).map(|(_, ir)| ir).sum();
+        let others: u64 = threads.iter().filter(|(t, _)| *t != 1).map(|(_, ir)| ir).sum();
+        let gpu_backend = variant.config.backend == Backend::Gpu;
+        InstructionCount {
+            variant: variant.name.clone(),
+            frames,
+            gpu_backend,
+            software_gpu: gpu_backend && software_gpu,
+            calling_thread_m_per_frame: m_per_frame(calling),
+            other_threads_m_per_frame: m_per_frame(others),
+        }
+    }
+
+    /// `instructions_m_per_frame`, the library's own work. The GPU backend does all of it on
+    /// the calling thread (upload, model, mask, encoding, waiting), and its other threads are
+    /// the GPU driver's; the CPU backend spreads it over the rayon pool.
+    fn instructions_m_per_frame(&self) -> f64 {
+        if self.gpu_backend {
+            self.calling_thread_m_per_frame
+        } else {
+            self.calling_thread_m_per_frame + self.other_threads_m_per_frame
+        }
+    }
+
+    /// `software_gpu_instructions_m_per_frame`: the shaders and copies a software GPU ran.
+    fn software_gpu_m_per_frame(&self) -> Option<f64> {
+        self.software_gpu.then_some(self.other_threads_m_per_frame)
+    }
+}
+
+/// Valgrind thread number and instructions of each file callgrind wrote with
+/// `--separate-threads=yes`: `<prefix>-NN`, each with a `totals: <Ir>` line.
+fn thread_totals(dir: &Path, prefix: &str) -> Result<Vec<(u32, u64)>> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some(thread) = name.strip_prefix(prefix).and_then(|r| r.strip_prefix('-')).and_then(|n| n.parse().ok()) else {
+            continue;
+        };
+        let text = std::fs::read_to_string(dir.join(&name))?;
+        let total = text
+            .lines()
+            .find_map(|l| l.strip_prefix("totals:"))
+            .and_then(|v| v.split_whitespace().next()?.parse().ok())
+            .with_context(|| format!("no totals line in {name}"))?;
+        out.push((thread, total));
+    }
+    if !out.iter().any(|(t, _)| *t == 1) {
+        bail!("callgrind wrote no file for thread 1 in {}", dir.display());
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// `--count-instructions`: plays each variant once more under valgrind's callgrind and counts
+/// the instructions of its timed frames. Callgrind runs every instruction through its own
+/// translator, so the count works in a virtual machine that gives no hardware counter and does
+/// not move with clock speed or other programs. Only the allocator moves it: the calling thread
+/// shares glibc's heap with the software GPU's threads, whose timing changes how much work a
+/// `free` or `calloc` does, a few thousandths of a percent between runs. The run below starts
+/// with counting off; [`run_variant`] turns it on for the timed frames only, so decoding, model
+/// loading, shader compiling and the warm-up are left out. Repeats would read within that
+/// spread, so there is one.
+fn count_instructions(args: &Args, variants: &[Variant]) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        bail!("--count-instructions runs valgrind, on Linux; on macOS every run reads instructions from the kernel");
+    }
+    let exe = std::env::current_exe()?;
+    let mut counts = Vec::new();
+    for v in variants {
+        let dir = args.out.join(format!("count-{}", v.name));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let log = dir.join("valgrind.log");
+        eprintln!("counting {} under callgrind, a few seconds a frame (log: {})", v.name, log.display());
+        let mut cmd = Command::new("valgrind");
+        cmd.args(["--tool=callgrind", "--separate-threads=yes", "--instr-atstart=no"])
+            .arg(format!("--callgrind-out-file={}", dir.join(CALLGRIND_OUT).display()))
+            .arg(&exe)
+            .arg("--clip")
+            .arg(&args.clip)
+            .arg("--variants")
+            .arg(&args.variants)
+            .args(["--only", &v.name, "--repeat", "1", "--idle-seconds", "0", "--snapshots", "", "--no-quality"])
+            .args(["--count-instructions", "--warmup", &args.warmup.to_string()])
+            .arg("--out")
+            .arg(&dir);
+        if let Some(n) = args.frames {
+            cmd.args(["--frames", &n.to_string()]);
+        }
+        let status = cmd
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?)
+            .status()
+            .context("starting valgrind (on Ubuntu: apt install valgrind)")?;
+        if !status.success() {
+            bail!("the run under callgrind failed ({status}); see {}", log.display());
+        }
+        let child: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("results.json"))?)?;
+        let run = &child["runs"][0];
+        let frames = run["frames"].as_u64().context("the run under callgrind reported no frames")? as usize;
+        let count = InstructionCount::new(v, frames, run["software_gpu"].as_bool().unwrap_or(false), &thread_totals(&dir, CALLGRIND_OUT)?);
+        eprintln!(
+            "{:>14}: {:.2} M instructions a frame{}",
+            count.variant,
+            count.instructions_m_per_frame(),
+            count.software_gpu_m_per_frame().map_or(String::new(), |g| format!(", software GPU {g:.2} M"))
+        );
+        counts.push((count, child["gpu_adapter"].as_str().map(str::to_owned)));
+    }
+    let adapter = counts.iter().find_map(|(c, a)| c.software_gpu.then(|| a.clone()).flatten());
+    let counts: Vec<InstructionCount> = counts.into_iter().map(|(c, _)| c).collect();
+    std::fs::write(args.out.join("instructions.json"), serde_json::to_string_pretty(&counts)?)?;
+    let md = count_table(&counts, adapter.as_deref());
+    std::fs::write(args.out.join("instructions.md"), &md)?;
+    if args.metrics {
+        print!("{}", count_metric_lines(&counts));
+    } else {
+        println!("{md}");
+    }
+    Ok(())
+}
+
+fn count_table(counts: &[InstructionCount], adapter: Option<&str>) -> String {
+    let mut md = String::new();
+    if counts.iter().any(|c| c.software_gpu) {
+        md.push_str(&format!(
+            "**Software GPU.** {} is a software renderer running on the CPU. Rows marked {SOFTWARE_MARK} ran their \
+             shaders on it; the software GPU column is that renderer's work, not a GPU's.\n\n",
+            adapter.unwrap_or("The GPU adapter")
+        ));
+    }
+    md.push_str(
+        "Instructions per timed frame under valgrind's callgrind, in millions:\n\n\
+         | Variant | Frames | Instructions M/frame | Software GPU instructions M/frame |\n\
+         |---|---:|---:|---:|\n",
+    );
+    for c in counts {
+        let label = if c.software_gpu { format!("{} {SOFTWARE_MARK}", c.variant) } else { c.variant.clone() };
+        md.push_str(&format!(
+            "| {label} | {} | {:.2} | {} |\n",
+            c.frames,
+            c.instructions_m_per_frame(),
+            fmt_opt(c.software_gpu_m_per_frame(), 2)
+        ));
+    }
+    md
+}
+
+/// The count's `METRIC` lines, the median over the variants like [`metric_lines`], which
+/// assumes one. A software GPU's own count is named for it; the `software_gpu=1` mark comes from
+/// the ordinary run beside it, so a measure script that runs both prints it once.
+fn count_metric_lines(counts: &[InstructionCount]) -> String {
+    let mut out = String::new();
+    if let Some(v) = median(counts.iter().map(InstructionCount::instructions_m_per_frame).collect()) {
+        out.push_str(&format!("METRIC instructions_m_per_frame={v:.2}\n"));
+    }
+    if let Some(v) = median(counts.iter().filter_map(InstructionCount::software_gpu_m_per_frame).collect()) {
+        out.push_str(&format!("METRIC software_gpu_instructions_m_per_frame={v:.2}\n"));
+    }
+    out
+}
+
 fn main() -> Result<()> {
+    software_gpu_as_tested();
     camera_qos();
     // New threads start at the default class rather than their creator's, so the CPU
     // backend's pool sets it on each of its threads.
@@ -574,6 +824,9 @@ fn main() -> Result<()> {
         variants.retain(|v| only.contains(&v.name));
     }
     std::fs::create_dir_all(&args.out)?;
+    if args.count_instructions && !usage::valgrind::running() {
+        return count_instructions(&args, &variants);
+    }
     eprintln!("decoding {} into memory", args.clip.display());
     let decoder = Decoder::open(&args.clip)?;
     let info = decoder.info;
@@ -581,9 +834,10 @@ fn main() -> Result<()> {
     eprintln!("{} frames of {}x{} at {:.2} fps", frames.len(), info.width, info.height, info.fps);
 
     let sampler = args.sampler.as_deref().map(Sampler::start).transpose()?;
-    let gpu_adapter = person_blur::gpu::GpuContext::new()
-        .ok()
-        .map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
+    let gpu = person_blur::gpu::GpuContext::new().ok();
+    let gpu_adapter = gpu.as_ref().map(|g| format!("{} ({:?})", g.adapter.name, g.adapter.backend));
+    let gpu_software = gpu.as_ref().map(|g| g.is_software());
+    drop(gpu);
     // Rendered before any timed run, so its load and heat are over by the idle window.
     let usage_decoded = usage::read();
     let mut references: Vec<(String, Reference)> = Vec::new();
@@ -604,7 +858,7 @@ fn main() -> Result<()> {
             let reference = references.iter().find(|(k, _)| *k == key).map(|(_, r)| r);
             let r = run_variant(v, rep, &frames, info.fps, &args, sampler.as_ref(), Baseline { reference, usage_decoded })?;
             eprintln!(
-                "{:>14} rep {}: cpu {:5.1}%  {} W  p50 {:6.2} ms  p99 {:6.2} ms  seg {:5.2} ms  gpu {} ms  chip {} W over idle {} W  flicker {:.2}%",
+                "{:>14} rep {}: cpu {:5.1}%  {} W  p50 {:6.2} ms  p99 {:6.2} ms  seg {:5.2} ms  gpu {} ms  chip {} W over idle {} W  flicker {:.2}%{}",
                 r.variant,
                 rep,
                 r.cpu_pct,
@@ -615,7 +869,8 @@ fn main() -> Result<()> {
                 fmt_opt(r.gpu_ms_mean, 2),
                 fmt_opt(r.power.as_ref().map(|p| p.chip_w), 2),
                 fmt_opt(r.idle.as_ref().map(|p| p.chip_w), 2),
-                r.mask_flicker_pct
+                r.mask_flicker_pct,
+                if r.software_gpu { format!("  {SOFTWARE_MARK}") } else { String::new() }
             );
             runs.push(r);
         }
@@ -627,6 +882,7 @@ fn main() -> Result<()> {
         fps: info.fps,
         frames: frames.len(),
         gpu_adapter,
+        gpu_software,
         runs,
     };
     std::fs::write(args.out.join("results.json"), serde_json::to_string_pretty(&report)?)?;
@@ -654,7 +910,7 @@ mod tests {
     }
 
     fn report(runs: Vec<RunResult>) -> Report {
-        Report { clip: "c".into(), width: 1280, height: 720, fps: 30.0, frames: 600, gpu_adapter: None, runs }
+        Report { clip: "c".into(), width: 1280, height: 720, fps: 30.0, frames: 600, gpu_adapter: None, gpu_software: None, runs }
     }
 
     fn value(lines: &str, name: &str) -> Option<f64> {
@@ -690,5 +946,96 @@ mod tests {
         assert_eq!(value(&lines, "instructions_m_per_frame"), None);
         assert_eq!(value(&lines, "quality_loss"), None);
         assert!(value(&lines, "cpu_ms_per_frame").is_some());
+    }
+
+    const LAVAPIPE: &str = "llvmpipe (LLVM 20.1.2, 128 bits) (Vulkan)";
+
+    /// Intent: cloud results from a software GPU must not be mistaken for a real GPU's speed, so
+    /// every output of a software-GPU run says so, and a hardware GPU's say nothing of it.
+    #[test]
+    fn software_gpu_runs_are_marked_in_the_tables_and_metrics() {
+        let mut soft = run(330.0, 52.5, 0.0, Some(0.0));
+        soft.variant = "candidate".into();
+        soft.software_gpu = true;
+        let mut r = report(vec![soft.clone()]);
+        r.gpu_adapter = Some(LAVAPIPE.into());
+        r.gpu_software = Some(true);
+        let md = table(&r);
+        assert!(md.starts_with(&format!("**Software GPU.** {LAVAPIPE} is a software renderer")), "{md}");
+        assert_eq!(md.matches("| candidate (software GPU) |").count(), 3, "{md}");
+        assert_eq!(value(&metric_lines(&r), "software_gpu"), Some(1.0));
+
+        soft.software_gpu = false;
+        let hard = report(vec![soft]);
+        assert!(!table(&hard).contains("oftware GPU"));
+        assert_eq!(value(&metric_lines(&hard), "software_gpu"), None);
+    }
+
+    /// Intent: the bench's peak memory is the most the process held, so it is the highest run's.
+    #[test]
+    fn bench_peak_memory_is_the_highest_run() {
+        let runs = [2310.0, 2398.5, 2350.0]
+            .map(|peak| RunResult { bench_peak_rss_mb: Some(peak), ..run(10.0, 1.0, 0.0, None) })
+            .to_vec();
+        assert_eq!(value(&metric_lines(&report(runs)), "bench_peak_rss_mb"), Some(2398.5));
+    }
+
+    /// Writes what callgrind's `--separate-threads=yes` left after the count of the shipped
+    /// candidate over 12 frames on lavapipe (4-core arm64 VM, the push-loop change undone): an
+    /// empty file without a thread number, and one per thread with its real total.
+    fn callgrind_files(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(CALLGRIND_OUT), "").unwrap();
+        let totals = [
+            (1, 638388255u64),
+            (2, 0),
+            (5, 0),
+            (6, 16164887),
+            (7, 37473),
+            (8, 31907),
+            (9, 33041),
+            (10, 36060),
+            (11, 5806279372),
+            (12, 2669616595),
+            (13, 2261041751),
+            (14, 1976375114),
+        ];
+        for (thread, total) in totals {
+            let text = format!(
+                "version: 1\ncreator: callgrind-3.22.0\npart: 1\nthread: {thread}\npositions: line\nevents: Ir\n\n\
+                 ob=(1) /usr/lib/aarch64-linux-gnu/libc.so.6\nfn=(1) memcpy\n0 {total}\n\ntotals: {total}\n"
+            );
+            std::fs::write(dir.join(format!("{CALLGRIND_OUT}-{thread:02}")), text).unwrap();
+        }
+    }
+
+    /// Intent: on Linux the loop's metric counts the library's own work, the calling thread on the
+    /// GPU backend, and a software GPU's threads are counted apart and marked as such.
+    #[test]
+    fn a_count_splits_the_calling_thread_from_the_software_gpu() {
+        let dir = std::env::temp_dir().join(format!("callgrind-{}", std::process::id()));
+        callgrind_files(&dir);
+        let threads = thread_totals(&dir, CALLGRIND_OUT).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut variant = Variant { name: "candidate".into(), note: String::new(), config: Config::default() };
+
+        let gpu = InstructionCount::new(&variant, 12, true, &threads);
+        // 638388255 / 12 and the other threads' 12729616200 / 12, in millions.
+        assert!((gpu.instructions_m_per_frame() - 53.199_021).abs() < 1e-6, "{gpu:?}");
+        assert!((gpu.software_gpu_m_per_frame().unwrap() - 1_060.801_35).abs() < 1e-6, "{gpu:?}");
+        let lines = count_metric_lines(std::slice::from_ref(&gpu));
+        assert_eq!(value(&lines, "instructions_m_per_frame"), Some(53.20));
+        assert_eq!(value(&lines, "software_gpu_instructions_m_per_frame"), Some(1060.80));
+        assert!(count_table(&[gpu], Some(LAVAPIPE)).contains("| candidate (software GPU) | 12 | 53.20 | 1060.80 |"));
+
+        let hardware = InstructionCount::new(&variant, 12, false, &threads);
+        assert_eq!(hardware.software_gpu_m_per_frame(), None);
+        assert!(!count_metric_lines(&[hardware]).contains("software_gpu"));
+
+        // The CPU backend's blur runs on the rayon pool, so every thread is the library's.
+        variant.config.backend = Backend::Cpu;
+        let cpu = InstructionCount::new(&variant, 12, true, &threads);
+        assert!((cpu.instructions_m_per_frame() - 1_114.000_371).abs() < 1e-6, "{cpu:?}");
+        assert_eq!(cpu.software_gpu_m_per_frame(), None);
     }
 }
