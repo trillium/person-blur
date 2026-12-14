@@ -4,7 +4,8 @@
 # hosted models and a local brief file in place of the bead: the machine report comes first and
 # names credentials without their values, the run measures a baseline and keeps a real
 # improvement, the public output holds neither the brief's words nor a secret, pi never sees the
-# box's own secrets, and the budget ceiling and the fresh-log rule hold.
+# box's own secrets and neither does the project's setup, and the budget ceiling and the fresh-log
+# rule hold.
 set -uo pipefail
 box=$(cd "$(dirname "$0")/.." && pwd)
 work=$(mktemp -d)
@@ -22,18 +23,20 @@ toy() { # a fresh git repository of the toy project at $work/toy
   rm -rf "$work/toy" "$work/run" "$work/calls.jsonl"
   mkdir -p "$work/toy"
   (cd "$box/examples/toy" && tar cf - --exclude=__pycache__ .) | (cd "$work/toy" && tar xf -)
+  # A setup step, as a project's build would run, that records the environment it was given.
+  node -e 'const f=process.argv[1],p=JSON.parse(require("fs").readFileSync(f,"utf8"));p.setup=["env | cut -d= -f1 >\"$TEST_SETUP_ENV\""];require("fs").writeFileSync(f,JSON.stringify(p))' "$work/toy/autoresearch-box.json"
   git -C "$work/toy" init -q -b main
   git -C "$work/toy" add .
   git -C "$work/toy" -c user.name=t -c user.email=t@example.invalid commit -qm toy
 }
 printf 'Make count_primes faster.\nBRIEF-ONLY-WORDS-7f3a in the bead.\n' >"$work/brief.md"
-secrets=(TS_AUTHKEY=tskey-auth-VALUE-1a2b BEADS_PASSWORD=VALUE-pw-3c4d AUTORESEARCH_GH_TOKEN=VALUE-gh-5e6f ANTHROPIC_API_KEY=VALUE-sk-7a8b)
+secrets=(TS_AUTHKEY=tskey-auth-VALUE-1a2b BEADS_PASSWORD=VALUE-pw-3c4d AUTORESEARCH_GH_TOKEN=VALUE-gh-5e6f ANTHROPIC_API_KEY=VALUE-sk-7a8b BEADS_HOST=VALUE-host-9e0f)
 run() { # run <phase> [VAR=value...]
   local phase=$1
   shift
   env "${secrets[@]}" AUTORESEARCH_RUN_DIR="$work/run" AUTORESEARCH_BRIEF_FILE="$work/brief.md" AUTORESEARCH_REPO="$work/toy" \
     AUTORESEARCH_PI="$box/test/stand-in-pi.mjs" AUTORESEARCH_NO_PUSH=1 AUTORESEARCH_MAX_EXPERIMENTS=3 AUTORESEARCH_BUDGET_USD=1 \
-    STAND_IN_CALLS="$work/calls.jsonl" "$@" bash "$box/run.sh" "$phase" 2>&1
+    STAND_IN_CALLS="$work/calls.jsonl" TEST_SETUP_ENV="$work/setup-env.txt" "$@" bash "$box/run.sh" "$phase" 2>&1
 }
 
 toy
@@ -52,8 +55,10 @@ expect "the run stops at its cap" "stopped because experiment cap of 3 reached" 
 expect "deliver would push one kept commit" "dry run: 1 kept commits on autoresearch/" "$(cat "$work/run/public/pr.txt")"
 expect "the kept commit is on the run's branch" "Test divisors only up to the square root of n" "$(git -C "$work/run/project" log --format=%s main..HEAD)"
 envs=$(node -e 'for (const l of require("fs").readFileSync(process.argv[1],"utf8").trim().split("\n")) console.log(JSON.parse(l).envNames.join(" "))' "$work/calls.jsonl")
-refuse "pi never sees the box's secrets" "TS_AUTHKEY\|BEADS_PASSWORD\|AUTORESEARCH_GH_TOKEN" "$envs"
+refuse "pi never sees the box's secrets" "TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|AUTORESEARCH_GH_TOKEN" "$envs"
 expect "pi sees the model's key" "ANTHROPIC_API_KEY" "$envs"
+expect "project setup ran" "^PATH$" "$(cat "$work/setup-env.txt" 2>/dev/null)"
+refuse "project setup never sees the box's secrets" "TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|AUTORESEARCH_GH_TOKEN" "$(cat "$work/setup-env.txt" 2>/dev/null)"
 
 toy
 run hello >/dev/null

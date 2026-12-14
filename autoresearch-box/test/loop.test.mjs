@@ -36,6 +36,8 @@ test("the box's secrets never reach pi; the model's key does", () => {
     GITHUB_TOKEN: "s",
     ACTIONS_RUNTIME_TOKEN: "s",
     MYSQL_PWD: "s",
+    BEADS_HOST: "100.64.0.1",
+    TS_CONTROL_URL: "https://control.example.invalid",
     PATH: "/bin",
   });
   assert.deepEqual(Object.keys(env).sort(), ["ANTHROPIC_API_KEY", "PATH"]);
@@ -91,11 +93,15 @@ test("a runaway worker is stopped at the budget, and the spend is counted from p
   assert.ok(Math.abs(sessionSpend(join(runDir, "sessions"), prices) - state.spentUsd) < 0.051);
 });
 
-test("a model with no price anywhere stops the run instead of spending unmetered", async (t) => {
+test("a model with no price anywhere is stopped at its first turn instead of spending unmetered", async (t) => {
   process.env.STAND_IN_TURN_USD = "0";
-  t.after(() => delete process.env.STAND_IN_TURN_USD);
-  const { config, log } = toyRun(t, { AUTORESEARCH_PLANNER_MODEL: "other/unpriced-model" });
+  process.env.STAND_IN_HANG = "1";
+  t.after(() => {
+    delete process.env.STAND_IN_TURN_USD;
+    delete process.env.STAND_IN_HANG;
+  });
+  const { config } = toyRun(t, { AUTORESEARCH_WORKER_MODEL: "other/unpriced-model" });
   const state = await runLoop(config, { log: () => {} });
   assert.equal(state.stopReason, "no price for unpriced-model");
-  assert.deepEqual(experiments(log), []);
+  assert.equal(state.rounds[0].result, "no price for unpriced-model, so the budget cannot be held; add it to prices.json");
 });

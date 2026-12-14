@@ -10,7 +10,9 @@
 //   STAND_IN_PLAN       the planner's answer (default: a one-item plan)
 //   STAND_IN_TURN_USD   the cost pi reports per model turn (default 0.01); 0 reports none
 //   STAND_IN_EDITS      the worker's edits after the baseline, in order: sqrt, slower (default "sqrt slower")
-//   STAND_IN_HANG=1     the worker keeps taking model turns after its edits, as a runaway loop would
+//   STAND_IN_HANG=1     the worker keeps taking model turns after its edits, as a runaway loop would,
+//                       for up to 400 turns, so a loop that fails to stop it fails the test instead
+//                       of hanging it
 import { execFileSync, spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -87,7 +89,11 @@ for (const name of (process.env.STAND_IN_EDITS ?? "sqrt slower").split(" ").filt
   experiment(description, metricName);
 }
 if (process.env.STAND_IN_HANG === "1") {
-  setInterval(() => turn("Still trying."), 50);
+  let left = 400;
+  const timer = setInterval(() => {
+    turn("Still trying.");
+    if (--left === 0) clearInterval(timer);
+  }, 50);
 } else {
   turn("Done with this round's experiments.");
 }

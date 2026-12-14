@@ -41,6 +41,20 @@ test("the baseline is the first kept experiment, not the first logged one, which
   assert.match(markdown(s), /No experiment beat the baseline/);
 });
 
+test("a kept change that measured worse than the baseline is not offered as the best", () => {
+  // pi-autoresearch leaves keep or discard to the worker. Run 14 of the real night measured 57.06
+  // against the baseline's 56.89 and was discarded; here a worker kept it.
+  const night = experiments(join(fixtures, "night-log.jsonl"));
+  const worse = night.find((e) => e.run === 14);
+  const s = summarize([night.find((e) => e.run === 1), { ...worse, status: "keep" }], profile);
+  assert.deepEqual(
+    s.kept.map((k) => k.vsBaseline.instructions_m_per_frame),
+    [0.3], // (57.06 - 56.89) / 56.89
+  );
+  assert.equal(s.best, null);
+  assert.match(markdown(s), /No experiment beat the baseline/);
+});
+
 test("a run with no kept experiment says nothing can be compared", () => {
   const s = summarize([], profile);
   assert.match(markdown(s), /No baseline was measured/);
