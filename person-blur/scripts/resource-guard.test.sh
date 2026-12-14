@@ -25,6 +25,7 @@ guarded_run nap sleep 1.5; check_between "measures the wall-clock time" 1.5 2.5 
 guarded_run grow bash -c 'perl -e '"'"'$x = "a" x (200 * 1048576); sleep 1'"'"'; sleep 1'
 check_between "measures the peak memory" 200 1024 "$GUARD_PEAK_RSS_MIB"
 MIN_FREE_MEM_MIB=999999999 HEADROOM_WAIT_S=0 wait_for_headroom 2>/dev/null; check "refuses a machine short of memory" 1 $?
-MAX_LOAD_PER_CPU=0 HEADROOM_WAIT_S=0 wait_for_headroom 2>/dev/null; check "refuses a machine over its load" 1 $?
+# An idle Linux machine can read a load of exactly 0.00, which a limit of 0 accepts.
+MAX_LOAD_PER_CPU=-1 HEADROOM_WAIT_S=0 wait_for_headroom 2>/dev/null; check "refuses a machine over its load" 1 $?
 MIN_FREE_MEM_MIB=1 MAX_LOAD_PER_CPU=1000 wait_for_headroom; check "accepts a machine with room" 0 $?
 exit $fail
