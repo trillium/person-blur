@@ -38,8 +38,15 @@ REPEAT=${REPEAT:-3}
 [ "$REPEAT" -ge 3 ] || { echo "REPEAT must be at least 3, got $REPEAT" >&2; exit 2; }
 FLICKER_MAX=${FLICKER_MAX:-5.02}
 QUALITY_MAX=${QUALITY_MAX:-0.011}
-# mem_steady_growth_mb is about -16 on the unchanged code: only a rise is growth.
-MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-0}
+# mem_steady_growth_mb reads the footprint on macOS, which falls after warm-up: -18.8 to -8.0 MiB
+# in ten runs of the unchanged code, so only a rise is growth. On Linux it reads resident memory,
+# 2.1 to 3.6 MiB on the unchanged code: a one-time 3.5 MiB of shared memory appears in the first
+# 100 timed frames. Its floor there sits the same 8 MiB above the highest unchanged reading.
+if [ "$(uname -s)" = Linux ]; then
+  MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-12}
+else
+  MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-0}
+fi
 # The session's keep margin (autoresearch.md): best kept / new must reach 1.005.
 KEEP_RATIO=${KEEP_RATIO:-1.005}
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}

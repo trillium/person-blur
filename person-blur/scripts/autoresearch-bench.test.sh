@@ -65,8 +65,17 @@ out=$(run "56.5 4.97 0.010 -16 7.9 1060.80")
 expect "a software GPU's readings are marked" "^METRIC software_gpu=1$" "$out"
 expect "and its own count passes through" "^METRIC software_gpu_instructions_m_per_frame=1060.80$" "$out"
 
-out=$(run "55.5 4.97 0.010 3")
-expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 3" "$out"
+if [ "$(uname -s)" = Linux ]; then
+  # The cloud-box request: the loop runs on a Linux machine without a GPU, where the steady reading
+  # is resident memory, 3.4 MiB on the unchanged code, so that reading must not fail the run.
+  out=$(run "56.5 4.97 0.010 3.4")
+  expect_not "on Linux the unchanged code's resident memory passes" "floor broken" "$out"
+  out=$(run "55.5 4.97 0.010 13")
+  expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 13 above 12" "$out"
+else
+  out=$(run "55.5 4.97 0.010 3")
+  expect "steady memory growth fails the run" "floor broken: mem_steady_growth_mb 3 above 0" "$out"
+fi
 expect_not "and prints no metric" "^METRIC" "$out"
 
 out=$(run "55.5 5.5 0.010 -16")
