@@ -331,9 +331,11 @@ prints a line per tool start and end and per run end, so ultra-night does not ta
 for a stall, and into the run store, where the runs page reads turns, tokens and cost from them.
 Nothing is pushed or merged: kept changes are commits on the branch, for review.
 
-A scheduled Claude Code cloud session could run the same command, but the bench needs a GPU, which
-cloud sessions do not have, so until there is a software GPU path that the floor accepts, run it on
-ultra.
+A scheduled Claude Code cloud session could run the same command. Cloud sessions have no GPU, so on
+Linux the bench runs the shaders on Mesa's software renderer and the metric is the callgrind count
+(see [Without a GPU](#without-a-gpu) and [Instruction count on Linux](#instruction-count-on-linux)).
+Such a machine needs `mesa-vulkan-drivers`, `ffmpeg` and `valgrind`, and its runs keep a baseline of
+their own, since its counts are not comparable with ultra's.
 
 The runner does not use [uditgoenka/autoresearch](https://github.com/uditgoenka/autoresearch) (2.3,
 MIT), the Claude Code skill it was modelled on: that skill logs to its own TSV, commits before it
