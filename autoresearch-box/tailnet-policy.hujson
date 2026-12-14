@@ -1,0 +1,29 @@
+// The box's part of a tailnet policy file. Merge these sections into the tailnet's policy
+// (Tailscale admin console, Access controls), with the beads server's own tailnet address in
+// place of the placeholder below.
+//
+// A box joins as tag:autoresearch and may open only the beads server's SQL port. Nothing may
+// connect to the box: it runs with --shields-up, and no rule names it as a destination.
+//
+// Check the rest of the policy too: "*" as a source includes tagged devices, so an existing
+// allow-all rule such as {"action": "accept", "src": ["*"], "dst": ["*:*"]} would let the box
+// reach everything. Scope such rules to "autogroup:member" so they cover people's devices only.
+// The tests below fail to save while that is so.
+{
+  "tagOwners": {
+    "tag:autoresearch": ["autogroup:admin"],
+  },
+  "hosts": {
+    "beads-server": "100.64.0.1", // placeholder: the beads server's tailnet address
+  },
+  "acls": [
+    {"action": "accept", "src": ["tag:autoresearch"], "dst": ["beads-server:3307"]},
+  ],
+  "tests": [
+    {
+      "src": "tag:autoresearch",
+      "accept": ["beads-server:3307"],
+      "deny": ["beads-server:22", "beads-server:443", "beads-server:3306"],
+    },
+  ],
+}
