@@ -143,4 +143,4 @@ bash autoresearch-box/test/tailnet-bead.test.sh  # Linux: a local headscale and 
 The first two run anywhere with node, python3 and git. The third needs Linux and network access:
 it downloads headscale and Dolt, starts both, and checks that a box joins with an ephemeral tagged
 key in both tailnet modes, reads a brief byte for byte, posts a comment, cannot open another port,
-and leaves the tailnet when done.
+leaves the tailnet when done and can join again, and that a key without the tag is refused.
