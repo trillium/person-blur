@@ -135,7 +135,7 @@ spending limit at the provider as a second cap.
 ## Tests
 
 ```sh
-node --test autoresearch-box/test/             # summary on real person-blur logs, costs, budget and cap
+node --test 'autoresearch-box/test/*.test.mjs'  # summary on real person-blur logs, costs, budget and cap
 bash autoresearch-box/test/run.test.sh         # all four phases on the toy project, with a stand-in pi
 bash autoresearch-box/test/tailnet-bead.test.sh  # Linux: a local headscale and Dolt server stand in
 ```

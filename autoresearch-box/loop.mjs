@@ -250,10 +250,12 @@ export function runPi(config, args, { env, cwd, watch, log, timeoutMs }) {
 }
 
 function cleanTree(workdir, log) {
-  // A worker stopped mid-edit leaves the edit behind; the next round starts from the last kept code.
+  // Kept changes are commits, so an edit still in the tree was never kept: a worker stopped
+  // mid-edit, or one that ended between an edit and its experiment. The next round starts from
+  // the last kept code. Untracked files stay, since setup may have made them.
   const status = spawnSync("git", ["status", "--porcelain", "--untracked-files=no"], { cwd: workdir, encoding: "utf8" });
   if (status.stdout.trim()) {
-    log("discarding the stopped worker's unkept edit");
+    log("discarding the worker's unkept edit");
     spawnSync("git", ["checkout", "--", "."], { cwd: workdir });
   }
 }
@@ -353,7 +355,7 @@ export async function runLoop(config, { now = () => Date.now(), log = (line) => 
     state.spentUsd = startWorker + worker.liveUsd;
     recount();
     record.workerUsd = Math.max(record.workerUsd, state.spentUsd - startWorker);
-    if (worker.stoppedFor) cleanTree(config.workdir, log);
+    cleanTree(config.workdir, log);
     record.experimentsAfter = experiments(logPath).length;
     record.result = worker.stoppedFor ?? `pi exited ${worker.code ?? worker.signal}`;
     if (worker.code !== 0 && !worker.stoppedFor) {
