@@ -9,15 +9,14 @@ Choices, measurements and sources are in [REPORT.md](./REPORT.md).
 ## Set up
 
 ```sh
-scripts/fetch-assets.sh          # model and test clip into assets/, checksums verified
-                                 # (--model-only skips the clip and needs no ffmpeg)
 cargo build --release
 ```
 
-`fetch-assets.sh` downloads two public files, neither of which is committed:
+`assets/` holds the two inputs, so nothing is downloaded (sources, licenses and checksums in
+[assets/README.md](./assets/README.md)):
 
-- MediaPipe Selfie Segmentation, landscape variant, as an ONNX export (Apache-2.0).
-- A public-domain NIOSH interview from Wikimedia Commons, cut to a 20 second 720p30 clip.
+- MediaPipe Selfie Segmentation, landscape variant, as an ONNX export (Apache-2.0, 451 KiB).
+- A public-domain NIOSH interview from Wikimedia Commons, cut to a 20 second 720p30 clip (11.2 MiB).
 
 The demo and harness read and write video through the `ffmpeg` and `ffprobe` command-line tools.
 The harness reads power through [`macmon`](https://github.com/vladkens/macmon) when given
@@ -78,7 +77,7 @@ needs; the kit does not install it or run it. The extension keeps `.auto/` out o
 config being tuned lives in the tracked `tuning/candidate.toml`, and the scripts are copied in:
 
 ```sh
-scripts/fetch-assets.sh && cargo build --release
+cargo build --release
 mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
 .auto/checks.sh --record      # once, on the untouched branch: reference stills for the output check
 .auto/measure.sh              # prints the METRIC lines of one measurement, about 90 seconds
@@ -192,8 +191,8 @@ at most 0.07.
 ## Tests
 
 ```sh
-cargo test --release                          # unit tests and GPU/CPU parity (needs a GPU)
-cargo test --release -- --include-ignored     # also runs the model on the clip and the bench's METRIC output (needs assets/)
+cargo test --release                          # unit tests, the model on the clip, and GPU/CPU parity (needs a GPU)
+cargo test --release -- --include-ignored     # also runs the bench on the clip and checks its METRIC output (needs a GPU)
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -202,7 +201,9 @@ cargo clippy --all-targets -- -D warnings
 `autoresearch.md` is the session document (metric `instructions_m_per_frame`, lower is better, the
 quality floor, the files the loop may edit). `scripts/autoresearch-bench.sh` is the experiment: release
 build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720p30.mp4` with at least
-3 repeats; it prints `METRIC` lines for the metric and `quality_loss`, or exits 1 if a test fails,
+3 repeats; it prints `METRIC` lines for the metric and `quality_loss`, and beside them what the bench
+run cost: `cpu_ms_per_frame` (the bench's CPU time per timed frame), `peak_rss_mb` (the most resident
+memory the run held, polled once a second) and `wall_s`. It exits 1 if a test fails,
 `mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor. Inside Infinitary it runs under
 `infinitary-load-axi run --processors 20`, so other heavy runs wait. A night already inside a hold
 (`INFINITARY_LOAD_HOLD` set) runs it directly, since a nested run from pi-autoresearch's detached
@@ -264,11 +265,11 @@ Loop-side checks keep a small local model on the task:
   `experiment` runs, so a compile error costs seconds, not a 75 second experiment.
 - The bench measures a second time any reading that would be kept (best kept / new at least 1.005)
   and reports the worse one.
-- The bench guards the machine (`scripts/resource-guard.sh`): it waits for `MIN_FREE_MEM_MIB` (4096)
-  free and a one-minute load under `MAX_LOAD_PER_CPU` (0.5) of the processors for up to
-  `HEADROOM_WAIT_S` (120), stops the build, tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or
-  `MAX_RSS_MIB` (4096) resident, and fails a run whose `mem_steady_growth_mb` rises above
-  `MEM_STEADY_MAX_MB` (0).
+- The bench guards the machine (`scripts/resource-guard.sh`, macOS and Linux): it waits for
+  `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux) and a one-minute load under
+  `MAX_LOAD_PER_CPU` (0.5) of the processors for up to `HEADROOM_WAIT_S` (120), stops the build,
+  tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or `MAX_RSS_MIB` (4096) resident, and fails a
+  run whose `mem_steady_growth_mb` rises above `MEM_STEADY_MAX_MB` (0).
 
 ```sh
 bash scripts/resource-guard.test.sh

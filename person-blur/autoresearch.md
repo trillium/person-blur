@@ -16,7 +16,8 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
   is kept only when it is at least 0.5% better than the best kept run (`min_delta_percent` 0.5:
   the best kept reading divided by the new one is at least 1.005).
 - One experiment is `scripts/autoresearch-bench.sh`, about 75 seconds with the build and tests.
-  It prints the metric and `quality_loss`.
+  It prints the metric and `quality_loss`, and beside them `cpu_ms_per_frame`, `peak_rss_mb` and
+  `wall_s`, which are recorded but decide nothing.
 
 ## How one experiment goes
 

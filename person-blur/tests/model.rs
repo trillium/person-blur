@@ -1,6 +1,5 @@
 //! Source: the build request's segmentation lever, model input and mask at 128, 192 and 256
-//! on the long side, run on the recorded clip. Needs `scripts/fetch-assets.sh` first, so the
-//! tests are ignored by default: `cargo test --release -- --include-ignored`.
+//! on the long side, run on the recorded clip in `assets/`.
 
 use std::path::{Path, PathBuf};
 
@@ -10,12 +9,11 @@ use person_blur::{Segmenter, SelfieSegmenter};
 
 fn asset(name: &str) -> PathBuf {
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").join(name);
-    assert!(p.exists(), "{} is missing; run scripts/fetch-assets.sh", p.display());
+    assert!(p.exists(), "{} is missing from the checkout", p.display());
     p
 }
 
 #[test]
-#[ignore = "needs assets from scripts/fetch-assets.sh"]
 fn the_model_finds_the_speaker_at_every_mask_size() {
     let frame = Decoder::open(&asset("speaker-720p30.mp4")).unwrap().next_frame().unwrap().unwrap();
     let mut model = SelfieSegmenter::load(&asset("selfie_segmentation_landscape.onnx")).unwrap();

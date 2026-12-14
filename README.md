@@ -17,14 +17,13 @@ low enough to run beside other work. The repository has three parts:
 obs-person-blur/scripts/build-bundle.sh
 ```
 
-One script fetches the model (and its Apache-2.0 license text) with
-`person-blur/scripts/fetch-assets.sh --model-only`, builds the Rust static library, builds the
-filter with CMake against the libobs headers of OBS 32.0 and the SIMDe headers they need,
-assembles `obs-person-blur/dist/person-blur.plugin` and signs it ad hoc. No keychain or
-certificate is used. The headers are 32.0 on purpose: OBS refuses a plugin built for a newer
-release than it runs, and a 32.0 plugin loads in every 32.x. Needs cargo, cmake, git, curl and
-the Xcode command line tools. Nothing it downloads is committed: not the model, not the OBS
-sources.
+One script builds the Rust static library, builds the filter with CMake against the libobs
+headers of OBS 32.0 and the SIMDe headers they need, assembles
+`obs-person-blur/dist/person-blur.plugin` with the model and its Apache-2.0 license text from
+`person-blur/assets/`, and signs it ad hoc. No keychain or certificate is used. The headers are
+32.0 on purpose: OBS refuses a plugin built for a newer release than it runs, and a 32.0 plugin
+loads in every 32.x. Needs cargo, cmake, git and the Xcode command line tools. The OBS and SIMDe
+sources it clones are not committed.
 
 Copy `obs-person-blur/dist/person-blur.plugin` to `~/Library/Application Support/obs-studio/plugins/`,
 restart OBS, then add the filter **Person Blur** to a video source (Filters, Effect Filters).
@@ -36,10 +35,9 @@ Settings, the mask timing choice and the OBS checks are described in
 ## Build and test the library
 
 ```sh
-person-blur/scripts/fetch-assets.sh     # model and test clip into person-blur/assets/, checksums verified
 cd person-blur
 cargo build --release
-cargo test --release                    # unit tests and GPU/CPU parity (needs a GPU)
+cargo test --release                    # unit tests, the model on the test clip, and GPU/CPU parity (needs a GPU)
 ```
 
 The demo and harness read and write video through `ffmpeg` and `ffprobe`. See
@@ -49,7 +47,8 @@ The demo and harness read and write video through `ffmpeg` and `ffprobe`. See
 
 The code in this repository is licensed under the MIT License (see [LICENSE](LICENSE)).
 
-The segmentation model is MediaPipe Selfie Segmentation, which is Apache-2.0 licensed. It is not
-committed here; the build downloads it and checks its SHA-256. Its notice is in
+The segmentation model is MediaPipe Selfie Segmentation, which is Apache-2.0 licensed. It is
+committed unmodified in `person-blur/assets/` beside the license text, with its source and
+checksum in [`person-blur/assets/README.md`](person-blur/assets/README.md). Its notice is in
 [`obs-person-blur/data/licenses/MODEL-NOTICE.txt`](obs-person-blur/data/licenses/MODEL-NOTICE.txt).
-The other third-party inputs the build fetches are listed in [NOTICE.md](NOTICE.md).
+The other third-party inputs are listed in [NOTICE.md](NOTICE.md).

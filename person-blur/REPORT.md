@@ -155,7 +155,7 @@ Mean time per frame in each stage, in milliseconds ([`measurements/m1-ultra/resu
 - Machine: Apple M1 Ultra (16 performance and 4 efficiency cores, 48-core GPU, 64 GB), macOS 26.7,
   Metal through wgpu. It is a desktop on mains power. Other programs kept running during the
   runs, among them a remote-desktop host encoding the screen.
-- Clip: the 20 second 1280 x 720, 30 fps NIOSH interview cut by `scripts/fetch-assets.sh`, 600
+- Clip: the 20 second 1280 x 720, 30 fps NIOSH interview cut as `assets/README.md` describes, 600
   frames, decoded into memory before measuring, then played to each variant at 30 fps.
 - Each run loads the variant, idles 5 s, processes 30 warm-up frames, then the 600 timed frames.
   Every variant ran three times, interleaved (all variants once, then all again, then a third

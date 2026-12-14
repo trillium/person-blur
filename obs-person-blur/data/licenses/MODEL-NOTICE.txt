@@ -7,8 +7,8 @@ Obtained: ONNX export published as onnx-community/mediapipe_selfie_segmentation_
           https://huggingface.co/onnx-community/mediapipe_selfie_segmentation_landscape
 Original: https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter
 
-The model file is unmodified. It is downloaded by scripts/fetch-assets.sh when the plugin is
-built and is not stored in the source repository.
+The model file is unmodified. The source repository keeps it in person-blur/assets/, from where
+the plugin build copies it.
 
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
 in compliance with the License. Unless required by applicable law or agreed to in writing,

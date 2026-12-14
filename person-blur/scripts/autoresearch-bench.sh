@@ -3,6 +3,9 @@
 # Release build, the GPU/CPU parity tests, then person-blur-bench on the 720p30 clip with
 # at least 3 repeats. Prints the metric and quality_loss and exits 0, or exits 1 and prints
 # neither when the quality floor is broken, which the loop records as a crash and reverts.
+# Beside them it prints what the bench run cost, which the loop records without deciding on:
+# cpu_ms_per_frame (the bench's own CPU time per timed frame), peak_rss_mb (the most resident memory
+# the bench run held, polled by the guard) and wall_s (the bench run's wall-clock seconds).
 # The session lists quality_loss as a second objective only so that pi-autoresearch applies
 # its keep margin (.pi/extensions/autoresearch-session/session.ts).
 #
@@ -10,10 +13,11 @@
 # FLICKER_MAX. 4.97 was the same in 10 of 10 unchanged runs, so 5.02 leaves room only for
 # rounding. Output differing from a mask-256, every-frame reference is also a failure.
 #
-# Guards (scripts/resource-guard.sh): it waits for free memory and a quiet machine first, stops the
-# build, tests or bench when they run past EXPERIMENT_TIMEOUT_S or hold more than MAX_RSS_MIB, and
-# fails a run whose steady memory growth exceeds MEM_STEADY_MAX_MB. A reading that would be kept
-# is measured a second time and the worse of the two is reported, so noise does not keep a change.
+# Guards (scripts/resource-guard.sh, macOS and Linux): it waits for free memory and a quiet machine
+# first, stops the build, tests or bench when they run past EXPERIMENT_TIMEOUT_S or hold more than
+# MAX_RSS_MIB, and fails a run whose steady memory growth exceeds MEM_STEADY_MAX_MB. A reading that
+# would be kept is measured a second time and the worse of the two is reported for the metric and
+# each cost reading, so noise does not keep a change.
 #
 # Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
 # itself inside `infinitary-load-axi run --processors 20`, so other heavy runs wait and the reading
@@ -41,7 +45,8 @@ source scripts/resource-guard.sh
 wait_for_headroom
 
 tests_log="${TMPDIR:-/tmp}/autoresearch-tests.$$"
-trap 'rm -f "$tests_log"' EXIT
+bench_log="${TMPDIR:-/tmp}/autoresearch-bench.$$"
+trap 'rm -f "$tests_log" "$bench_log"' EXIT
 guarded_run build cargo build --release --bin person-blur-bench -q
 if ! guarded_run tests cargo test --release -q >"$tests_log" 2>&1; then
   tail -n 30 "$tests_log" >&2
@@ -49,15 +54,20 @@ if ! guarded_run tests cargo test --release -q >"$tests_log" 2>&1; then
   exit 1
 fi
 
-# One reading: sets metric, flicker, quality and mem_steady, or exits 1 when the floor is broken.
+# One reading: sets metric, flicker, quality, mem_steady, cpu, peak_rss and wall, or exits 1 when
+# the floor is broken. guarded_run runs outside a subshell so that its measurements reach here.
 take_reading() {
   local readings
-  readings=$(guarded_run bench tuning/measure.sh | grep '^METRIC ') || { echo "bench failed or printed no readings" >&2; exit 1; }
+  guarded_run bench tuning/measure.sh >"$bench_log" && readings=$(grep '^METRIC ' "$bench_log") \
+    || { echo "bench failed or printed no readings" >&2; exit 1; }
   reading() { printf '%s\n' "$readings" | sed -n "s/^METRIC $1=//p"; }
   flicker=$(reading mask_flicker_pct)
   quality=$(reading quality_loss)
   metric=$(reading instructions_m_per_frame)
   mem_steady=$(reading mem_steady_growth_mb)
+  cpu=$(reading cpu_ms_per_frame)
+  peak_rss=$GUARD_PEAK_RSS_MIB
+  wall=$GUARD_WALL_S
   [ -n "$flicker" ] && [ -n "$quality" ] && [ -n "$metric" ] || { echo "bench printed no readings" >&2; exit 1; }
 
   if awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }'; then
@@ -81,14 +91,22 @@ best_kept() {
     | (map(.segment // 0) | max) as $s | map(select((.segment // 0) == $s) | .metric) | min // empty' "$LOG"
 }
 
+worse() { awk -v a="$1" -v b="$2" 'BEGIN { print (a > b ? a : b) }'; }
+
 take_reading
 best=$(best_kept)
 if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
-  first=$metric
+  first=$metric first_cpu=$cpu first_peak_rss=$peak_rss first_wall=$wall
   echo "reading $first would be kept (best kept $best): measuring again" >&2
   take_reading
-  metric=$(awk -v a="$first" -v b="$metric" 'BEGIN { print (a > b ? a : b) }')
+  metric=$(worse "$first" "$metric")
+  [ -z "$cpu" ] || cpu=$(worse "$first_cpu" "$cpu")
+  peak_rss=$(worse "$first_peak_rss" "$peak_rss")
+  wall=$(worse "$first_wall" "$wall")
 fi
 
 echo "METRIC instructions_m_per_frame=$metric"
 echo "METRIC quality_loss=$quality"
+[ -z "$cpu" ] || echo "METRIC cpu_ms_per_frame=$cpu"
+echo "METRIC peak_rss_mb=$peak_rss"
+echo "METRIC wall_s=$wall"

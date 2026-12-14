@@ -3,7 +3,7 @@
 #   check.sh stills OBS.app    stills 90 and 390 of the test clip: plugin output vs the crate's CPU backend
 #   check.sh live OBS.app      the clip through a media source: mask follows the speaker, settings change mid-run, filter removed
 #   check.sh bench OBS.app     OBS frame render time with the filter off and on, on a 1080p copy of the clip
-# Needs dist/person-blur.plugin (build-bundle.sh), person-blur/assets (fetch-assets.sh) and ffmpeg.
+# Needs dist/person-blur.plugin (build-bundle.sh) and ffmpeg; the clip and model are in person-blur/assets.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 root=$(dirname "$here")
