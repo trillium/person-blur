@@ -150,6 +150,12 @@ for mode in "${modes[@]}"; do
   dir=$work/box-$mode
   up=$(TS_AUTHKEY=$box_key TAILNET_MODE=$mode TAILNET_DIR=$dir TS_HOSTNAME=autoresearch-$mode bash "$box/tailnet.sh" up 2>&1)
   check "$mode: the box joins with the tag" 'printf "%s" "$up" | grep -q "up in $mode mode as 100\..*tags tag:autoresearch"'
+  if ! printf '%s' "$up" | grep -q "up in $mode mode"; then
+    printf '%s\n' "--- tailnet.sh up said:" "$up" "--- its tailscaled log:"
+    sudo -n tail -n 30 "$dir/tailscaled.log" 2>/dev/null || tail -n 30 "$dir/tailscaled.log" 2>/dev/null
+    echo "--- headscale log:"
+    tail -n 20 "$work/hs/log"
+  fi
   refuse_key=$(printf '%s' "$up$(cat "$dir"/*.log 2>/dev/null)" | grep -c "${box_key:0:20}")
   check "$mode: the key is in no output or log" '[ "$refuse_key" = 0 ]'
   check "$mode: the key file is gone" '[ ! -e "$dir/authkey" ]'
