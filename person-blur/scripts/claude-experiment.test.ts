@@ -6,7 +6,7 @@
 // pi extension's and the runs page's own readers, so a log either runner wrote reads the same.
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
@@ -101,6 +101,7 @@ function scratch() {
   const dir = mkdtempSync(join(tmpdir(), "claude-experiment-"));
   for (const file of [
     "scripts/claude-experiment.ts",
+    "scripts/claude-guard.ts",
     ".pi/extensions/autoresearch-session/guard.ts",
     ".pi/extensions/autoresearch-session/session.ts",
     "tuning/targets.json",
@@ -228,6 +229,39 @@ test("the experiment tool takes a baseline, keeps past the margin, reverts the r
     assert.equal(summary.discarded, 1);
     assert.equal(summary.failed, 1);
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A bug found running these tests on a Mac, where the temp folder /var/folders is a link into
+// /private/var; tuning/claude-settings.json starts the hook by $CLAUDE_PROJECT_DIR, which can run
+// through such a link too. Started through the link, the experiment tool did nothing and exited 0, the
+// hook refused no call, and once it ran it refused every edit.
+test("the experiment tool and the hook work when started through a link to the project", () => {
+  const { dir } = scratch();
+  const link = `${dir}-link`;
+  symlinkSync(dir, link);
+  try {
+    const env = { ...process.env, PERSON_BLUR_TARGET: "segment-input" };
+    const status = spawnSync("node", [join(link, "scripts/claude-experiment.ts"), "status"], { cwd: link, encoding: "utf8", env });
+    assert.equal(status.status, 0, status.stderr);
+    assert.match(status.stdout, /^target: segment-input; files you may edit: src\/segment\.rs$/m);
+    assert.match(status.stdout, /^baseline: none yet/m);
+
+    const edit = (file: string) =>
+      spawnSync("node", [join(link, "scripts/claude-guard.ts")], {
+        cwd: link,
+        input: JSON.stringify({ tool_name: "Edit", tool_input: { file_path: file } }),
+        encoding: "utf8",
+        env,
+      });
+    const denied = edit(join(link, "tuning/targets.json"));
+    assert.equal(denied.status, 0, denied.stderr);
+    assert.match(JSON.parse(denied.stdout || "{}").hookSpecificOutput?.permissionDecisionReason ?? "(no deny)", /^tuning\/targets\.json is not a file you may edit now/);
+    assert.equal(edit(join(link, "src/segment.rs")).stdout, "");
+    assert.equal(edit(join(realpathSync(dir), "src/segment.rs")).stdout, "");
+  } finally {
+    rmSync(link, { force: true });
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -10,9 +10,9 @@
 // - Read, Grep, Glob and TodoWrite as they are; every other tool is refused.
 // The permission rules in tuning/claude-settings.json say the same, and scripts/claude-experiment.ts
 // refuses to measure a tree with a change outside the target, so no one layer holds the line alone.
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { editableFiles, parseTargets, toolRefusal } from "../.pi/extensions/autoresearch-session/guard.ts";
 
 const PROJECT = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -71,4 +71,8 @@ function deny(reason: string): void {
   );
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();
+// node loads the script it runs by its real path, while argv[1] keeps the path as typed. Started
+// through a link, such as macOS's /var/folders temp folder, an unresolved comparison skips main():
+// the hook then prints nothing and refuses no call, leaving only the permission rules, which allow
+// Edit and Write on any file.
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) main();

@@ -1,7 +1,7 @@
 // node --test .pi/extensions/autoresearch-session/guard.test.ts
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -27,6 +27,28 @@ test("edit and write refuse the measurement, the tests and paths that climb out 
     assert.match(toolRefusal("write", { path }, cwd, editable) ?? "", /not a file you may edit/, path);
   }
   assert.match(toolRefusal("edit", {}, cwd, editable) ?? "", /needs a path/);
+});
+
+// A bug found running the Claude runner's tests on a Mac, where the temp folder /var/folders is a link
+// into /private/var: the hook got its folder by the real path and the files by the linked one, and
+// refused every edit, its target's own files included.
+test("edit and write judge the file a path reaches, through a link or not", (t) => {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "guard-link-")));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const real = join(base, "person-blur");
+  mkdirSync(join(real, "src"), { recursive: true });
+  mkdirSync(join(real, "tuning"));
+  writeFileSync(join(real, "src", "segment.rs"), "// segment\n");
+  writeFileSync(join(real, "tuning", "targets.json"), "[]\n");
+  const link = join(base, "link");
+  symlinkSync(real, link);
+  const editable = ["src/segment.rs"];
+
+  assert.equal(toolRefusal("edit", { path: join(link, "src/segment.rs") }, real, editable), undefined);
+  assert.equal(toolRefusal("edit", { path: join(real, "src/segment.rs") }, link, editable), undefined);
+  assert.equal(toolRefusal("write", { path: "src/segment.rs" }, link, editable), undefined);
+  assert.match(toolRefusal("edit", { path: join(link, "tuning/targets.json") }, real, editable) ?? "", /^tuning\/targets\.json is not a file you may edit/);
+  assert.match(toolRefusal("write", { path: join(link, "src/new.rs") }, real, editable) ?? "", /^src\/new\.rs is not a file you may edit/);
 });
 
 test("bash is refused and read-only tools are not", () => {

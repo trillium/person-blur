@@ -3,8 +3,8 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 
 export interface Target {
   id: string;
@@ -37,13 +37,31 @@ export function editableFiles(targets: readonly Target[], targetId: string | und
 
 const PATH_TOOLS = new Set(["edit", "write"]);
 
+/**
+ * `path` with its symbolic links resolved, so two spellings of one file compare equal. On macOS the
+ * temp folder /var/folders is a link into /private/var: node gives a hook its own folder by the real
+ * path, while the model names files by the folder its session started in, link and all. A path that
+ * does not resolve, such as a file not written yet, resolves as far as it does and keeps the rest.
+ */
+function realPath(path: string): string {
+  const rest: string[] = [];
+  for (let at = resolve(path); ; at = dirname(at)) {
+    try {
+      return join(realpathSync(at), ...rest);
+    } catch {
+      if (dirname(at) === at) return resolve(path);
+      rest.unshift(basename(at));
+    }
+  }
+}
+
 /** Why a tool call may not run, or undefined. Written for the model. */
 export function toolRefusal(toolName: string, input: Readonly<Record<string, unknown>>, cwd: string, editable: readonly string[]): string | undefined {
   if (toolName === "bash") return "bash is not available in this loop: use read, edit, write, cargo_check and experiment.";
   if (!PATH_TOOLS.has(toolName)) return undefined;
   const raw = input.path ?? input.file_path;
   if (typeof raw !== "string") return `${toolName} needs a path.`;
-  const rel = relative(cwd, isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw));
+  const rel = relative(realPath(cwd), realPath(resolve(cwd, raw)));
   if (editable.includes(rel)) return undefined;
   return `${rel} is not a file you may edit now. Edit only: ${editable.join(", ")}.`;
 }

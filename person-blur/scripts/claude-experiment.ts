@@ -27,9 +27,9 @@
 // Exit status: 0 when the command ran (a discard and a crash are results, not failures), 2 for a
 // usage error, 3 when the command was refused; the message says why, written for the model.
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { editableFiles, parseTargets, srcFingerprint } from "../.pi/extensions/autoresearch-session/guard.ts";
 import { SESSION_SETUP, changedFiles, hasBaseline } from "../.pi/extensions/autoresearch-session/session.ts";
 
@@ -370,4 +370,7 @@ function usage(): never {
   process.exit(2);
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main(process.argv.slice(2));
+// node loads the script it runs by its real path, while argv[1] keeps the path as typed. Started
+// through a link, such as macOS's /var/folders temp folder, an unresolved comparison skips main():
+// the tool then exits 0 having done nothing.
+if (process.argv[1] && realpathSync(fileURLToPath(import.meta.url)) === realpathSync(process.argv[1])) main(process.argv.slice(2));

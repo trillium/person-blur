@@ -16,7 +16,7 @@ expect() { # expect <name> <pattern> <text>
 }
 
 setup() { # a fresh scratch project in $work/p, its own git repository
-  rm -rf "$work/p" "$work/bin" "$work/store"
+  rm -rf "$work/p" "$work/bin" "$work/store" "$work/readings.calls"
   mkdir -p "$work/p" "$work/bin"
   (cd "$src" && tar cf - --exclude=./target --exclude=./assets --exclude=./results --exclude=./.auto --exclude=./site .) | (cd "$work/p" && tar xf -)
   cat > "$work/p/scripts/autoresearch-bench.sh" <<'B'
