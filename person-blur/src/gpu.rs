@@ -6,7 +6,7 @@ use std::sync::mpsc;
 
 use anyhow::{anyhow, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 
 use crate::config::{Config, DebugView, MAX_RADIUS};
 use crate::frame::Frame;
@@ -496,12 +496,17 @@ impl GpuRenderer {
 
     fn upload_mask(&self, mask: &Mask, soft: &Mask) {
         let s = self.sized.as_ref().expect("sized before mask upload");
-        let packed: Vec<u16> = mask
-            .data
-            .iter()
-            .zip(&soft.data)
-            .flat_map(|(&m, &g)| [f16::from_f32(m).to_bits(), f16::from_f32(g).to_bits()])
-            .collect();
+        // Convert each mask a slice at a time (half uses the CPU's f16 conversion instructions
+        // when it has them, with the same rounding as f16::from_f32), then interleave.
+        let n = mask.data.len();
+        let mut m16 = vec![f16::ZERO; n];
+        let mut g16 = vec![f16::ZERO; n];
+        m16.convert_from_f32_slice(&mask.data);
+        g16.convert_from_f32_slice(&soft.data);
+        let mut packed = vec![0u16; n * 2];
+        for ((pair, m), g) in packed.as_chunks_mut::<2>().0.iter_mut().zip(&m16).zip(&g16) {
+            *pair = [m.to_bits(), g.to_bits()];
+        }
         self.ctx.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &s.mask_tex,

@@ -91,3 +91,21 @@ Baseline at 880361c: `instructions_m_per_frame` 95.25 (callgrind, main thread),
 - Ideas not tried yet: cache the per-frame texture views and bind groups in `GpuRenderer::render`
   and `segmentation_input` (target gpu-encode); clamp the model output through a contiguous slice
   rather than the ndarray iterator in `src/segment.rs`.
+
+### 2026-12-14 evening, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), $15 cap
+
+Baseline at 2a39b4c: `instructions_m_per_frame` 87.79, `software_gpu_instructions_m_per_frame`
+640.43, `cpu_ms_per_frame` 66.6, `peak_rss_mb` 2448, `wall_s` 230. Software-GPU numbers.
+3 experiments (baseline included), 2 kept, 0 reverted; stopped when the budget was lowered to $15.
+
+- Kept, 87.79 to 86.82 (1.1%): `upload_mask` in `src/gpu.rs` converts both masks to f16 a slice at
+  a time with half's `convert_from_f32_slice`, then interleaves into a pre-sized buffer, in place
+  of a per-value `f16::from_f32` in `flat_map(..).collect()`. Same rounding. Commit 313ae54.
+- Kept, 86.82 to 86.11 (0.8%): `SelfieSegmenter::segment` in `src/segment.rs` clamps the model
+  output through `as_slice()` with `map(..).collect()`; the push loop over the ndarray iterator
+  stays as the fallback for a strided view. Commit a8d34af.
+- `cpu_ms_per_frame` read 76 on both kept runs against 67 at baseline; it is wall-clock CPU on a
+  shared box and decides nothing, but worth watching on ultra.
+- Ideas not tried yet: cache the per-frame texture views and bind groups in `GpuRenderer::render`
+  and `segmentation_input` (target gpu-encode); reuse the f16 scratch buffers in `upload_mask`
+  across frames; avoid `rgb.to_vec()` in `segment` by building the tensor from an owned Vec.
