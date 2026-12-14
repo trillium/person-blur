@@ -1,0 +1,6 @@
+[env]
+# Mesa's software Vulkan driver (lavapipe, what wgpu picks on a machine without a GPU) filters
+# 8-bit textures in 8-bit fixed point by default: the GPU/CPU parity tests then read a mean
+# difference of 0.23 to 0.24 levels, over their 0.1 limit. Filtering in floating point they read
+# at most 0.065. Only Mesa's llvmpipe reads this variable; the bench sets the same itself.
+GALLIVM_PERF = { value = "no_aos_sampling", force = false }
