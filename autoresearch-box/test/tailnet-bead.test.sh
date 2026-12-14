@@ -179,7 +179,9 @@ for mode in "${modes[@]}"; do
   check "$mode: the comment is stored byte for byte" '[ "$stored" = "$(hex <"$work/comment-$mode.md")" ]'
 
   if [ "$mode" = userspace ]; then
-    reach() { timeout 8 tailscale --socket="$dir/tailscaled.sock" nc 100.64.0.1 "$1" </dev/null 2>/dev/null | head -c 4 | wc -c; }
+    # tailscale nc closes the connection as soon as its input ends, so the input stays open long
+    # enough for the server's greeting to arrive.
+    reach() { sleep 3 | timeout 8 tailscale --socket="$dir/tailscaled.sock" nc 100.64.0.1 "$1" 2>/dev/null | head -c 4 | wc -c; }
   else
     reach() { timeout 8 bash -c "exec 3<>/dev/tcp/100.64.0.1/$1 && head -c 4 <&3" 2>/dev/null | wc -c; }
   fi
