@@ -6,17 +6,51 @@
 //
 // Files are read relative to pi's working directory, the project folder the night script starts
 // pi in; .auto/config.json must not move pi-autoresearch elsewhere with `workingDir`.
+import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { checkRefusal, editableFiles, parseTargets, srcFingerprint, toolRefusal } from "./guard.ts";
 import { SESSION_SETUP, changedFiles, experimentRefusal, experimentSetInput, hasBaseline } from "./session.ts";
 
 export default function (pi: ExtensionAPI) {
   // Per pi process on purpose: the margin experiment_set sets is lost on the next process's reload.
   let setUp = false;
   const setupCalls = new Set<string>();
+  // The code cargo_check last passed, as srcFingerprint reads it.
+  let checked: string | undefined;
+
+  // -j 4 and a deadline keep a build the model broke from taking the machine, whose other heavy
+  // runs are waiting on the night's load hold.
+  pi.registerTool({
+    name: "cargo_check",
+    label: "Cargo check",
+    description:
+      "Compile the library and the benchmark without running anything, in seconds. Call it after every edit and fix what it reports before calling experiment, which refuses code that has not passed it.",
+    parameters: { type: "object", properties: {}, additionalProperties: false } as never,
+    async execute(_id, _params, signal, _onUpdate, ctx) {
+      const before = srcFingerprint(ctx.cwd);
+      const { code, output } = await new Promise<{ code: number; output: string }>((resolve) => {
+        execFile(
+          "cargo",
+          ["check", "--release", "--lib", "--bin", "person-blur-bench", "-j", "4", "--message-format", "short", "-q"],
+          { cwd: ctx.cwd, timeout: 300_000, maxBuffer: 1 << 24, signal },
+          (error, stdout, stderr) =>
+            resolve({ code: error ? ((error as { code?: number }).code ?? 1) : 0, output: `${stdout}${stderr}`.trim() }),
+        );
+      });
+      if (code === 0) checked = before;
+      const text = code === 0 ? "cargo check passed. Call experiment." : `cargo check failed:\n${output.split("\n").slice(0, 40).join("\n")}`;
+      return { content: [{ type: "text" as const, text }], details: { ok: code === 0 } };
+    },
+  });
 
   pi.on("tool_call", (event, ctx) => {
+    const targets = readTargets(ctx.cwd);
+    const editable = editableFiles(targets, process.env.PERSON_BLUR_TARGET);
+    if (!editable) return { block: true, reason: `Unknown target ${process.env.PERSON_BLUR_TARGET}.` };
+    const refusal = toolRefusal(event.toolName, event.input as Record<string, unknown>, ctx.cwd, editable);
+    if (refusal) return { block: true, reason: refusal };
     if (event.toolName === "experiment_set") {
       const input = event.input as Record<string, unknown>;
       const replacement = experimentSetInput(input);
@@ -31,7 +65,9 @@ export default function (pi: ExtensionAPI) {
       baseline: hasBaseline(readLog(ctx.cwd)),
       ...changedFiles(ctx.cwd),
     });
-    return reason ? { block: true, reason } : undefined;
+    if (reason) return { block: true, reason };
+    const unchecked = checkRefusal(checked, srcFingerprint(ctx.cwd));
+    return unchecked ? { block: true, reason: unchecked } : undefined;
   });
 
   pi.on("tool_result", (event) => {
@@ -46,6 +82,10 @@ export default function (pi: ExtensionAPI) {
       "only so that margin applies. Next: change code in a file you may edit, then call experiment.";
     return { content: [...event.content, { type: "text" as const, text: note }] };
   });
+}
+
+function readTargets(cwd: string) {
+  return parseTargets(readFileSync(join(cwd, "tuning", "targets.json"), "utf8"));
 }
 
 function readLog(cwd: string): string {

@@ -1,0 +1,22 @@
+[
+  {
+    "id": "segment-input",
+    "files": ["src/segment.rs"],
+    "idea": "Model inference: reuse the input tensor instead of building a new Vec each frame (rgb.to_vec()); tract plan and threading options."
+  },
+  {
+    "id": "gpu-encode",
+    "files": ["src/lib.rs", "src/gpu.rs"],
+    "idea": "About 1 ms per frame goes to encoding, submitting and waiting while the GPU is busy 0.17 ms: per-frame bind groups and buffers, the readback wait."
+  },
+  {
+    "id": "gpu-upload",
+    "files": ["src/gpu.rs", "src/lib.rs"],
+    "idea": "Upload takes about 1 ms per frame: a persistent staging buffer."
+  },
+  {
+    "id": "mask-smoothing",
+    "files": ["src/mask.rs", "src/cpu.rs", "src/lib.rs"],
+    "idea": "Mask smoothing and edge blur take about 0.55 ms, plus the mask clone in Blur::run."
+  }
+]
