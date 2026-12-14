@@ -19,7 +19,9 @@
 //     "worker_notes": "...",                    optional: one paragraph added to every worker prompt
 //     "apt": ["ffmpeg"], "setup": ["cargo build --release"],   optional: run before the baseline
 //     "path": ["~/.cargo/bin"],                 optional: folders put first on PATH for setup and pi
-//     "experiment_seconds": 240,                optional: pi-autoresearch's experimentTimeGoalSeconds
+//     "experiment_seconds": 240,                optional: pi-autoresearch's experimentTimeGoalSeconds.
+//                                               A slower experiment gets the worker told to make
+//                                               measure.sh faster, so keep it well above one reading
 //     "title_scope": "app"                      optional: the pull request title's scope
 //   }
 //
