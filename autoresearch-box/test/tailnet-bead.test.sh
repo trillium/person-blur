@@ -49,6 +49,10 @@ chmod +x "$work/bin/headscale"
 curl -fsSL "https://github.com/dolthub/dolt/releases/download/v$DOLT_VERSION/dolt-linux-$arch.tar.gz" | tar -xz -C "$work"
 dolt=$work/dolt-linux-$arch/bin/dolt
 
+for port in 3306 3307 8080; do
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then no "port $port is free for the stand-ins"; exit 1; fi
+done
+
 # --- the beads store: a Dolt SQL server with a bead whose description is the brief
 brief=$work/brief-in.md
 printf 'Lower parse_ms on the \xc3\xbcnicode path.\tTab, \x27single\x27 and "double" quotes, a back\\slash, $HOME.\r\nA CRLF line, then \xf0\x9f\x8e\xaf.\n\n' >"$brief"
@@ -124,7 +128,9 @@ log:
   level: warn
 EOF
 hs() { "$work/bin/headscale" -c "$work/hs/config.yaml" "$@"; }
-hs serve >"$work/hs/log" 2>&1 &
+# Started directly, not through hs: a function runs in a subshell, and killing that would leave
+# headscale holding the port for the next run.
+"$work/bin/headscale" -c "$work/hs/config.yaml" serve >"$work/hs/log" 2>&1 &
 pids+=($!)
 wait_for 30 curl -fsS http://127.0.0.1:8080/health || { cat "$work/hs/log"; no "headscale starts"; exit 1; }
 user_id() { hs users create "$1" -o json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).id))'; }
