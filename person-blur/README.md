@@ -32,6 +32,10 @@ On Ubuntu:
 sudo apt install mesa-vulkan-drivers ffmpeg valgrind   # valgrind only for the instruction count
 ```
 
+`scripts/autoresearch-bench.sh` runs `scripts/linux-setup.sh` first, which installs any of these that
+are missing when it can do so without a password (as root or through `sudo -n`, as on a cloud box),
+and otherwise prints the command and stops. `AUTORESEARCH_SKIP_LINUX_SETUP=1` skips it.
+
 lavapipe filters 8-bit textures in 8-bit fixed point by default, which puts its output a mean 0.23
 to 0.24 levels from the CPU backend's, over the parity tests' 0.1. `.cargo/config.toml` sets
 `GALLIVM_PERF=no_aos_sampling` for `cargo test` and `cargo run`, and the harness sets it itself, so

@@ -74,3 +74,20 @@ No new dependencies, and nothing that changes the shaders' maths.
 ## Notes
 
 Keep a short log of what was tried and what each change did, below this line.
+
+### 2026-12-14, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), demo of 3
+
+Baseline at 880361c: `instructions_m_per_frame` 95.25 (callgrind, main thread),
+`software_gpu_instructions_m_per_frame` 640.43, `cpu_ms_per_frame` 66.0, `peak_rss_mb` 2444,
+`wall_s` 227. These are software-GPU numbers; they do not compare with ultra's 56.1.
+
+- Kept, 95.25 to 87.79 (8.5%): `blur_mask` in `src/mask.rs`. The edge-softening blur took the
+  clamp and a bounds check on every tap; interior pixels now read a slice without the clamp and the
+  vertical pass adds a whole row per tap. Taps sum in the same order, so the output is the same to
+  the bit. Commit 2f2d15e.
+- Tried, not measured (the run was stopped first): `upload_mask` in `src/gpu.rs`, converting both
+  masks to f16 a slice at a time with half's `convert_from_f32_slice` and interleaving into a
+  pre-sized buffer, in place of a per-value `flat_map(..).collect()`. Worth a run.
+- Ideas not tried yet: cache the per-frame texture views and bind groups in `GpuRenderer::render`
+  and `segmentation_input` (target gpu-encode); clamp the model output through a contiguous slice
+  rather than the ndarray iterator in `src/segment.rs`.
