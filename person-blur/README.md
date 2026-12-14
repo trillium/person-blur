@@ -266,10 +266,10 @@ Loop-side checks keep a small local model on the task:
 - The bench measures a second time any reading that would be kept (best kept / new at least 1.005)
   and reports the worse one.
 - The bench guards the machine (`scripts/resource-guard.sh`, macOS and Linux): it waits for
-  `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux) and a one-minute load under `MAX_LOAD_PER_CPU` (0.5) of the processors for up to
-  `HEADROOM_WAIT_S` (120), stops the build, tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or
-  `MAX_RSS_MIB` (4096) resident, and fails a run whose `mem_steady_growth_mb` rises above
-  `MEM_STEADY_MAX_MB` (0).
+  `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux) and a one-minute load under
+  `MAX_LOAD_PER_CPU` (0.5) of the processors for up to `HEADROOM_WAIT_S` (120), stops the build,
+  tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or `MAX_RSS_MIB` (4096) resident, and fails a
+  run whose `mem_steady_growth_mb` rises above `MEM_STEADY_MAX_MB` (0).
 
 ```sh
 bash scripts/resource-guard.test.sh
