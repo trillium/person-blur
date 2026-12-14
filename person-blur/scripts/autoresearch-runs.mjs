@@ -2,7 +2,7 @@
 // The run store of the autoresearch loop, and the page that compares its runs.
 //
 //   node scripts/autoresearch-runs.mjs record <run-dir> [--model M] [--started S] [--ended S]
-//        [--title T] [--note N] [--log FILE] [--sessions DIR] [--progress FILE]
+//        [--title T] [--note N] [--log FILE] [--sessions DIR] [--claude DIR] [--progress FILE]
 //   node scripts/autoresearch-runs.mjs page [<store>]
 //
 // The store is AUTORESEARCH_RUNS, by default ~/.local/share/person-blur/autoresearch-runs, with one
@@ -11,6 +11,9 @@
 //   run.json      model, start and end in epoch seconds, and an optional title and note
 //   log.jsonl     a copy of the run's .auto/log.jsonl
 //   sessions/     pi's session files: tokens, cost, model and thinking level of every model turn
+//   claude/       a Claude run's stream-json events (scripts/autoresearch-claude.sh writes them there
+//                 through scripts/claude-progress.mjs): its model, and turns, tokens and cost from
+//                 each claude process's result event
 //   progress.log  the night script's output, read for tokens only when sessions/ is missing
 // `record` merges the given fields into run.json and copies the given files in. `page` writes
 // <store>/site/index.html, one self-contained page drawn from every run folder.
@@ -142,6 +145,34 @@ export function summarizeSessions(texts) {
   return out;
 }
 
+/** Model, turns, tokens and cost from the texts of a Claude run's stream-json event files. */
+export function summarizeClaude(texts) {
+  const out = { model: null, thinking: [], turns: 0, tokensIn: 0, tokensOut: 0, costUsd: 0 };
+  for (const text of texts) {
+    const events = jsonLines(text);
+    const init = events.find((e) => e.type === "system" && e.subtype === "init" && e.model);
+    if (init) out.model = `claude/${init.model}`;
+    const result = events.findLast((e) => e.type === "result");
+    if (result) {
+      const usage = result.usage ?? {};
+      out.turns += result.num_turns ?? 0;
+      out.tokensIn += (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+      out.tokensOut += usage.output_tokens ?? 0;
+      out.costUsd += result.total_cost_usd ?? 0;
+      continue;
+    }
+    // A claude process that was stopped before its result: its turns and tokens, but no cost.
+    const turns = new Map();
+    for (const e of events) if (e.type === "assistant" && e.message?.id) turns.set(e.message.id, e.message.usage ?? {});
+    for (const usage of turns.values()) {
+      out.turns += 1;
+      out.tokensIn += (usage.input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
+      out.tokensOut += usage.output_tokens ?? 0;
+    }
+  }
+  return out;
+}
+
 const TURN_END = /turn end \([^,]+, [^,]+, (\d+) tokens in, (\d+) out\)/;
 
 /** Turns and tokens from the turn end lines scripts/pi-progress.mjs prints. */
@@ -179,12 +210,17 @@ export function summarizeRun(dir, nowMs = Date.now()) {
   const endMs = typeof run.ended === "number" ? run.ended * 1000 : Infinity;
   const logText = readText(join(dir, "log.jsonl"));
   const log = summarizeLog(logText ?? "", startMs, endMs);
-  const files = sessionFiles(join(dir, "sessions"));
+  const piFiles = sessionFiles(join(dir, "sessions"));
+  const claudeFiles = sessionFiles(join(dir, "claude"));
+  const files = [...piFiles, ...claudeFiles];
   let usage = null;
   let usageFrom = null;
-  if (files.length > 0) {
-    usage = summarizeSessions(files.map((f) => readFileSync(f, "utf8")));
+  if (piFiles.length > 0) {
+    usage = summarizeSessions(piFiles.map((f) => readFileSync(f, "utf8")));
     usageFrom = "sessions";
+  } else if (claudeFiles.length > 0) {
+    usage = summarizeClaude(claudeFiles.map((f) => readFileSync(f, "utf8")));
+    usageFrom = "claude";
   } else {
     const progress = readText(join(dir, "progress.log"));
     if (progress !== null) {
@@ -555,6 +591,10 @@ export function record(dir, opts) {
     mkdirSync(join(dir, "sessions"), { recursive: true });
     for (const file of sessionFiles(opts.sessions)) copyFileSync(file, join(dir, "sessions", basename(file)));
   }
+  if (opts.claude !== undefined) {
+    mkdirSync(join(dir, "claude"), { recursive: true });
+    for (const file of sessionFiles(opts.claude)) copyFileSync(file, join(dir, "claude", basename(file)));
+  }
 }
 
 /** Writes <store>/site/index.html. */
@@ -574,7 +614,7 @@ function main(argv) {
   } else if (command === "page" && opts._.length <= 1) {
     console.log(writePage(opts._[0] ?? defaultStore()));
   } else {
-    console.error("usage: autoresearch-runs.mjs record <run-dir> [--model M] [--started S] [--ended S] [--title T] [--note N] [--thinking L] [--log FILE] [--sessions DIR] [--progress FILE]");
+    console.error("usage: autoresearch-runs.mjs record <run-dir> [--model M] [--started S] [--ended S] [--title T] [--note N] [--thinking L] [--log FILE] [--sessions DIR] [--claude DIR] [--progress FILE]");
     console.error("       autoresearch-runs.mjs page [<store>]");
     process.exit(2);
   }

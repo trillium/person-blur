@@ -1,5 +1,5 @@
 {
   "folder": "~/code/person-blur/person-blur",
-  "command": "MAX_EXPERIMENTS=100 scripts/autoresearch-night.sh",
+  "command": "MAX_EXPERIMENTS=100 MAX_BUDGET_USD=20 scripts/autoresearch.sh",
   "window": "01:00-07:00"
 }
