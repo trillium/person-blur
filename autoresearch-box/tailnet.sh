@@ -92,13 +92,15 @@ up() {
   local daemon=("$tsd" --state=mem: --statedir="$dir/state" --socket="$sock" --port=0)
   if [ "$mode" = tun ]; then
     daemon+=(--tun=ts-autoresearch)
-    as_root nohup "${daemon[@]}" >"$dir/tailscaled.log" 2>&1 &
+    # The pid file holds tailscaled's own pid. Backgrounding the as_root function makes $! the pid
+    # of a subshell, and stopping that subshell leaves sudo and tailscaled running. Each tailscaled
+    # left running keeps its share of the TUN device's queues, so a later join finds it busy.
+    as_root nohup sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$dir/tailscaled.pid" "${daemon[@]}" >"$dir/tailscaled.log" 2>&1 &
   else
     daemon+=(--tun=userspace-networking)
     nohup "${daemon[@]}" >"$dir/tailscaled.log" 2>&1 &
+    echo $! >"$dir/tailscaled.pid"
   fi
-  echo $! >"$dir/tailscaled.pid"
-  # Under sudo, $! is sudo's pid; the daemon is its child and goes when sudo is signalled.
   for _ in $(seq 1 100); do
     ts status >/dev/null 2>&1 && break
     # status exits non-zero while logged out but still answers; a missing socket is the wait

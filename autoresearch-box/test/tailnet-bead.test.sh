@@ -7,7 +7,8 @@
 #   - reads a bead's description byte for byte (non-ASCII, quotes, backslash, tab, CRLF),
 #   - adds a comment byte for byte,
 #   - can reach the beads server's SQL port and not another port on it,
-#   - leaves the tailnet after down, and can join again, as a run's deliver step does,
+#   - leaves the tailnet and stops its tailscaled after down, and can join again, as a run's
+#     deliver step does,
 #   - refuses to stay on the tailnet when its key does not give it the tag.
 # headscale and Dolt are downloaded into a scratch folder; tailscale, node and the mariadb client
 # come from setup.sh.
@@ -192,6 +193,7 @@ for mode in "${modes[@]}"; do
   check "$mode: that port's service is up, so its silence is the policy's" 'curl -fsS -o /dev/null http://127.0.0.1:3306/'
 
   TAILNET_DIR=$dir bash "$box/tailnet.sh" down >/dev/null
+  check "$mode: down stops the box's tailscaled" '! pgrep -f "^[^ ]*tailscaled .*--socket=$dir/tailscaled.sock" >/dev/null'
   # A run joins twice: once for the brief and once to comment when it is done.
   again=$(join)
   again_status=$?
