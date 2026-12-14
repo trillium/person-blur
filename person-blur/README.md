@@ -210,8 +210,88 @@ memory the run held, polled once a second) and `wall_s`. It exits 1 if a test fa
 spawn is refused, so that hold must declare at least 20 processors and 4096 MiB. `.pi/settings.json` pins
 `pi-autoresearch` 2.4.0 and the local model.
 
-`scripts/autoresearch-night.sh` is the `ultra-night` job command (`tuning/ultra-night-job.json`, copied
-to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
+#### Two runners
+
+The loop has two runners that share that session document, that bench, the keep margin, the
+experiment cap and the log, `.auto/log.jsonl` in pi-autoresearch 2.4.0's format, so a session either
+one started can be resumed by the other and the runs page compares them. They differ in the agent
+that proposes the changes. `scripts/autoresearch.sh` starts one:
+
+```sh
+scripts/autoresearch.sh                          # Claude Code, the default
+AUTORESEARCH_RUNNER=pi scripts/autoresearch.sh   # pi with pi-autoresearch on ultra's local qwen3-coder:30b
+```
+
+`tuning/ultra-night-job.json` runs `scripts/autoresearch.sh`, so the night job now uses Claude; put
+`AUTORESEARCH_RUNNER=pi` in its command to go back to the local model.
+
+#### The Claude Code runner (default)
+
+It needs [Claude Code](https://docs.anthropic.com/en/docs/claude-code) on the machine, signed in
+(`claude`, then `/login`) or with `ANTHROPIC_API_KEY` set, plus `node` 22.18 or newer and `jq`. The
+loop is a skill in the repo rather than a plugin, so nothing is installed and the version is the
+commit:
+
+- `.claude/skills/person-blur-autoresearch/SKILL.md`: what the model does each experiment and when
+  it stops.
+- `scripts/claude-experiment.ts`: the one command the model may run, the counterpart of
+  pi-autoresearch's `experiment` and the pi extension. `check` is `cargo_check`; `run --description
+  "..."` runs `scripts/autoresearch-bench.sh`, keeps and commits a change only when
+  `instructions_m_per_frame` is at least 0.5% below the best kept reading, reverts anything else, and
+  logs the experiment; `status` prints the baseline, the best kept reading and what is left. It
+  refuses a tree with a change outside the run's target, code that has not passed `check`, a second
+  measurement of unchanged code, and any experiment past `MAX_EXPERIMENTS` or the deadline.
+- `scripts/claude-guard.ts`: a PreToolUse hook that refuses Edit and Write outside the target's files
+  (`tuning/targets.json`, `PERSON_BLUR_TARGET`) and any Bash but the experiment tool.
+- `tuning/claude-settings.json`: the hook, permission rules that allow the file tools and the
+  experiment tool and nothing else, and a 40 minute Bash timeout for a slow experiment.
+
+Interactive, to watch it or try one experiment, from `person-blur/` on a branch of its own (the
+hook is found from the folder Claude Code starts in):
+
+```sh
+cargo build --release
+PERSON_BLUR_TARGET=segment-input claude --settings tuning/claude-settings.json --permission-mode dontAsk
+> /person-blur-autoresearch one experiment, then stop
+```
+
+Unattended, which is what the night job does:
+
+```sh
+MAX_EXPERIMENTS=100 MAX_BUDGET_USD=20 scripts/autoresearch-claude.sh
+```
+
+`scripts/autoresearch-claude.sh` branches to `autoresearch/<stamp>`, then starts headless
+`claude -p --output-format stream-json` processes, one target each in the order of
+`tuning/targets.json`, with the settings above, no user or local settings, `--permission-mode
+dontAsk`, only the tools Read, Grep, Glob, Edit, Write and Bash, and no MCP servers. It stops at
+`MAX_EXPERIMENTS` (default 100), at `MAX_BUDGET_USD` (default 20, summed over the processes' result
+events, and each process gets what is left as `--max-budget-usd`), at `AUTORESEARCH_DEADLINE` or
+`ULTRA_NIGHT_DEADLINE` (epoch seconds), or after `STALLED_RUNS` (default 5) processes in a row that log
+nothing. `CLAUDE_MODEL` and `CLAUDE_EFFORT` pass through as `--model` and `--effort`; unset, Claude
+Code uses the account's default. Each process's events go through `scripts/claude-progress.mjs`, which
+prints a line per tool start and end and per run end, so ultra-night does not take a long experiment
+for a stall, and into the run store, where the runs page reads turns, tokens and cost from them.
+Nothing is pushed or merged: kept changes are commits on the branch, for review.
+
+A scheduled Claude Code cloud session could run the same command, but the bench needs a GPU, which
+cloud sessions do not have, so until there is a software GPU path that the floor accepts, run it on
+ultra.
+
+The runner does not use [uditgoenka/autoresearch](https://github.com/uditgoenka/autoresearch) (2.3,
+MIT), the Claude Code skill it was modelled on: that skill logs to its own TSV, commits before it
+measures, retries a change that fails its guard, and has no keep margin or per-file scope, so it would
+neither share this loop's log nor hold its floor. The skill here is one page and does only this loop.
+
+```sh
+node --test scripts/claude-experiment.test.ts scripts/claude-progress.test.mjs
+bash scripts/autoresearch-claude.test.sh       # the runner end to end, with a stand-in claude
+```
+
+#### The pi runner
+
+`scripts/autoresearch-night.sh` is the pi runner, and was the `ultra-night` job command before Claude
+became the default (the job file is copied to `~/.config/ultra-night/jobs/person-blur.json` on ultra): it needs `ollama-local/qwen3-coder:30b`, never
 another model, branches, and runs `pi -p --approve --mode json "/autoresearch ..." /wait-until-settled` with
 `MAX_EXPERIMENTS` (default 100). pi reads the project's `.pi/` only for a trusted project and print mode
 cannot ask, so without `--approve` neither pi-autoresearch nor the extensions in `.pi/extensions/` load.

@@ -1,9 +1,11 @@
 # Autoresearch: make person-blur cheaper per frame without changing what it shows
 
-Session document for the overnight loop on ultra (pi with pi-autoresearch, model
-`ollama-local/qwen3-coder:30b`). `scripts/autoresearch-night.sh` copies it to
-`.auto/prompt.md`, which pi-autoresearch resumes from after every context reset. Run from
-`person-blur/`, on its own branch, with a clean tree.
+Session document for the overnight loop on ultra, shared by its two runners: Claude Code
+(the default, `scripts/autoresearch-claude.sh`, with the skill in
+`.claude/skills/person-blur-autoresearch/`) and pi with pi-autoresearch on
+`ollama-local/qwen3-coder:30b` (`scripts/autoresearch-night.sh`). `scripts/autoresearch.sh`
+starts either. The runner copies this document to `.auto/prompt.md`, which the loop resumes from
+after every context reset. Run from `person-blur/`, on its own branch, with a clean tree.
 
 ## Goal and metric
 
@@ -27,7 +29,11 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
 3. Call `experiment` with a description of the change. A kept change is committed; anything else
    is reverted, so the next idea starts from a clean tree.
 
-Call `experiment_set` once at the start of every pi run, before `experiment`. It always applies
+With the Claude runner the tools are `node scripts/claude-experiment.ts check` in place of
+`cargo_check`, `... run --description "..."` in place of `experiment`, and `... status`; there is
+no `experiment_set`, and a run ends when you end your turn. The rules below hold the same.
+
+With pi, call `experiment_set` once at the start of every pi run, before `experiment`. It always applies
 the same setup, whatever you pass: `instructions_m_per_frame` with the 0.5% margin. The first
 `experiment` of a session measures the unchanged code as the baseline; after it, an `experiment`
 is refused unless a file under `src/` changed. When you have no idea left, call `experiment_set`
@@ -52,8 +58,9 @@ CPU work to the GPU to buy speed: those are quality trades, not speedups.
 ## Files you may edit
 
 Only your run's target's files, listed in `tuning/targets.json` with the idea for each target. An
-edit to any other file is refused, as is `bash`. Everything else, `tests/`, `scripts/`, `tuning/`,
-`.pi/`, this document, `Cargo.toml` and `../obs-person-blur`, defines the measurement or the floor.
+edit to any other file is refused, as is `bash` (with Claude, any Bash but the experiment tool).
+Everything else, `tests/`, `scripts/`, `tuning/`, `.pi/`, `.claude/`, this document, `Cargo.toml`
+and `../obs-person-blur`, defines the measurement or the floor.
 No new dependencies, and nothing that changes the shaders' maths.
 
 ## Notes
