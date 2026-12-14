@@ -20,6 +20,12 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
 - One experiment is `scripts/autoresearch-bench.sh`, about 75 seconds with the build and tests.
   It prints the metric and `quality_loss`, and beside them `cpu_ms_per_frame`, `peak_rss_mb` and
   `wall_s`, which are recorded but decide nothing.
+- On a Linux machine without a GPU, the metric is counted under valgrind's callgrind on the thread
+  that calls the library, the shaders run on Mesa's software renderer, and the experiment also
+  prints `software_gpu=1` and `software_gpu_instructions_m_per_frame`, the renderer's own count.
+  Those numbers are that machine's: its baseline is measured there, never compared with the 56.1.
+  One experiment takes about 2.5 minutes on a 4-core arm64 virtual machine and about 6 on GitHub's
+  4-core x86_64 runner, most of it the count.
 
 ## How one experiment goes
 

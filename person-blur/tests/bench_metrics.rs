@@ -99,7 +99,7 @@ fn the_count_under_callgrind_repeats_within_the_keep_margin_and_falls_with_the_w
     let second = bench(Path::new("tuning/candidate.toml"), &args);
     let (a, b) = (first["instructions_m_per_frame"], second["instructions_m_per_frame"]);
     // A tenth of the keep margin. glibc's allocator on the calling thread shares its heap with
-    // the software GPU's threads, so the count moves by a few thousandths of a percent.
+    // the software GPU's threads, so the count moves by up to about a hundredth of a percent.
     assert!((a - b).abs() <= a * 0.0005, "{first:?} vs {second:?}");
     let cheap = cheaper_candidate();
     let low = bench(&cheap, &args);

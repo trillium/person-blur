@@ -15,15 +15,20 @@ in `assets/`, played at 30 fps to the GPU backend.
 
 | Name | Role | What it is |
 |---|---|---|
-| `instructions_m_per_frame` | primary for code work | Instructions retired by the process per timed frame, in millions. Steady to about 0.1%, unaffected by other programs and clock speed. |
+| `instructions_m_per_frame` | primary for code work | Instructions retired by the process per timed frame, in millions. Steady to about 0.1%, unaffected by other programs and clock speed. On Linux, counted under valgrind's callgrind on the thread that calls the library, repeating to within a hundredth of a percent. |
 | `cycles_m_per_frame` | guard | CPU cycles per timed frame. Moves with clock speed, so it is noisier. |
 | `cpu_ms_per_frame` | guard | CPU time per frame. Noisy. |
 | `cpu_mw` | guard | CPU energy billed to the process. Noisiest; varied up to 55% between identical runs. |
 | `gpu_ms` | guard | GPU time per frame. Moving work to the GPU lowers instructions without saving power, so it must not rise. |
 | `frame_p99_ms` | guard | Slowest-frame time; the frame budget is 33.3 ms. |
-| `mem_growth_mb`, `mem_steady_growth_mb` | guard | Memory the process grew by after the clip was decoded, and while frames flow. The steady one is about -16 MiB on the unchanged code (footprint falls after warm-up), so only a rise above that is growth. |
+| `bench_peak_rss_mb` | guard | The most resident memory the bench process held. |
+| `mem_growth_mb`, `mem_steady_growth_mb` | guard | Memory the process grew by after the clip was decoded, and while frames flow. The steady one is about -16 MiB on the unchanged code (footprint falls after warm-up), so only a rise above that is growth. On Linux they are resident memory, and the steady one reads 2.1 to 3.6 MiB on the unchanged code. |
 | `quality_loss` | objective for settings work | Mask difference in the outline band plus output difference, both against a reference run at mask 256 with the model on every frame, in percent, plus 0.01 because an objective of 0 is discarded as invalid. |
 | `quality_mask_diff_pct`, `quality_output_diff_pct` | detail | The two parts of `quality_loss`. |
+| `software_gpu` | detail | 1 when the shaders ran on a software renderer on the CPU (a machine without a GPU). Its GPU, frame and CPU times are then this CPU's, not a GPU's. |
+| `software_gpu_instructions_m_per_frame` | guard, without a GPU | The software renderer's own instructions per frame under callgrind. Moving work into the shaders lowers `instructions_m_per_frame` and raises this. |
+
+On Linux, `cycles_m_per_frame` and `cpu_mw` have no source and are not printed.
 
 ## Two kinds of work
 

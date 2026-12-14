@@ -22,6 +22,21 @@ The demo and harness read and write video through the `ffmpeg` and `ffprobe` com
 The harness reads power through [`macmon`](https://github.com/vladkens/macmon) when given
 `--power-sampler`; `cargo install macmon --root <dir>` installs it without root.
 
+### Without a GPU
+
+On a Linux machine with no GPU, such as a cloud virtual machine, wgpu runs the shaders on Mesa's
+software Vulkan driver, lavapipe, so the GPU backend, its tests and the harness all run on the CPU.
+On Ubuntu:
+
+```sh
+sudo apt install mesa-vulkan-drivers ffmpeg valgrind   # valgrind only for the instruction count
+```
+
+lavapipe filters 8-bit textures in 8-bit fixed point by default, which puts its output a mean 0.23
+to 0.24 levels from the CPU backend's, over the parity tests' 0.1. `.cargo/config.toml` sets
+`GALLIVM_PERF=no_aos_sampling` for `cargo test` and `cargo run`, and the harness sets it itself, so
+lavapipe filters in floating point. Other drivers ignore the variable.
+
 ## Cargo features and the OBS plugin
 
 The wgpu backend, the demo and the harness sit behind the default-on `wgpu-backend` feature.
@@ -62,13 +77,39 @@ other program on the machine, so the harness idles for `--idle-seconds` (default
 run and reports the difference. It runs at user-interactive QoS, the class Apple gives to work
 that refreshes what the user sees.
 
-Each run also reports the instructions and cycles the process retired per timed frame, and how
-far its footprint grew after the clip was decoded (macOS, from `proc_pid_rusage` flavor
-`rusage_info_v6`), and, unless `--no-quality` is given, how far it is from a reference run of
+Each run also reports how far its memory grew after the clip was decoded and the most resident
+memory the process held (`bench_peak_rss_mb`); on macOS also the instructions and cycles it
+retired per timed frame. macOS readings come from `proc_pid_rusage` flavor `rusage_info_v6`; on
+Linux, memory is resident memory from `/proc/self/statm` and the peak from `getrusage`. Unless
+`--no-quality` is given, each run also reports how far it is from a reference run of
 the same clip: the mean difference of the masks in the outline band over every frame, and of
 the output at the `--snapshots` frames, against mask 256 with the model on every frame and
 library defaults for everything else. `--metrics` prints the median of each reading over the
 repeats as `METRIC name=value` lines instead of the table.
+
+A run whose shaders ran on a software renderer is marked: `(software GPU)` after the variant in the
+tables, under a note naming the renderer, `software_gpu` in `results.json`, and a
+`METRIC software_gpu=1` line. Its GPU, frame and CPU times are this CPU's, not a GPU's, so compare
+them only with runs on the same machine.
+
+### Instruction count on Linux
+
+Most Linux virtual machines give a process no hardware instruction counter. There,
+`--count-instructions` plays each variant once more under valgrind's callgrind, which runs every
+instruction through its own translator, and counts the timed frames only (not decoding, model
+loading or the warm-up). The thread that calls the library is `instructions_m_per_frame`; on a
+software GPU, the renderer's own threads are counted apart as `software_gpu_instructions_m_per_frame`.
+On the CPU backend every thread counts toward `instructions_m_per_frame`. Counts of the same code
+differ by less than a hundredth of a percent, whatever else the machine is doing (see [Noise](#noise)).
+Callgrind is slow, 35 seconds to 4 minutes for 12 frames on 4 cores, so give a short `--frames`:
+
+```sh
+target/release/person-blur-bench --clip assets/speaker-720p30.mp4 --variants tuning/candidate.toml \
+    --out results --frames 12 --warmup 3 --count-instructions
+```
+
+It writes `instructions.md` and `instructions.json`, and with `--metrics` prints the two counts as
+`METRIC` lines.
 
 ## Tuning kit for pi-autoresearch
 
@@ -86,9 +127,12 @@ mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
 - `measure.sh` plays the clip to `tuning/candidate.toml` three times (`REPEAT`) and prints the
   medians: `instructions_m_per_frame`, `cycles_m_per_frame`, `cpu_ms_per_frame`, `cpu_mw`,
   `frame_p50_ms`, `frame_p99_ms`, `segment_ms`, `gpu_ms`, `mask_flicker_pct`, `mem_growth_mb`,
-  `mem_steady_growth_mb`, and the quality readings `quality_mask_diff_pct`,
-  `quality_output_diff_pct` and `quality_loss`, their sum plus 0.01, because pi-autoresearch
-  discards an objective of 0 as invalid.
+  `mem_steady_growth_mb`, `bench_peak_rss_mb` (the highest), and the quality readings
+  `quality_mask_diff_pct`, `quality_output_diff_pct` and `quality_loss`, their sum plus 0.01,
+  because pi-autoresearch discards an objective of 0 as invalid. On Linux it then counts
+  instructions under callgrind (`COUNT_FRAMES` 12 after `COUNT_WARMUP` 3) for
+  `instructions_m_per_frame`; `cycles_m_per_frame` and `cpu_mw` have no Linux source and are left
+  out. Without a GPU it also prints `software_gpu=1` and `software_gpu_instructions_m_per_frame`.
 - `checks.sh` runs the tests, clippy, and compares two stills rendered on the CPU backend with
   the recorded ones (at most 2 levels, mean 0.1), so a code change cannot alter the output.
 - `prompt.md` is the session document: goal, readings and their roles, files in scope, off limits.
@@ -122,6 +166,17 @@ So instructions per frame is the one reading steady enough to be the primary met
 **`min_delta_percent` should be 0.5**, about three times its spread. Time and energy readings
 move by tens of percent between identical runs and belong in the loop only as guards. Measure
 again on the Mac that will run the loop, since the spread depends on what else it is doing.
+
+On Linux the callgrind count barely spreads. On an Ubuntu 24.04 virtual machine with 4 arm64
+cores and no GPU, ten counts of the same code, five of them beside four busy loops, read
+`instructions_m_per_frame` 52.53 or 52.54: the raw totals lay within 0.0093% of each other, about
+fifty times under the 0.5% keep margin. `software_gpu_instructions_m_per_frame` read 1060.80 every
+time. Only glibc's allocator moves the count, since the calling thread shares its heap with the
+software GPU's threads. On GitHub's 4-core x86_64 runner two counts read 93.17 and 93.16, and the
+software GPU 640.43 both times. On the virtual machine, going back from the push loop that fills
+the segmentation mask to `map(..).collect()` read 53.20 twice, 1.26% more; the M1 Ultra's kernel
+reading had measured that change at 1.2%. The count depends on the instruction set, the compiler
+and the Mesa version, so compare counts from the same machine only.
 
 ## Library
 
@@ -186,13 +241,14 @@ radius = 2                 # mask blur radius, in mask pixels
 The CPU fallback produces the same frame as the wgpu backend within **2 levels of 255 per
 channel, and a mean difference of at most 0.1 level**. `tests/backend_parity.rs` checks this on
 four configurations; on an Apple M1 Ultra (Metal) the largest difference is 1 level and the mean
-at most 0.07.
+at most 0.07. On Mesa's lavapipe with floating-point filtering (see [Without a GPU](#without-a-gpu))
+the largest is 1 level and the mean at most 0.065.
 
 ## Tests
 
 ```sh
-cargo test --release                          # unit tests, the model on the clip, and GPU/CPU parity (needs a GPU)
-cargo test --release -- --include-ignored     # also runs the bench on the clip and checks its METRIC output (needs a GPU)
+cargo test --release                          # unit tests, the model on the clip, and GPU/CPU parity (a GPU or lavapipe)
+cargo test --release -- --include-ignored     # also runs the bench on the clip and checks its METRIC output, and on Linux its callgrind count
 cargo clippy --all-targets -- -D warnings
 ```
 
@@ -203,7 +259,8 @@ quality floor, the files the loop may edit). `scripts/autoresearch-bench.sh` is 
 build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720p30.mp4` with at least
 3 repeats; it prints `METRIC` lines for the metric and `quality_loss`, and beside them what the bench
 run cost: `cpu_ms_per_frame` (the bench's CPU time per timed frame), `peak_rss_mb` (the most resident
-memory the run held, polled once a second) and `wall_s`. It exits 1 if a test fails,
+memory the run held, polled once a second) and `wall_s`. Without a GPU it also passes on
+`software_gpu=1` and `software_gpu_instructions_m_per_frame`, so the loop's log marks those runs. It exits 1 if a test fails,
 `mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor. Inside Infinitary it runs under
 `infinitary-load-axi run --processors 20`, so other heavy runs wait. A night already inside a hold
 (`INFINITARY_LOAD_HOLD` set) runs it directly, since a nested run from pi-autoresearch's detached
@@ -349,7 +406,8 @@ Loop-side checks keep a small local model on the task:
   `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux) and a one-minute load under
   `MAX_LOAD_PER_CPU` (0.5) of the processors for up to `HEADROOM_WAIT_S` (120), stops the build,
   tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or `MAX_RSS_MIB` (4096) resident, and fails a
-  run whose `mem_steady_growth_mb` rises above `MEM_STEADY_MAX_MB` (0).
+  run whose `mem_steady_growth_mb` rises above `MEM_STEADY_MAX_MB` (0 on macOS, 12 on Linux, where
+  the reading is resident memory: 2.1 to 3.6 MiB on the unchanged code).
 
 ```sh
 bash scripts/resource-guard.test.sh

@@ -26,10 +26,10 @@
 //! and CPU times are the CPU's, not a GPU's.
 //!
 //! `--count-instructions` (Linux) plays each variant again under valgrind's callgrind, counting
-//! the instructions of the timed frames, which repeat to a few thousandths of a percent. The
+//! the instructions of the timed frames, which repeat to within a hundredth of a percent. The
 //! thread that calls the library is counted apart from the rest, which on the GPU backend are the
-//! software GPU's own threads. Callgrind is slow, about 35 seconds for 12 frames on 4 cores, so
-//! pass a short `--frames`. See [`count_instructions`].
+//! software GPU's own threads. Callgrind is slow, 35 seconds to 4 minutes for 12 frames on 4
+//! cores, so pass a short `--frames`. See [`count_instructions`].
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -708,9 +708,9 @@ fn thread_totals(dir: &Path, prefix: &str) -> Result<Vec<(u32, u64)>> {
 /// translator, so the count works in a virtual machine that gives no hardware counter and does
 /// not move with clock speed or other programs. Only the allocator moves it: the calling thread
 /// shares glibc's heap with the software GPU's threads, whose timing changes how much work a
-/// `free` or `calloc` does, a few thousandths of a percent between runs. The run below starts
-/// with counting off; [`run_variant`] turns it on for the timed frames only, so decoding, model
-/// loading, shader compiling and the warm-up are left out. Repeats would read within that
+/// `free` or `calloc` does, up to about a hundredth of a percent between runs. The run below
+/// starts with counting off; [`run_variant`] turns it on for the timed frames only, so decoding,
+/// model loading, shader compiling and the warm-up are left out. Repeats would read within that
 /// spread, so there is one.
 fn count_instructions(args: &Args, variants: &[Variant]) -> Result<()> {
     if !cfg!(target_os = "linux") {
