@@ -19,6 +19,11 @@
 # a minute while the model streams. A hung model server prints nothing and still reads as a stall.
 # In JSON mode pi exits 0 after a failed model turn too; the log's error lines say so.
 #
+# The model gets only the tools the loop needs (TOOLS below: no bash), and the extension holds edit
+# and write to the files of one target per pi run (tuning/targets.json, rotated by run), makes
+# experiment wait for a passing cargo_check, and the bench guards CPU and memory and reads twice
+# before a keep.
+#
 # Every run is also kept in the run store (scripts/autoresearch-runs.mjs, AUTORESEARCH_RUNS), whose
 # page compares the runs: its model and start at once, its log after every pi run, its end on exit,
 # and pi's session files, which pi writes there. A failure to record only prints: it never stops
@@ -71,6 +76,10 @@ trap on_exit EXIT
 # The loop stops at the experiment cap, at ULTRA_NIGHT_DEADLINE, or after STALLED_RUNS runs in a
 # row logged nothing.
 STALLED_RUNS=${STALLED_RUNS:-5}
+# No bash: the model cannot run git, cargo or the bench itself, or edit what it cannot name.
+TOOLS=read,grep,find,ls,edit,write,cargo_check,experiment*
+TARGETS=tuning/targets.json
+runs_started=0
 logged() {
   if [ -f .auto/log.jsonl ]; then jq -s 'map(select(.status != null)) | length' .auto/log.jsonl; else echo 0; fi
 }
@@ -79,7 +88,12 @@ while :; do
   before=$(logged)
   [ "$before" -lt "$MAX_EXPERIMENTS" ] || break
   [ -z "${ULTRA_NIGHT_DEADLINE:-}" ] || [ "$(date +%s)" -lt "$ULTRA_NIGHT_DEADLINE" ] || break
-  pi -p --approve --mode json --model "$MODEL" --session-dir "$RUN_DIR/sessions" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. Before each experiment, change the code with the edit or write tool: experiment only measures. Run up to $MAX_EXPERIMENTS experiments, then stop." \
+  # One target per pi run: this run edits only its files, and the next run takes the next target.
+  target=$(jq -r --argjson i "$runs_started" '.[$i % length].id' "$TARGETS")
+  idea=$(jq -r --arg id "$target" '.[] | select(.id == $id) | .idea + " Files you may edit: " + (.files | join(", ")) + "."' "$TARGETS")
+  runs_started=$((runs_started + 1))
+  echo "pi run $runs_started on target $target"
+  PERSON_BLUR_TARGET=$target pi -p --approve --mode json --model "$MODEL" --tools "$TOOLS" --session-dir "$RUN_DIR/sessions" "/autoresearch Lower instructions_m_per_frame. Read .auto/prompt.md first; keep the quality floor in it. This run's target: $target. $idea After each edit call cargo_check, then experiment. Run up to $MAX_EXPERIMENTS experiments, then stop." \
     /wait-until-settled | node scripts/pi-progress.mjs \
     || echo "pi exited with status ${PIPESTATUS[0]} (progress filter: ${PIPESTATUS[1]})" >&2
   record --log .auto/log.jsonl

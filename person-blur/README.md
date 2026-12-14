@@ -254,6 +254,28 @@ does not do by itself (`node --test .pi/extensions/autoresearch-session/session.
   last kept commit. A new file alone builds the same code, so it counts only with an edit to a file
   that uses it, such as a `mod` line in `src/lib.rs`.
 
+Loop-side checks keep a small local model on the task:
+
+- pi gets an allowlist (`--tools read,grep,find,ls,edit,write,cargo_check,experiment*`): no `bash`.
+- One target per pi run. `tuning/targets.json` lists each target's files and idea; the night script
+  gives each pi run the next one (`PERSON_BLUR_TARGET`), and the extension's `tool_call` hook refuses
+  `edit` and `write` outside its files, so the tests, scripts and measurement stay out of reach.
+- `cargo_check` (an extension tool, `cargo check -j 4`) must pass on the exact code on disk before
+  `experiment` runs, so a compile error costs seconds, not a 75 second experiment.
+- The bench measures a second time any reading that would be kept (best kept / new at least 1.005)
+  and reports the worse one.
+- The bench guards the machine (`scripts/resource-guard.sh`): it waits for `MIN_FREE_MEM_MIB` (4096)
+  free and a one-minute load under `MAX_LOAD_PER_CPU` (0.5) of the processors for up to
+  `HEADROOM_WAIT_S` (120), stops the build, tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or
+  `MAX_RSS_MIB` (4096) resident, and fails a run whose `mem_steady_growth_mb` rises above
+  `MEM_STEADY_MAX_MB` (0).
+
+```sh
+bash scripts/resource-guard.test.sh
+bash scripts/autoresearch-bench.test.sh
+node --test .pi/extensions/autoresearch-session/
+```
+
 pi reads qwen3-coder's tool calls itself rather than through Ollama's qwen3-coder parser (0.40.21),
 in `.pi/extensions/qwen3-coder-tool-calls/`
 (`node --test .pi/extensions/qwen3-coder-tool-calls/recover.test.ts`):

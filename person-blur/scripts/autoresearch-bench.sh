@@ -10,6 +10,11 @@
 # FLICKER_MAX. 4.97 was the same in 10 of 10 unchanged runs, so 5.02 leaves room only for
 # rounding. Output differing from a mask-256, every-frame reference is also a failure.
 #
+# Guards (scripts/resource-guard.sh): it waits for free memory and a quiet machine first, stops the
+# build, tests or bench when they run past EXPERIMENT_TIMEOUT_S or hold more than MAX_RSS_MIB, and
+# fails a run whose steady memory growth exceeds MEM_STEADY_MAX_MB. A reading that would be kept
+# is measured a second time and the worse of the two is reported, so noise does not keep a change.
+#
 # Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
 # itself inside `infinitary-load-axi run --processors 20`, so other heavy runs wait and the reading
 # is clean. Inside a hold (INFINITARY_LOAD_HOLD set, as in a night run) it runs directly, because a
@@ -26,31 +31,63 @@ REPEAT=${REPEAT:-3}
 [ "$REPEAT" -ge 3 ] || { echo "REPEAT must be at least 3, got $REPEAT" >&2; exit 2; }
 FLICKER_MAX=${FLICKER_MAX:-5.02}
 QUALITY_MAX=${QUALITY_MAX:-0.011}
+# mem_steady_growth_mb is about -16 on the unchanged code: only a rise is growth.
+MEM_STEADY_MAX_MB=${MEM_STEADY_MAX_MB:-0}
+# The session's keep margin (autoresearch.md): best kept / new must reach 1.005.
+KEEP_RATIO=${KEEP_RATIO:-1.005}
+LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
 
-cargo build --release --bin person-blur-bench -q
-if ! cargo test --release -q >"${TMPDIR:-/tmp}/autoresearch-tests.$$" 2>&1; then
-  tail -n 30 "${TMPDIR:-/tmp}/autoresearch-tests.$$" >&2
-  rm -f "${TMPDIR:-/tmp}/autoresearch-tests.$$"
+source scripts/resource-guard.sh
+wait_for_headroom
+
+tests_log="${TMPDIR:-/tmp}/autoresearch-tests.$$"
+trap 'rm -f "$tests_log"' EXIT
+guarded_run build cargo build --release --bin person-blur-bench -q
+if ! guarded_run tests cargo test --release -q >"$tests_log" 2>&1; then
+  tail -n 30 "$tests_log" >&2
   echo "floor broken: tests failed (GPU/CPU parity must hold)" >&2
   exit 1
 fi
-rm -f "${TMPDIR:-/tmp}/autoresearch-tests.$$"
 
-readings=$(REPEAT=$REPEAT tuning/measure.sh | grep '^METRIC ')
-reading() { printf '%s\n' "$readings" | sed -n "s/^METRIC $1=//p"; }
+# One reading: sets metric, flicker, quality and mem_steady, or exits 1 when the floor is broken.
+take_reading() {
+  local readings
+  readings=$(guarded_run bench tuning/measure.sh | grep '^METRIC ') || { echo "bench failed or printed no readings" >&2; exit 1; }
+  reading() { printf '%s\n' "$readings" | sed -n "s/^METRIC $1=//p"; }
+  flicker=$(reading mask_flicker_pct)
+  quality=$(reading quality_loss)
+  metric=$(reading instructions_m_per_frame)
+  mem_steady=$(reading mem_steady_growth_mb)
+  [ -n "$flicker" ] && [ -n "$quality" ] && [ -n "$metric" ] || { echo "bench printed no readings" >&2; exit 1; }
 
-flicker=$(reading mask_flicker_pct)
-quality=$(reading quality_loss)
-metric=$(reading instructions_m_per_frame)
-[ -n "$flicker" ] && [ -n "$quality" ] && [ -n "$metric" ] || { echo "bench printed no readings" >&2; exit 1; }
+  if awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }'; then
+    echo "floor broken: mask_flicker_pct $flicker above $FLICKER_MAX" >&2
+    exit 1
+  fi
+  if awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }'; then
+    echo "floor broken: quality_loss $quality above $QUALITY_MAX" >&2
+    exit 1
+  fi
+  if [ -n "$mem_steady" ] && awk -v v="$mem_steady" -v m="$MEM_STEADY_MAX_MB" 'BEGIN { exit !(v > m) }'; then
+    echo "floor broken: mem_steady_growth_mb $mem_steady above $MEM_STEADY_MAX_MB" >&2
+    exit 1
+  fi
+}
 
-if awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }'; then
-  echo "floor broken: mask_flicker_pct $flicker above $FLICKER_MAX" >&2
-  exit 1
-fi
-if awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }'; then
-  echo "floor broken: quality_loss $quality above $QUALITY_MAX" >&2
-  exit 1
+# The best kept reading of the log's newest segment, empty before a baseline.
+best_kept() {
+  [ -f "$LOG" ] || return 0
+  jq -Rn '[inputs | fromjson? | select(type == "object" and .status == "keep" and (.metric | type) == "number")]
+    | (map(.segment // 0) | max) as $s | map(select((.segment // 0) == $s) | .metric) | min // empty' "$LOG"
+}
+
+take_reading
+best=$(best_kept)
+if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
+  first=$metric
+  echo "reading $first would be kept (best kept $best): measuring again" >&2
+  take_reading
+  metric=$(awk -v a="$first" -v b="$metric" 'BEGIN { print (a > b ? a : b) }')
 fi
 
 echo "METRIC instructions_m_per_frame=$metric"
