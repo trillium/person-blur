@@ -101,7 +101,7 @@ loading or the warm-up). The thread that calls the library is `instructions_m_pe
 software GPU, the renderer's own threads are counted apart as `software_gpu_instructions_m_per_frame`.
 On the CPU backend every thread counts toward `instructions_m_per_frame`. Counts of the same code
 differ by less than a hundredth of a percent, whatever else the machine is doing (see [Noise](#noise)).
-Callgrind is slow, 35 seconds to 4 minutes for 12 frames on 4 cores, so give a short `--frames`:
+Callgrind is slow, 35 seconds to 4.5 minutes for 12 frames on 4 cores, so give a short `--frames`:
 
 ```sh
 target/release/person-blur-bench --clip assets/speaker-720p30.mp4 --variants tuning/candidate.toml \
@@ -172,11 +172,15 @@ cores and no GPU, ten counts of the same code, five of them beside four busy loo
 `instructions_m_per_frame` 52.53 or 52.54: the raw totals lay within 0.0093% of each other, about
 fifty times under the 0.5% keep margin. `software_gpu_instructions_m_per_frame` read 1060.80 every
 time. Only glibc's allocator moves the count, since the calling thread shares its heap with the
-software GPU's threads. On GitHub's 4-core x86_64 runner two counts read 93.17 and 93.16, and the
-software GPU 640.43 both times. On the virtual machine, going back from the push loop that fills
-the segmentation mask to `map(..).collect()` read 53.20 twice, 1.26% more; the M1 Ultra's kernel
-reading had measured that change at 1.2%. The count depends on the instruction set, the compiler
-and the Mesa version, so compare counts from the same machine only.
+software GPU's threads. On the virtual machine, going back from the push loop that fills the
+segmentation mask to `map(..).collect()` read 53.20 twice, 1.26% more; the M1 Ultra's kernel
+reading had measured that change at 1.2%.
+
+The count depends on the machine, not only on the instruction set, the compiler and the Mesa
+version. Two of GitHub's 4-core x86_64 runners, with the same image and toolchain, each repeated
+their own count, 93.16 and 93.17 on one and 93.87 three times on the other, 0.8% apart; the
+software GPU read 640.43 on both. That is more than the 0.5% keep margin, so compare counts from
+the same machine only, and give a new machine a baseline of its own.
 
 ## Library
 

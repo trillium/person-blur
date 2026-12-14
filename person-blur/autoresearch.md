@@ -24,8 +24,10 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
   that calls the library, the shaders run on Mesa's software renderer, and the experiment also
   prints `software_gpu=1` and `software_gpu_instructions_m_per_frame`, the renderer's own count.
   Those numbers are that machine's: its baseline is measured there, never compared with the 56.1.
-  One experiment takes about 2.5 minutes on a 4-core arm64 virtual machine and about 6 on GitHub's
-  4-core x86_64 runner, most of it the count.
+  A new machine, even another of the same kind, needs a baseline of its own in a fresh
+  `.auto/log.jsonl`: two of GitHub's x86_64 runners read the same code 0.8% apart, more than the
+  keep margin. One experiment takes about 2.5 minutes on a 4-core arm64 virtual machine and 6 to 7
+  on GitHub's 4-core x86_64 runners, most of it the count.
 
 ## How one experiment goes
 

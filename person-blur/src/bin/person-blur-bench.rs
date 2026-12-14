@@ -28,7 +28,7 @@
 //! `--count-instructions` (Linux) plays each variant again under valgrind's callgrind, counting
 //! the instructions of the timed frames, which repeat to within a hundredth of a percent. The
 //! thread that calls the library is counted apart from the rest, which on the GPU backend are the
-//! software GPU's own threads. Callgrind is slow, 35 seconds to 4 minutes for 12 frames on 4
+//! software GPU's own threads. Callgrind is slow, 35 seconds to 4.5 minutes for 12 frames on 4
 //! cores, so pass a short `--frames`. See [`count_instructions`].
 
 use std::io::{BufRead, BufReader};
