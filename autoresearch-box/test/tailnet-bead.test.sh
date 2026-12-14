@@ -107,7 +107,7 @@ derp:
   auto_update_enabled: false
 node:
   ephemeral:
-    inactivity_timeout: 65s
+    inactivity_timeout: 70s
 database:
   type: sqlite
   sqlite:
