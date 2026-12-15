@@ -2,7 +2,7 @@
 # Template for .auto/measure.sh (pi-autoresearch). Copy it as it is:
 #   mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
 # Plays the 600-frame 720p30 clip to the single variant in tuning/candidate.toml, REPEAT times,
-# and prints the median of each reading as METRIC lines. The candidate config lives in a
+# and prints the median of each reading, and the lowest instruction count, as METRIC lines. The candidate config lives in a
 # tracked file because pi-autoresearch keeps .auto/ out of git.
 # On macOS, instructions and cycles come from the bench's own rusage_info_v6 reading over the
 # timed frames only, so decoding is not in them. Do not pass --power-sampler here: its reader

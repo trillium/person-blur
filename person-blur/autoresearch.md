@@ -14,7 +14,7 @@ Lower the CPU work of one frame at 720p30 in the person-blur library. The worklo
 
 - Metric: `instructions_m_per_frame`, instructions retired per timed frame in millions.
 - Direction: lower is better. The unchanged code reads about 56.1.
-- It repeats to within 0.16%, and is unaffected by other programs and clock speed, so a change
+- It repeats to within 0.16% and is unaffected by clock speed, so a change
   is kept only when it is at least 0.5% better than the best kept run (`min_delta_percent` 0.5:
   the best kept reading divided by the new one is at least 1.005).
 - One experiment is `scripts/autoresearch-bench.sh`, about 75 seconds with the build and tests.
@@ -47,8 +47,16 @@ the same setup, whatever you pass: `instructions_m_per_frame` with the 0.5% marg
 is refused unless a file under `src/` changed. When you have no idea left, call `experiment_set`
 with only `mode` `off`: that ends this pi run, and the next one takes the next target.
 
-A reading that would be kept is measured a second time and the worse of the two counts, so a
-single lucky reading keeps nothing.
+A reading that would be kept, or misses the margin by no more than the 1.0% that load can add to a
+count, is counted again in turn with the last kept code until both counts repeat, and only the change's
+gain over the kept code beside it counts. A lucky reading, a busy machine, or a machine that has changed
+since the baseline therefore neither keeps nor rejects a change.
+
+How busy the machine is never decides: the metric counts instructions, and no step waits for or times
+out on load, so run an experiment whatever else is running. "Not measured" means the machine had too
+little free memory or its counts did not repeat; nothing was logged or reverted, so run the same
+experiment again. A kept change is confirmed on frame time later, when its branch is timed against main
+(README, "Measuring on a busy machine").
 
 ## Quality floor (a run that breaks it is a failure and is reverted)
 

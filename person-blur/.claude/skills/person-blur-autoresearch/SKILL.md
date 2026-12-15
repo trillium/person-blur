@@ -42,10 +42,12 @@ this run's target and lets Bash run only the experiment tool.
    - `DISCARD`: not enough gain; reverted. The tree is back at the last kept commit.
    - `CRASH`: the build, the parity tests or the quality floor failed; reverted. Its output says
      which. Do not try to get round the floor: an idea that changes the output is out of scope.
-   - `REFUSED`: nothing was measured; the message says what to do.
+   - `REFUSED`: nothing was measured; the message says what to do. When the machine was short of
+     memory, or its counts did not repeat, your change is still on disk: run the same experiment again.
 Your descriptions and hypotheses are the session's notes: they go into `.auto/log.jsonl`, and the
-next run reads them with `status`. Then pick the next idea. A reading within noise of the best is not a win: the tool measures twice
-before it keeps anything, and the margin is fixed.
+next run reads them with `status`. Then pick the next idea. A reading within noise of the best is not a
+win: the tool counts a change near the margin again, in turn with the last kept code, before it decides,
+and the margin is fixed. The result does not depend on how busy the machine is, so never wait for it to be idle.
 
 ## When to stop
 

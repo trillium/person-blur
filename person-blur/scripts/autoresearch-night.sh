@@ -21,8 +21,8 @@
 #
 # The model gets only the tools the loop needs (TOOLS below: no bash), and the extension holds edit
 # and write to the files of one target per pi run (tuning/targets.json, rotated by run), makes
-# experiment wait for a passing cargo_check, and the bench guards CPU and memory and reads twice
-# before a keep.
+# experiment wait for a passing cargo_check, and the bench guards memory and confirms a keep in turn
+# with the last kept code.
 #
 # Every run is also kept in the run store (scripts/autoresearch-runs.mjs, AUTORESEARCH_RUNS), whose
 # page compares the runs: its model and start at once, its log after every pi run, its end on exit,

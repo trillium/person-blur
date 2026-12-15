@@ -89,7 +89,10 @@ Linux, memory is resident memory from `/proc/self/statm` and the peak from `getr
 the same clip: the mean difference of the masks in the outline band over every frame, and of
 the output at the `--snapshots` frames, against mask 256 with the model on every frame and
 library defaults for everything else. `--metrics` prints the median of each reading over the
-repeats as `METRIC name=value` lines instead of the table.
+repeats, and the lowest instruction count, as `METRIC name=value` lines instead of the table.
+
+`--unpaced` plays the frames without pauses, for comparing the frame times of two builds
+([Measuring on a busy machine](#measuring-on-a-busy-machine)).
 
 A run whose shaders ran on a software renderer is marked: `(software GPU)` after the variant in the
 tables, under a note naming the renderer, `software_gpu` in `results.json`, and a
@@ -143,7 +146,7 @@ mkdir -p .auto && cp tuning/measure.sh tuning/checks.sh tuning/prompt.md .auto/
 ```
 
 - `measure.sh` plays the clip to `tuning/candidate.toml` three times (`REPEAT`) and prints the
-  medians: `instructions_m_per_frame`, `cycles_m_per_frame`, `cpu_ms_per_frame`, `cpu_mw`,
+  medians: `instructions_m_per_frame` (the lowest), `cycles_m_per_frame`, `cpu_ms_per_frame`, `cpu_mw`,
   `frame_p50_ms`, `frame_p99_ms`, `segment_ms`, `gpu_ms`, `mask_flicker_pct`, `mem_growth_mb`,
   `mem_steady_growth_mb`, `bench_peak_rss_mb` (the highest), and the quality readings
   `quality_mask_diff_pct`, `quality_output_diff_pct` and `quality_loss`, their sum plus 0.01,
@@ -199,6 +202,83 @@ version. Two of GitHub's 4-core x86_64 runners, with the same image and toolchai
 their own count, 93.16 and 93.17 on one and 93.87 three times on the other, 0.8% apart; the
 software GPU read 640.43 on both. That is more than the 0.5% keep margin, so compare counts from
 the same machine only, and give a new machine a baseline of its own.
+
+### Measuring on a busy machine
+
+Whether a change is kept must not depend on what else the computer is doing. Instruction counts filter,
+and frame times taken in turn confirm.
+
+**1. Count first.** `instructions_m_per_frame` is the work a frame costs, not the time it took. A
+change that does not lower it by at least 0.5% is dropped. This is the autoresearch loop's keep rule
+(`scripts/autoresearch-bench.sh`).
+
+Load does move the count on macOS a little, and only up: other programs' interrupts and context
+switches are billed to the run. One build on an M1 Max counted 48.00 to 48.07 million idle and up to
+48.42 beside 20 busy loops and a compile, 0.9% more, and its successor up to 1.0% more. That is above
+the margin, so:
+
+- A run's repeats give their lowest count, not their median.
+- A reading that misses the margin by more than 1.0% is dropped at once. Any other is counted again in
+  turn with the last kept code, kept code, change, kept code, change, until the two lowest counts of
+  each lie within 0.1%. Only the lowest counts are compared, so what load adds to both cancels out.
+- Counts that do not repeat in 12 rounds decide nothing: the experiment was not measured.
+
+Callgrind's count on Linux does not move with load, so there one count of each is enough.
+
+**2. Then time, in turn.** A count misses what memory and caches cost. Pull request 8 runs 1.4% fewer
+instructions and saves no time. `scripts/bench-ab.mjs` times the code before and after a change:
+
+```sh
+node scripts/bench-ab.mjs --base main --head HEAD --out results
+```
+
+- It plays the clip without pauses (`--unpaced`). At 30 frames a second an idle Mac lowers its clock
+  between frames and a busy one does not, so load makes paced frames *faster*: the build above had a
+  median frame of 10.3 to 11.5 ms idle, at about 1.55 GHz, and 8.4 to 11.8 ms beside the busy loops, at
+  about 2.5 GHz. Taking the fastest paced run would pick the most loaded one. Without pauses the clock
+  stays up either way (3.04 to 3.15 GHz in 300 runs on an M1 Ultra with other work on it).
+- It runs the two builds in pairs, one right after the other, the order alternating, and looks only at
+  the change within each pair. Load that outlasts a pair falls on both.
+- Each run records its clock (`clock_ghz`: cycles over CPU time), and a pair whose two clocks differ by
+  more than 2% is left out.
+- The result is the median change over at least 12 pairs, with the range that holds it at 99%
+  confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
+  least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
+  more pairs follow, up to 40, and after that it is `unsettled`, which decides nothing.
+
+Its rules are tested on recorded runs (`node --test scripts/bench-ab.test.mjs`).
+
+So load costs pairs rather than the answer. Over 2,000 draws from 60 recorded rounds of two builds with
+the same library code, the verdict was `same` 95%, `unsettled` 4.5% and `faster` 0.4% of the time; pull
+requests 16, 17 and 18, which save 4%, 2% and 2% of the frame time, read `faster` 99%, 93% and 94% of
+the time and never `slower`.
+
+**What a result means for a change**
+
+| Instructions | Time | Do |
+|---|---|---|
+| not 0.5% lower | not timed | drop it |
+| at least 0.5% lower | `faster` | keep it: a real gain |
+| at least 0.5% lower | `same` | harmless, but not a speed gain: do not report it as one |
+| at least 0.5% lower | `slower` | revert it |
+| at least 0.5% lower | `unsettled` | no answer yet: time it again |
+
+A single kept experiment is often smaller than the 1% that timing can tell, so the loop decides on the
+count, and timing confirms its whole branch against `main`.
+
+**To use this method in another project**
+
+1. Find a count of the work that load barely moves (retired instructions, or callgrind's), and measure
+   how far load moves it. Let the count reject; let timing only confirm or veto.
+2. Near the margin, count the old and the new code in turn, and compare their lowest counts.
+3. Never compare a time, or a close count, with one stored from another run. Run both sides now, on
+   this machine, in turn.
+4. Time without idle gaps, and record the clock. Do not assume load only slows a run: where the program
+   waits between pieces of work, load can speed it up.
+5. Compare within back-to-back pairs and take the median of the changes. Do not pick the fastest run.
+6. When the pairs do not agree, say so and decide nothing: not a keep, and not a reject.
+7. Nothing that runs an experiment may wait for, or fail on, processor load or the time of day. Limit a
+   command by the processor time it used, and keep "could not measure" apart from "the change failed".
 
 ## Library
 
@@ -283,10 +363,15 @@ build, the GPU/CPU parity tests, then `person-blur-bench` on `assets/speaker-720
 run cost: `cpu_ms_per_frame` (the bench's CPU time per timed frame), `peak_rss_mb` (the most resident
 memory the run held, polled once a second) and `wall_s`. Without a GPU it also passes on
 `software_gpu=1` and `software_gpu_instructions_m_per_frame`, so the loop's log marks those runs. It exits 1 if a test fails,
-`mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor. Inside Infinitary it runs under
-`infinitary-load-axi run --processors 20`, so other heavy runs wait. A night already inside a hold
-(`INFINITARY_LOAD_HOLD` set) runs it directly, since a nested run from pi-autoresearch's detached
-spawn is refused, so that hold must declare at least 20 processors and 4096 MiB. `.pi/settings.json` pins
+`mask_flicker_pct` rises above 5.02 or `quality_loss` leaves its floor, and 75 when the machine had too
+little free memory to run it or its counts did not repeat. That says nothing about the change, so the
+Claude runner neither logs nor reverts it; pi waits for memory before it starts, and logs counts that
+did not repeat as a crash, since pi-autoresearch knows no other result.
+How busy the processors are never decides ([Measuring on a busy machine](#measuring-on-a-busy-machine)).
+Inside Infinitary it runs under `infinitary-load-axi run`, declaring the `JOBS` processors (8) its builds
+use. A night already inside a hold (`INFINITARY_LOAD_HOLD` set) runs it directly, since a nested run
+from pi-autoresearch's detached spawn is refused, so that hold must declare at least `JOBS` processors
+and 4096 MiB. `.pi/settings.json` pins
 `pi-autoresearch` 2.4.0 and the local model.
 
 #### Two runners
@@ -424,14 +509,18 @@ Loop-side checks keep a small local model on the task:
   `edit` and `write` outside its files, so the tests, scripts and measurement stay out of reach.
 - `cargo_check` (an extension tool, `cargo check -j 4`) must pass on the exact code on disk before
   `experiment` runs, so a compile error costs seconds, not a 75 second experiment.
-- The bench measures a second time any reading that would be kept (best kept / new at least 1.005)
-  and reports the worse one.
-- The bench guards the machine (`scripts/resource-guard.sh`, macOS and Linux): it waits for
-  `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux) and a one-minute load under
-  `MAX_LOAD_PER_CPU` (0.5) of the processors for up to `HEADROOM_WAIT_S` (120), stops the build,
-  tests or benchmark past `EXPERIMENT_TIMEOUT_S` (600) or `MAX_RSS_MIB` (4096) resident, and fails a
-  run whose `mem_steady_growth_mb` rises above `MEM_STEADY_MAX_MB` (0 on macOS, 12 on Linux, where
-  the reading is resident memory: 2.1 to 3.6 MiB on the unchanged code).
+- The bench counts any reading that would be kept (best kept / new at least 1.005), or would be but for
+  the 1.0% load can add, in turn with the last kept code, and reports the change's share of it
+  ([Measuring on a busy machine](#measuring-on-a-busy-machine)).
+- The bench guards the machine (`scripts/resource-guard.sh`, macOS and Linux). It waits up to
+  `MEMORY_WAIT_S` (120) for `MIN_FREE_MEM_MIB` (4096) free (`MemAvailable` on Linux). It stops a build,
+  test or benchmark by the work it did, never by the clock: one process past `EXPERIMENT_CPU_S` (900)
+  seconds of processor time, under 2% of one processor for `EXPERIMENT_STALL_S` (300), or past
+  `MAX_RSS_MIB` (4096) resident. It fails a run whose `mem_steady_growth_mb` rises above
+  `MEM_STEADY_MAX_MB` (0 on macOS, 12 on Linux, where the reading is resident memory: 2.1 to 3.6 MiB on
+  the unchanged code).
+- pi-autoresearch gives an experiment 10 minutes by the clock and records a longer one as a crash, so
+  the extension's `tool_call` hook sets 25 and refuses `experiment` while memory is short.
 
 ```sh
 bash scripts/resource-guard.test.sh

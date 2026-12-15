@@ -11,11 +11,11 @@ in `assets/`, played at 30 fps to the GPU backend.
 
 ## Readings
 
-`measure.sh` prints `METRIC name=value`, each the median of its repeats. Lower is better for all of them.
+`measure.sh` prints `METRIC name=value`, each the median of its repeats, and for `instructions_m_per_frame` the lowest. Lower is better for all of them.
 
 | Name | Role | What it is |
 |---|---|---|
-| `instructions_m_per_frame` | primary for code work | Instructions retired by the process per timed frame, in millions. Steady to about 0.1%, unaffected by other programs and clock speed. On Linux, counted under valgrind's callgrind on the thread that calls the library, repeating to within a hundredth of a percent. |
+| `instructions_m_per_frame` | primary for code work | Instructions retired by the process per timed frame, in millions. Steady to about 0.1% and unaffected by clock speed; other programs can add up to 1.0% and never take any away. On Linux, counted under valgrind's callgrind on the thread that calls the library, repeating to within a hundredth of a percent. |
 | `cycles_m_per_frame` | guard | CPU cycles per timed frame. Moves with clock speed, so it is noisier. |
 | `cpu_ms_per_frame` | guard | CPU time per frame. Noisy. |
 | `cpu_mw` | guard | CPU energy billed to the process. Noisiest; varied up to 55% between identical runs. |

@@ -18,15 +18,18 @@
 #
 # The result does not depend on how busy the machine is (README, "Measuring on a busy machine"):
 # - The metric is an instruction count, and nothing here waits for, or fails on, processor load.
-# - A reading that would be kept is confirmed in turn with the last kept code (HEAD, built in
-#   .auto/kept): change, kept code, change. The worse count of the change is compared with the kept
-#   code's count from the same minutes as well as with the log's, which may be from another day.
+# - Other programs add to a run's count on macOS, by up to 1.0%, and never take any away. So a reading
+#   is the lowest of its runs, and one that would be kept, or would be but for that 1.0%, is not
+#   decided by itself: it is counted in turn with the last kept code (HEAD, built in .auto/kept) until
+#   each has shown its lowest count twice. What is printed is the change's lowest count in the log's
+#   terms: the log's best reading times the change's share of the kept code's lowest count, so load
+#   that raises both, or a machine that has changed since the log's reading, cancels out.
 # - Guards (scripts/resource-guard.sh) stop a build, test or bench that loops, hangs or grows past
 #   MAX_RSS_MIB, by the work it did and never by the clock.
-# - Exit 75 means not measured: the machine had too little free memory to start. It says nothing
-#   about the change, so it is neither logged nor reverted.
-# cpu_ms_per_frame, peak_rss_mb and wall_s are the worse of the change's two readings. They move with
-# the load, which is why they decide nothing.
+# - Exit 75 means not measured: the machine had too little free memory to start, or the counts did not
+#   repeat in COUNT_ROUNDS rounds. It says nothing about the change, so it is neither logged nor
+#   reverted.
+# cpu_ms_per_frame, peak_rss_mb and wall_s move with the load, which is why they decide nothing.
 #
 # Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
 # itself inside `infinitary-load-axi run`, declaring the processors it uses (JOBS), so that it takes
@@ -57,6 +60,15 @@ else
 fi
 # The session's keep margin (autoresearch.md): best kept / new must reach 1.005.
 KEEP_RATIO=${KEEP_RATIO:-1.005}
+# The most that other programs add to a run's count, as a factor, and how many counts a side needs
+# before its lowest is believed. One build on an M1 Max counted 48.00 to 48.07 idle and 48.13 to 48.42
+# beside 20 busy loops and a compile; callgrind's count on Linux does not move with load.
+if [ "$(uname -s)" = Linux ]; then
+  LOAD_ADDS=${LOAD_ADDS:-1} COUNTS_NEEDED=${COUNTS_NEEDED:-1}
+else
+  LOAD_ADDS=${LOAD_ADDS:-1.01} COUNTS_NEEDED=${COUNTS_NEEDED:-2}
+fi
+COUNT_ROUNDS=${COUNT_ROUNDS:-12}
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
 KEPT_DIR=.auto/kept
 
@@ -108,14 +120,30 @@ take_reading() {
   fi
 }
 
-# What the last kept code counts now, on this machine as it is: sets kept.
-count_kept() {
-  local readings
-  guarded_run build scripts/build-ref.sh HEAD "$KEPT_DIR"
-  guarded_run bench env BENCH="$KEPT_DIR/target/release/person-blur-bench" COUNT_ONLY=1 tuning/measure.sh >"$bench_log" \
-    && readings=$(grep '^METRIC instructions_m_per_frame=' "$bench_log") \
-    || { echo "the last kept code failed or printed no count" >&2; exit 1; }
-  kept=${readings#*=}
+# One count of one build, without the rest of a reading: sets count.
+count_once() { # count_once <bench binary>
+  guarded_run bench env BENCH="$1" REPEAT=1 COUNT_ONLY=1 tuning/measure.sh >"$bench_log" \
+    && count=$(sed -n 's/^METRIC instructions_m_per_frame=//p' "$bench_log") && [ -n "$count" ] \
+    || { echo "counting $1 failed or printed no count" >&2; exit 1; }
+}
+
+# The last kept code's own build, made once per kept commit.
+build_kept() {
+  local commit
+  commit=$(git rev-parse HEAD)
+  [ "$(cat "$KEPT_DIR.commit" 2>/dev/null)" != "$commit" ] || return 0
+  guarded_run build scripts/build-ref.sh "$commit" "$KEPT_DIR"
+  echo "$commit" >"$KEPT_DIR.commit"
+}
+
+lowest() { printf '%s\n' $1 | sort -n | head -n 1; }
+
+# Whether the lowest of these counts is believed: there are enough, and the next one is within 0.1%.
+# Beside the busy loops, the two lowest of one build's five counts lay at most 0.06% apart.
+repeats() {
+  printf '%s\n' $1 | sort -n | awk -v need="$COUNTS_NEEDED" '
+    NF { n++ } n == 1 { low = $1 } n == 2 { next_low = $1 }
+    END { exit !(n >= need && (n == 1 || next_low <= low * 1.001)) }'
 }
 
 # The best kept reading of the log's newest segment, empty before a baseline.
@@ -125,24 +153,26 @@ best_kept() {
     | (map(.segment // 0) | max) as $s | map(select((.segment // 0) == $s) | .metric) | min // empty' "$LOG"
 }
 
-worse() { awk -v a="$1" -v b="$2" 'BEGIN { print (a > b ? a : b) }'; }
-
 take_reading
 best=$(best_kept)
-if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
-  first=$metric first_cpu=$cpu first_peak_rss=$peak_rss first_wall=$wall
-  echo "reading $first would be kept (best kept $best): counting the kept code, then the change again" >&2
-  count_kept
-  take_reading
-  metric=$(worse "$first" "$metric")
-  echo "the change counts $metric at worst, the kept code $kept beside it" >&2
-  # When the kept code itself now reads below the log's best, part of the change's gain is the
-  # machine's (a new toolchain, say), not the change's. The loop compares what is printed here with
-  # the log, so it gets the gain over the kept code in the log's terms.
-  metric=$(awk -v m="$metric" -v k="$kept" -v b="$best" 'BEGIN { if (k < b) printf "%.2f", m * b / k; else print m }')
-  [ -z "$cpu" ] || cpu=$(worse "$first_cpu" "$cpu")
-  peak_rss=$(worse "$first_peak_rss" "$peak_rss")
-  wall=$(worse "$first_wall" "$wall")
+if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" -v l="$LOAD_ADDS" 'BEGIN { exit !(b / v * l >= r) }'; then
+  echo "reading $metric is near or past the margin (best kept $best): counting it in turn with the kept code" >&2
+  build_kept
+  # The reading itself is left out: it is from before the kept code was built, so maybe from another load.
+  changed= kept=
+  round=0
+  until repeats "$kept" && repeats "$changed"; do
+    [ $((round += 1)) -le "$COUNT_ROUNDS" ] || {
+      echo "not measured: the counts did not repeat in $COUNT_ROUNDS rounds (kept code:$kept, change:$changed)" >&2
+      exit "$NOT_MEASURED"
+    }
+    count_once "$KEPT_DIR/target/release/person-blur-bench"
+    kept="$kept $count"
+    count_once target/release/person-blur-bench
+    changed="$changed $count"
+  done
+  echo "kept code:$kept, change:$changed" >&2
+  metric=$(awk -v m="$(lowest "$changed")" -v k="$(lowest "$kept")" -v b="$best" 'BEGIN { printf "%.3f", b * m / k }')
 fi
 
 echo "METRIC instructions_m_per_frame=$metric"
