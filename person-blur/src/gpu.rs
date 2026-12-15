@@ -98,6 +98,26 @@ impl GpuContext {
         buffer.unmap();
         Ok(data)
     }
+
+    /// [`GpuContext::read_buffer`] straight into f32s, with one copy out of the mapping in
+    /// place of a byte copy and then an f32 copy.
+    fn read_buffer_f32(&self, buffer: &wgpu::Buffer) -> Result<Vec<f32>> {
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.wait()?;
+        rx.recv().context("map callback dropped")?.map_err(|e| anyhow!("buffer map failed: {e}"))?;
+        let data = {
+            let view = buffer.slice(..).get_mapped_range().map_err(|e| anyhow!("buffer view failed: {e}"))?;
+            let mut data = vec![0.0f32; view.len() / 4];
+            let n = data.len() * 4;
+            bytemuck::cast_slice_mut::<f32, u8>(&mut data).copy_from_slice(&view[..n]);
+            data
+        };
+        buffer.unmap();
+        Ok(data)
+    }
 }
 
 /// Resources that depend on the frame and mask sizes.
@@ -490,8 +510,7 @@ impl GpuRenderer {
         }
         enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
         self.ctx.queue.submit([enc.finish()]);
-        let bytes = self.ctx.read_buffer(&s.seg_read)?;
-        Ok(bytemuck::cast_slice::<u8, f32>(&bytes).to_vec())
+        self.ctx.read_buffer_f32(&s.seg_read)
     }
 
     fn upload_mask(&self, mask: &Mask, soft: &Mask) {
