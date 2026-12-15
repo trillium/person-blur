@@ -1,0 +1,106 @@
+# Times person-blur on a real M1 (a self-hosted Mac Studio): the GPU (Metal) and the CPU backend.
+# The timings go to the job summary, an artifact and, on a pull request, one comment that each
+# later run updates.
+name: Studio bench
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+# The Mac takes one job at a time, so a newer push replaces the run it makes stale.
+concurrency:
+  group: studio-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write # the timing comment
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    # Never for a fork: the job runs on the Mac itself, not in a virtual machine. The runner
+    # refuses those jobs too.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: studio
+    timeout-minutes: 30
+    env:
+      COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      # Before any other step, so that git and gh also leave the user's home folder alone. Git's
+      # empty credential.helper drops the keychain helper Apple's git turns on.
+      - name: Keep the job in its work folder
+        run: |
+          mkdir -p "$RUNNER_TEMP/home"
+          {
+            echo "USER_HOME=$HOME"
+            echo "HOME=$RUNNER_TEMP/home"
+            echo "CARGO_HOME=$RUNNER_TEMP/cargo"
+            echo "TMPDIR=$RUNNER_TEMP"
+            echo "GIT_CONFIG_COUNT=1"
+            echo "GIT_CONFIG_KEY_0=credential.helper"
+            echo "GIT_CONFIG_VALUE_0="
+          } >> "$GITHUB_ENV"
+          # Homebrew has cargo, nix-darwin has ffmpeg.
+          printf '%s\n' /run/current-system/sw/bin /opt/homebrew/bin >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: Build and time
+        working-directory: person-blur
+        run: |
+          sandboxed() {
+            sandbox-exec -f ../.github/studio-bench.sb -D USER_HOME="$USER_HOME" \
+              -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" "$@"
+          }
+          sandboxed cargo build --release --locked --bin person-blur-bench
+          uptime | sed 's/.*load averages*: //' > "$RUNNER_TEMP/load"
+          sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
+            --variants variants.toml --only baseline,cpu --repeat 3 --out results
+
+      - name: Post the timings to the job summary
+        working-directory: person-blur/results
+        run: |
+          {
+            echo "### person-blur on the M1 Studio"
+            echo
+            jq -r --arg commit "$COMMIT" --arg chip "$(/usr/sbin/sysctl -n machdep.cpu.brand_string)" \
+              --arg os "$(sw_vers -productVersion)" --arg load "$(cat "$RUNNER_TEMP/load")" '
+              "Commit \($commit) on \($chip), macOS \($os), GPU \(.gpu_adapter). " +
+              "Each row is the mean of \([.runs[].repeat] | max + 1) runs of \(.frames) frames " +
+              "(\(.width)x\(.height) at \(.fps) fps): `baseline` is the GPU backend, `cpu` the CPU backend. " +
+              "Load average before the first run: \($load)."' results.json
+            echo
+            cat results.md
+          } > summary.md
+          cat summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studio-bench
+          path: person-blur/results
+
+      - name: Post the timings on the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PULL_REQUEST: ${{ github.event.pull_request.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          marker='<!-- studio-bench -->'
+          issues="repos/$GITHUB_REPOSITORY/issues"
+          { echo "$marker"; cat person-blur/results/summary.md; echo; echo "[Run and artifact]($RUN_URL)"; } \
+            > "$RUNNER_TEMP/comment.md"
+          id=$(gh api --paginate "$issues/$PULL_REQUEST/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | head -n 1)
+          if [ -n "$id" ]; then
+            gh api --method PATCH "$issues/comments/$id" -F body=@"$RUNNER_TEMP/comment.md" --silent
+          else
+            gh api --method POST "$issues/$PULL_REQUEST/comments" -F body=@"$RUNNER_TEMP/comment.md" --silent
+          fi

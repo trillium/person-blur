@@ -1,0 +1,27 @@
+; Sandbox for the code the Studio bench job builds and runs. The runner is the Mac itself, signed
+; in as its everyday user, so a job could otherwise change that user's files. Where two rules
+; match, the later one wins.
+(version 1)
+(allow default)
+
+; Writes only in the job's own checkout and temporary folder, which the runner removes afterwards.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "WORKSPACE"))
+  (subpath (param "TEMP"))
+  (literal "/dev/null")
+  (literal "/dev/dtracehelper"))
+
+; The job's folders are inside the user's home folder, so the way down to them stays visible.
+(deny file-read* (subpath (param "USER_HOME")))
+(allow file-read-metadata
+  (path-ancestors (param "WORKSPACE"))
+  (path-ancestors (param "TEMP")))
+(allow file-read*
+  (subpath (param "WORKSPACE"))
+  (subpath (param "TEMP")))
+
+; The keychain's services.
+(deny mach-lookup
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd.xpc"))
