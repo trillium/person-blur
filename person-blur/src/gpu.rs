@@ -159,6 +159,50 @@ pub struct GpuRenderer {
     sized: Option<Sized>,
     config: Config,
     last_gpu_ms: Option<f64>,
+    mask_packed: Vec<u16>,
+}
+
+/// Writes `(f16(mask[i]), f16(soft[i]))` bit pairs into `packed` (twice the masks' length),
+/// rounding to nearest even as `f16::from_f32` does. With F16C (the instruction half uses when
+/// it is there) the conversion and the interleave are one pass; otherwise half converts each
+/// mask a slice at a time.
+fn pack_masks_f16(packed: &mut [u16], mask: &[f32], soft: &[f32]) {
+    assert!(mask.len() == soft.len() && packed.len() == 2 * mask.len(), "mask sizes differ");
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c") {
+        // SAFETY: AVX and F16C are present, and the lengths were checked above.
+        unsafe { pack_masks_f16c(packed, mask, soft) };
+        return;
+    }
+    let n = mask.len();
+    let mut m16 = vec![f16::ZERO; n];
+    let mut g16 = vec![f16::ZERO; n];
+    m16.convert_from_f32_slice(mask);
+    g16.convert_from_f32_slice(soft);
+    for ((pair, m), g) in packed.as_chunks_mut::<2>().0.iter_mut().zip(&m16).zip(&g16) {
+        *pair = [m.to_bits(), g.to_bits()];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn pack_masks_f16c(packed: &mut [u16], mask: &[f32], soft: &[f32]) {
+    use std::arch::x86_64::*;
+    let n = mask.len();
+    let (m, g, o) = (mask.as_ptr(), soft.as_ptr(), packed.as_mut_ptr());
+    let mut i = 0;
+    while i + 8 <= n {
+        let a = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(m.add(i)));
+        let b = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(g.add(i)));
+        _mm_storeu_si128(o.add(2 * i) as *mut __m128i, _mm_unpacklo_epi16(a, b));
+        _mm_storeu_si128(o.add(2 * i + 8) as *mut __m128i, _mm_unpackhi_epi16(a, b));
+        i += 8;
+    }
+    while i < n {
+        *o.add(2 * i) = f16::from_f32(*m.add(i)).to_bits();
+        *o.add(2 * i + 1) = f16::from_f32(*g.add(i)).to_bits();
+        i += 1;
+    }
 }
 
 struct Timing {
@@ -350,6 +394,7 @@ impl GpuRenderer {
             sized: None,
             config: config.clone(),
             last_gpu_ms: None,
+            mask_packed: Vec::new(),
         })
     }
 
@@ -526,19 +571,12 @@ impl GpuRenderer {
         self.ctx.read_buffer_f32_into(&s.seg_read, out)
     }
 
-    fn upload_mask(&self, mask: &Mask, soft: &Mask) {
+    fn upload_mask(&mut self, mask: &Mask, soft: &Mask) {
         let s = self.sized.as_ref().expect("sized before mask upload");
-        // Convert each mask a slice at a time (half uses the CPU's f16 conversion instructions
-        // when it has them, with the same rounding as f16::from_f32), then interleave.
-        let n = mask.data.len();
-        let mut m16 = vec![f16::ZERO; n];
-        let mut g16 = vec![f16::ZERO; n];
-        m16.convert_from_f32_slice(&mask.data);
-        g16.convert_from_f32_slice(&soft.data);
-        let mut packed = vec![0u16; n * 2];
-        for ((pair, m), g) in packed.as_chunks_mut::<2>().0.iter_mut().zip(&m16).zip(&g16) {
-            *pair = [m.to_bits(), g.to_bits()];
-        }
+        // The two masks as f16 pairs (mask, soft) per texel, in a buffer kept across frames.
+        let packed = &mut self.mask_packed;
+        packed.resize(mask.data.len() * 2, 0);
+        pack_masks_f16(packed, &mask.data, &soft.data);
         self.ctx.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &s.mask_tex,
@@ -546,7 +584,7 @@ impl GpuRenderer {
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&packed),
+            bytemuck::cast_slice(packed),
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(mask.width as u32 * 4), rows_per_image: None },
             wgpu::Extent3d { width: mask.width as u32, height: mask.height as u32, depth_or_array_layers: 1 },
         );
@@ -671,5 +709,48 @@ impl GpuRenderer {
     /// The composited result of the last [`GpuRenderer::render`], still on the GPU.
     pub fn output_texture(&self) -> Option<&wgpu::Texture> {
         self.sized.as_ref().map(|s| &s.out_tex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one-pass F16C packing against half's slice conversion and interleave, to the bit.
+    #[test]
+    fn pack_masks_f16_matches_half_to_the_bit() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials = [0.0f32, -0.0, 1.0, 0.5, 1e-8, 6.0e-5, 6.1e-5, 65504.0, 65520.0, 1e9, f32::INFINITY, f32::NAN, 0.333_333_34];
+        for n in [0usize, 1, 7, 8, 9, 31, 36864] {
+            for case in 0..3 {
+                let mut gen = || -> Vec<f32> {
+                    (0..n)
+                        .map(|i| {
+                            let r = next();
+                            match case {
+                                0 => (r % 100_001) as f32 / 100_000.0,
+                                1 if i % 4 == 0 => specials[(r % specials.len() as u64) as usize],
+                                1 => (r as i32) as f32 / 2.0e9,
+                                _ => f32::from_bits(r as u32),
+                            }
+                        })
+                        .collect()
+                };
+                let (mask, soft) = (gen(), gen());
+                let mut got = vec![0u16; 2 * n];
+                pack_masks_f16(&mut got, &mask, &soft);
+                let (mut m16, mut g16) = (vec![f16::ZERO; n], vec![f16::ZERO; n]);
+                m16.convert_from_f32_slice(&mask);
+                g16.convert_from_f32_slice(&soft);
+                let want: Vec<u16> = m16.iter().zip(&g16).flat_map(|(m, g)| [m.to_bits(), g.to_bits()]).collect();
+                assert_eq!(got, want, "n {n} case {case}");
+            }
+        }
     }
 }

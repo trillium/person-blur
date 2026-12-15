@@ -84,6 +84,8 @@ pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
     let r = radius as usize;
     let (w, h) = (mask.width, mask.height);
     let mut tmp = vec![0.0f32; mask.data.len()];
+    let avx = has_avx();
+    let mut taps: Vec<*const f32> = Vec::with_capacity(weights.len());
     for (src, dst) in mask.data.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
         let clamped = |x: usize, k: usize| src[(x + k).saturating_sub(r).min(w - 1)];
         let edge = |x: usize| {
@@ -101,9 +103,19 @@ pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
             // vectorizes. Each pixel still starts at 0.0 and adds its taps in the same order,
             // so the sums are the same to the bit.
             let interior = &mut dst[r..w - r];
-            for (k, &wk) in weights.iter().enumerate() {
-                for (o, &v) in interior.iter_mut().zip(&src[k..k + (w - 2 * r)]) {
-                    *o += wk * v;
+            if avx {
+                taps.clear();
+                taps.extend((0..weights.len()).map(|k| src[k..k + (w - 2 * r)].as_ptr()));
+                // SAFETY: AVX is present, and each tap points at `interior.len()` floats of `src`.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    sum_taps_avx(interior, &taps, &weights)
+                };
+            } else {
+                for (k, &wk) in weights.iter().enumerate() {
+                    for (o, &v) in interior.iter_mut().zip(&src[k..k + (w - 2 * r)]) {
+                        *o += wk * v;
+                    }
                 }
             }
             for x in w - r..w {
@@ -117,6 +129,16 @@ pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
     }
     let mut out = vec![0.0f32; mask.data.len()];
     for (y, row) in out.chunks_exact_mut(w).enumerate() {
+        if avx {
+            taps.clear();
+            taps.extend((0..weights.len()).map(|k| tmp[((y + k).saturating_sub(r).min(h - 1)) * w..].as_ptr()));
+            // SAFETY: AVX is present, and each tap points at a whole row of `tmp`.
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                sum_taps_avx(row, &taps, &weights)
+            };
+            continue;
+        }
         for (k, &wk) in weights.iter().enumerate() {
             let sy = (y + k).saturating_sub(r).min(h - 1);
             let src = &tmp[sy * w..(sy + 1) * w];
@@ -126,6 +148,62 @@ pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
         }
     }
     Mask::new(mask.width, mask.height, out)
+}
+
+fn has_avx() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// `out[i] = 0.0 + w[0] * taps[0][i] + w[1] * taps[1][i] + ...`, added left to right with a
+/// separate multiply and add per tap: the sums of [`blur_mask`]'s plain loops (which start
+/// from a zeroed buffer), kept in registers eight outputs at a time and stored once.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn sum_taps_avx(out: &mut [f32], taps: &[*const f32], weights: &[f32]) {
+    use std::arch::x86_64::*;
+    debug_assert_eq!(taps.len(), weights.len());
+    let n = out.len();
+    let o = out.as_mut_ptr();
+    let mut i = 0;
+    while i + 32 <= n {
+        let (mut a0, mut a1, mut a2, mut a3) = (_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps());
+        for (&t, &wk) in taps.iter().zip(weights) {
+            let wv = _mm256_set1_ps(wk);
+            let p = t.add(i);
+            a0 = _mm256_add_ps(a0, _mm256_mul_ps(wv, _mm256_loadu_ps(p)));
+            a1 = _mm256_add_ps(a1, _mm256_mul_ps(wv, _mm256_loadu_ps(p.add(8))));
+            a2 = _mm256_add_ps(a2, _mm256_mul_ps(wv, _mm256_loadu_ps(p.add(16))));
+            a3 = _mm256_add_ps(a3, _mm256_mul_ps(wv, _mm256_loadu_ps(p.add(24))));
+        }
+        _mm256_storeu_ps(o.add(i), a0);
+        _mm256_storeu_ps(o.add(i + 8), a1);
+        _mm256_storeu_ps(o.add(i + 16), a2);
+        _mm256_storeu_ps(o.add(i + 24), a3);
+        i += 32;
+    }
+    while i + 8 <= n {
+        let mut a = _mm256_setzero_ps();
+        for (&t, &wk) in taps.iter().zip(weights) {
+            a = _mm256_add_ps(a, _mm256_mul_ps(_mm256_set1_ps(wk), _mm256_loadu_ps(t.add(i))));
+        }
+        _mm256_storeu_ps(o.add(i), a);
+        i += 8;
+    }
+    while i < n {
+        let mut acc = 0.0f32;
+        for (&t, &wk) in taps.iter().zip(weights) {
+            acc += wk * *t.add(i);
+        }
+        *o.add(i) = acc;
+        i += 1;
+    }
 }
 
 /// Exponential moving average of the mask across frames: `m += alpha * (latest - m)`.
@@ -153,6 +231,31 @@ impl MaskSmoother {
             slot => *slot = Some(latest.clone()),
         }
         self.state.as_ref().expect("state was just set")
+    }
+
+    /// [`MaskSmoother::update`] with the same arithmetic, but the new mask is written into
+    /// `spare`'s allocation and the previous state is handed back instead of overwritten, so a
+    /// caller can keep it (or recycle it as the next `spare`) without copying a mask.
+    pub fn advance(&mut self, latest: &Mask, spare: Vec<f32>) -> Option<Mask> {
+        let alpha = self.alpha;
+        match self.state.take() {
+            Some(state) if state.width == latest.width && state.height == latest.height => {
+                let mut data = spare;
+                data.clear();
+                data.extend(state.data.iter().zip(&latest.data).map(|(&s, &l)| s + alpha * (l - s)));
+                self.state = Some(Mask::new(latest.width, latest.height, data));
+                Some(state)
+            }
+            previous => {
+                self.state = Some(latest.clone());
+                previous
+            }
+        }
+    }
+
+    /// The smoothed mask after the last update, if any.
+    pub fn state(&self) -> Option<&Mask> {
+        self.state.as_ref()
     }
 }
 
@@ -219,6 +322,119 @@ mod tests {
     //! Source: the build request's acceptance criteria ask for unit tests of the mask maths,
     //! the composite renormalisation and edge softening on synthetic images.
     use super::*;
+
+
+    /// The blur as it was before the vectorized sums, kept as the reference.
+    fn blur_mask_reference(mask: &Mask, radius: u32) -> Mask {
+        if radius == 0 {
+            return mask.clone();
+        }
+        let weights = kernel_weights(Kernel::Gaussian, radius);
+        let r = radius as usize;
+        let (w, h) = (mask.width, mask.height);
+        let mut tmp = vec![0.0f32; mask.data.len()];
+        for (src, dst) in mask.data.chunks_exact(w).zip(tmp.chunks_exact_mut(w)) {
+            let clamped = |x: usize, k: usize| src[(x + k).saturating_sub(r).min(w - 1)];
+            let edge = |x: usize| {
+                let mut acc = 0.0;
+                for (k, &wk) in weights.iter().enumerate() {
+                    acc += wk * clamped(x, k);
+                }
+                acc
+            };
+            if w > 2 * r {
+                for x in 0..r {
+                    dst[x] = edge(x);
+                }
+                // Interior: tap by tap across the whole row, so the inner loop runs over x and
+                // vectorizes. Each pixel still starts at 0.0 and adds its taps in the same order,
+                // so the sums are the same to the bit.
+                let interior = &mut dst[r..w - r];
+                for (k, &wk) in weights.iter().enumerate() {
+                    for (o, &v) in interior.iter_mut().zip(&src[k..k + (w - 2 * r)]) {
+                        *o += wk * v;
+                    }
+                }
+                for x in w - r..w {
+                    dst[x] = edge(x);
+                }
+            } else {
+                for (x, out) in dst.iter_mut().enumerate() {
+                    *out = edge(x);
+                }
+            }
+        }
+        let mut out = vec![0.0f32; mask.data.len()];
+        for (y, row) in out.chunks_exact_mut(w).enumerate() {
+            for (k, &wk) in weights.iter().enumerate() {
+                let sy = (y + k).saturating_sub(r).min(h - 1);
+                let src = &tmp[sy * w..(sy + 1) * w];
+                for (o, &v) in row.iter_mut().zip(src) {
+                    *o += wk * v;
+                }
+            }
+        }
+        Mask::new(mask.width, mask.height, out)
+    }
+
+    /// `advance` gives the same masks as `update`, to the bit, and hands back the old state.
+    #[test]
+    fn smoother_advance_matches_update_to_the_bit() {
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut a, mut b) = (MaskSmoother::new(0.6), MaskSmoother::new(0.6));
+        let mut spare = Vec::new();
+        for frame in 0..12 {
+            let (w, h) = if frame == 6 { (5, 3) } else { (37, 11) };
+            let latest = Mask::new(w, h, (0..w * h).map(|_| (next() % 10_001) as f32 / 10_000.0).collect());
+            let before = a.state().cloned();
+            let want = b.update(&latest).clone();
+            let previous = a.advance(&latest, std::mem::take(&mut spare));
+            assert_eq!(previous, before, "frame {frame}");
+            let bits = |m: &Mask| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(a.state().unwrap()), bits(&want), "frame {frame}");
+            if let Some(p) = previous {
+                spare = p.data;
+            }
+        }
+    }
+
+    /// The vectorized blur against the plain loops it replaced, to the bit, over row widths
+    /// that hit the 32-, 8- and 1-wide paths, narrow masks and several radii.
+    #[test]
+    fn blur_mask_matches_plain_loops_to_the_bit() {
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for (w, h) in [(256usize, 144usize), (77, 9), (41, 3), (5, 6), (1, 4), (33, 1)] {
+            for radius in [1u32, 2, 3, 8] {
+                for case in 0..3 {
+                    let data: Vec<f32> = (0..w * h)
+                        .map(|i| {
+                            let r = next();
+                            match case {
+                                0 => (r % 1001) as f32 / 1000.0,
+                                1 => if i % 3 == 0 { -0.0 } else { (r as i32) as f32 / 3.0e8 },
+                                _ => f32::from_bits((r as u32 & 0x807f_ffff) | 0x3000_0000 | ((r >> 40) as u32 & 0x0f80_0000)),
+                            }
+                        })
+                        .collect();
+                    let mask = Mask::new(w, h, data);
+                    let bits = |m: &Mask| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    assert_eq!(bits(&blur_mask(&mask, radius)), bits(&blur_mask_reference(&mask, radius)), "{w}x{h} radius {radius} case {case}");
+                }
+            }
+        }
+    }
 
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol
