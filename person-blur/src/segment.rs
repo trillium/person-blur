@@ -119,6 +119,7 @@ impl SelfieSegmenter {
             swap_in_fast_depthwise(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_deconv_scatter(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -1201,6 +1202,151 @@ impl TypedOp for FastSpatialConv {
     as_op!();
 }
 
+/// Replaces each `DeconvSum` that ends a 2x2, stride-2 NCHW `ConvTranspose` (no padding,
+/// dilation, adjustment or groups: each output pixel gets exactly one tap) with
+/// [`DeconvScatter2x2`]. tract's own eval zero-fills the output, then writes `gemm + bias` into
+/// each pixel; the replacement writes the same sums into an uninitialized tensor.
+fn swap_in_deconv_scatter(model: &mut TypedModel) -> Result<usize> {
+    let mut swaps = 0;
+    for id in model.eval_order()? {
+        let node = &model.nodes[id];
+        if node.op.name() != "DeconvSum" || node.inputs.len() != 2 {
+            continue;
+        }
+        // DeconvSum is private to tract-core: its Debug output is the way to read its geometry.
+        let debug = format!("{:?}", node.op);
+        let expected = [
+            "data_format: NCHW,",
+            "kernel_shape: [2, 2],",
+            "strides: Some([2, 2]),",
+            "adjustments: [0, 0],",
+            "group: 1 }",
+        ];
+        let no_dilation = debug.contains("dilations: Some([1, 1]),") || debug.contains("dilations: None,");
+        let no_padding = debug.contains("padding: Explicit([0, 0], [0, 0]),") || debug.contains("padding: Valid,");
+        if !no_padding || !no_dilation || !expected.iter().all(|e| debug.contains(e)) {
+            continue;
+        }
+        let (gemm, bias) = (model.outlet_fact(node.inputs[0])?, model.outlet_fact(node.inputs[1])?);
+        let out = &node.outputs[0].fact;
+        let (Some(g), Some(b), Some(o)) = (gemm.shape.as_concrete(), bias.shape.as_concrete(), out.shape.as_concrete()) else {
+            continue;
+        };
+        let f32s = gemm.datum_type == f32::datum_type() && bias.datum_type == f32::datum_type() && out.datum_type == f32::datum_type();
+        if !f32s || o.len() != 4 || g.len() != 3 || b.len() != 4 || o[2] % 2 != 0 || o[3] % 2 != 0 {
+            continue;
+        }
+        let (n, c, ih, iw) = (o[0], o[1], o[2] / 2, o[3] / 2);
+        let bias_ok = b[0] == 1 && b[2] == 1 && b[3] == 1 && (b[1] == 1 || b[1] == c);
+        if g != [n, c * 4, ih * iw] || !bias_ok {
+            continue;
+        }
+        let op = DeconvScatter2x2 { output: o.to_vec(), bias_per_channel: b[1] == c && c != 1 };
+        let mut patch = TypedModelPatch::default();
+        let taps = patch.taps(model, &node.inputs)?;
+        let wire = patch.wire_node(&node.name, op, &taps)?;
+        patch.shunt_outside(model, id.into(), wire[0])?;
+        patch.apply(model)?;
+        swaps += 1;
+    }
+    Ok(swaps)
+}
+
+/// tract's non-overlapping `DeconvSum` for a 2x2 kernel at stride 2 in NCHW: the gemm is
+/// `N, C * 4, H * W` with taps in `ky * 2 + kx` order, and output pixel `(2y + ky, 2x + kx)` of
+/// channel `c` is `gemm[n][c * 4 + ky * 2 + kx][y * W + x] + bias[c]`, one addition per pixel.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct DeconvScatter2x2 {
+    output: Vec<usize>,
+    bias_per_channel: bool,
+}
+
+impl Op for DeconvScatter2x2 {
+    fn name(&self) -> StaticName {
+        "DeconvScatter2x2".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for DeconvScatter2x2 {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (n, c, oh, ow) = (self.output[0], self.output[1], self.output[2], self.output[3]);
+        let (ih, iw) = (oh / 2, ow / 2);
+        let plane = ih * iw;
+        let contiguous = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape()) && t.len() == t.shape().iter().product::<usize>();
+        let gemm_owned;
+        let gemm: &Tensor = if contiguous(&inputs[0]) {
+            &inputs[0]
+        } else {
+            gemm_owned = inputs[0].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &gemm_owned
+        };
+        let gv = gemm.try_as_plain_ram()?;
+        let bv = inputs[1].try_as_plain_ram()?;
+        let (g, b) = (gv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        ensure!(g.len() == n * c * 4 * plane, "DeconvScatter2x2 gemm size changed");
+        ensure!(b.len() == if self.bias_per_channel { c } else { 1 }, "DeconvScatter2x2 bias size changed");
+        // SAFETY: f32 has no invalid bit patterns, and every output is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?;
+            let avx = has_avx();
+            for (nc, (g, o)) in g.chunks_exact(4 * plane).zip(o.chunks_exact_mut(oh * ow)).enumerate() {
+                let bias = if self.bias_per_channel { b[nc % c] } else { b[0] };
+                for (oy, row) in o.chunks_exact_mut(ow).enumerate() {
+                    let (iy, ky) = (oy / 2, oy % 2);
+                    let even = &g[2 * ky * plane + iy * iw..][..iw];
+                    let odd = &g[(2 * ky + 1) * plane + iy * iw..][..iw];
+                    let mut done = 0;
+                    #[cfg(target_arch = "x86_64")]
+                    if avx {
+                        // SAFETY: AVX checked; reads even/odd[..iw] and writes row[..2 * iw].
+                        done = unsafe { scatter_pairs_avx(even.as_ptr(), odd.as_ptr(), bias, row.as_mut_ptr(), iw) };
+                    }
+                    let _ = avx;
+                    for ((pair, &e), &d) in row[2 * done..].chunks_exact_mut(2).zip(&even[done..]).zip(&odd[done..]) {
+                        pair[0] = e + bias;
+                        pair[1] = d + bias;
+                    }
+                }
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+/// `row[2x] = even[x] + bias`, `row[2x + 1] = odd[x] + bias` for the first `8 * (n / 8)` values
+/// of `x`, eight at a time; returns how many it did.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn scatter_pairs_avx(even: *const f32, odd: *const f32, bias: f32, row: *mut f32, n: usize) -> usize {
+    use std::arch::x86_64::*;
+    let b = _mm256_set1_ps(bias);
+    let mut x = 0;
+    while x + 8 <= n {
+        let e = _mm256_add_ps(_mm256_loadu_ps(even.add(x)), b);
+        let o = _mm256_add_ps(_mm256_loadu_ps(odd.add(x)), b);
+        let lo = _mm256_unpacklo_ps(e, o);
+        let hi = _mm256_unpackhi_ps(e, o);
+        _mm256_storeu_ps(row.add(2 * x), _mm256_permute2f128_ps::<0x20>(lo, hi));
+        _mm256_storeu_ps(row.add(2 * x + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+        x += 8;
+    }
+    x
+}
+
+impl TypedOp for DeconvScatter2x2 {
+    as_op!();
+
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(inputs[0].datum_type.fact(&self.output)))
+    }
+}
+
 /// The core `Resize` equivalent to an ONNX Resize node, when it is a plain linear one.
 fn linear_resize(node: &pb::NodeProto) -> Option<Resize> {
     let attr = |name: &str| node.attribute.iter().find(|a| a.name == name);
@@ -1636,6 +1782,63 @@ mod tests {
         let out = downscale_planar(&frame, 2, 1);
         let expected = [0.4, 0.2, 0.0, 0.0, 0.0, 0.0];
         assert!(out.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{out:?}");
+    }
+
+    /// DeconvScatter2x2 gives tract's DeconvSum result to the bit, through a whole stride-2 2x2
+    /// ConvTranspose, for one and several output channels, odd widths, and biases and inputs
+    /// that include negative zeros; the shipped model swaps its one final upsample.
+    #[test]
+    fn deconv_scatter_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::cnn::{Deconv, KernelFormat, PaddingSpec, PoolSpec};
+        use tract_onnx::tract_core::ops::nn::DataFormat;
+        for &(i, o, h, w, ref bias) in &[
+            (16usize, 1usize, 9usize, 16usize, vec![0.2734375f32]),
+            (16, 1, 7, 13, vec![-0.0]),
+            (4, 1, 3, 24, vec![0.0]),
+            (3, 2, 5, 13, vec![0.5, -0.0]),
+            (5, 3, 4, 8, vec![-1.25, 0.0, 3.5]),
+            (2, 2, 6, 31, vec![-0.0, -0.0]),
+        ] {
+            let mut seed = 0x2545f491u32;
+            let mut next = |k: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                if k % 7 == 0 { -0.0 } else { (seed as f32 / u32::MAX as f32 - 0.5) * 5.0 }
+            };
+            let x: Vec<f32> = (0..i * h * w).map(&mut next).collect();
+            let k: Vec<f32> = (1..=o * i * 4).map(&mut next).collect();
+            let pool_spec = PoolSpec::new(DataFormat::NCHW, tvec![2, 2], PaddingSpec::Valid, None, Some(tvec![2, 2]), i, o);
+            let mut model = TypedModel::default();
+            let src = model.add_source("x", f32::fact([1, i, h, w])).unwrap();
+            let kernel = model.add_const("kernel", Tensor::from_shape(&[o, i, 2, 2], &k).unwrap()).unwrap();
+            let b = model.add_const("bias", tensor1(bias)).unwrap();
+            let out = model.wire_node("deconv", Deconv::new(pool_spec, KernelFormat::OIHW, tvec![0, 0], 1), &[src, kernel, b]).unwrap();
+            model.select_output_outlets(&out).unwrap();
+            let model = model.into_optimized().unwrap();
+            let mut swapped = model.clone();
+            assert_eq!(swap_in_deconv_scatter(&mut swapped).unwrap(), 1, "{i} {o} {h} {w}");
+            assert!(swapped.nodes.iter().all(|n| n.op.name() != "DeconvSum"));
+            let input = tract_ndarray::Array4::from_shape_vec((1, i, h, w), x).unwrap().into_tensor();
+            let run = |m: TypedModel| m.into_runnable().unwrap().run(tvec!(input.clone().into())).unwrap();
+            let (expected, got) = (run(model), run(swapped));
+            let bits = |t: &Tensor| {
+                t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            assert_eq!(got[0].shape(), expected[0].shape());
+            assert_eq!(bits(&got[0]), bits(&expected[0]), "{i} {o} {h} {w}");
+        }
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        assert_eq!(swap_in_deconv_scatter(&mut model).unwrap(), 1);
     }
 
     /// FastResize gives tract's own Resize result to the bit, for the decoder's 2x upsamples and
