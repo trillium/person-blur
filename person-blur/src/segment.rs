@@ -7,6 +7,8 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use tract_onnx::pb;
 use tract_onnx::prelude::*;
+use tract_onnx::tract_core::internal::*;
+use tract_onnx::tract_core::ops::nn::resize::{CoordTransformer, Interpolator, Nearest, Resize};
 
 use crate::frame::Frame;
 use crate::mask::Mask;
@@ -95,11 +97,12 @@ impl SelfieSegmenter {
         if !self.plans.contains_key(&(width, height)) {
             let mut proto = self.proto.clone();
             retarget_decoder(&mut proto, self.native, (width, height))?;
-            let plan = onnx_loader()
+            let mut model = onnx_loader()
                 .model_for_proto_model(&proto)?
                 .with_input_fact(0, f32::fact([1, 3, height, width]).into())?
-                .into_optimized()?
-                .into_runnable()?;
+                .into_optimized()?;
+            swap_in_fast_resize(&proto, &mut model)?;
+            let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
         Ok(&self.plans[&(width, height)])
@@ -213,6 +216,186 @@ fn retarget_decoder(proto: &mut pb::ModelProto, native: (usize, usize), size: (u
     Ok(())
 }
 
+/// Replaces each ONNX `Resize` left in an optimized model with [`FastResize`], which does the
+/// same sums in the same order (so the same bits) without tract's per-element overhead. Only
+/// the attributes this model uses are taken (linear, no antialias, no exclude_outside, a
+/// coordinate mode tract shares between its ONNX and core ops); any other Resize stays as is.
+fn swap_in_fast_resize(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
+    let graph = proto.graph.as_ref().context("model has no graph")?;
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        if model.nodes[id].op.name() != "Resize" {
+            continue;
+        }
+        let Some(onnx) = graph.node.iter().find(|n| n.op_type == "Resize" && n.name == model.nodes[id].name) else {
+            continue;
+        };
+        let Some(op) = linear_resize(onnx) else { continue };
+        let input = model.outlet_fact(model.nodes[id].inputs[0])?;
+        let output = &model.nodes[id].outputs[0].fact;
+        let (Some(i), Some(o)) = (input.shape.as_concrete(), output.shape.as_concrete()) else { continue };
+        // tract drops the batch axis of 1, so the decoder's tensors arrive as CHW.
+        let r = i.len();
+        if input.datum_type != f32::datum_type() || r < 2 || o.len() != r || i[..r - 2] != o[..r - 2] {
+            continue;
+        }
+        let fast = FastResize::new(&op, i, (o[r - 2], o[r - 1]))?;
+        model.nodes[id].op = Box::new(fast);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// The core `Resize` equivalent to an ONNX Resize node, when it is a plain linear one.
+fn linear_resize(node: &pb::NodeProto) -> Option<Resize> {
+    let attr = |name: &str| node.attribute.iter().find(|a| a.name == name);
+    let text = |name: &str| attr(name).map(|a| String::from_utf8_lossy(&a.s).into_owned());
+    let int = |name: &str| attr(name).map_or(0, |a| a.i);
+    if text("mode").as_deref() != Some("linear") || int("antialias") != 0 || int("exclude_outside") != 0 {
+        return None;
+    }
+    let coord = text("coordinate_transformation_mode").unwrap_or_else(|| "half_pixel".into());
+    if coord == "tf_crop_and_resize" {
+        return None;
+    }
+    Some(Resize {
+        coord_transformer: CoordTransformer::parse(&coord).ok()?,
+        interpolator: Interpolator::Linear,
+        nearest: Nearest::Floor,
+        optional_scales_input: None,
+        optional_sizes_input: Some(1),
+    })
+}
+
+/// The non-zero taps of one resampled axis, in tract's order: output `x` reads
+/// `index[start[x]..start[x + 1]]`, weights kept as bits so the op can derive `Eq`.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct Taps {
+    start: Vec<usize>,
+    index: Vec<usize>,
+    weight_bits: Vec<u32>,
+}
+
+impl Taps {
+    /// The plan tract's own eval makes for this axis, or `None` when tract skips the axis.
+    fn plan(op: &Resize, len_in: usize, len_out: usize) -> Result<Option<Taps>> {
+        let scale = len_out as f32 / len_in as f32;
+        if len_in == len_out && scale == 1.0 {
+            return Ok(None);
+        }
+        let plan = op.plan_axis(scale, len_in, len_out);
+        ensure!(!plan.extrapolated.contains(&true), "Resize plan reads outside its input");
+        let mut taps = Taps { start: vec![0], index: Vec::new(), weight_bits: Vec::new() };
+        for x in 0..len_out {
+            for k in 0..plan.window {
+                let w = plan.weights[x * plan.window + k];
+                if w != 0.0 {
+                    taps.index.push(plan.indices[x * plan.window + k]);
+                    taps.weight_bits.push(w.to_bits());
+                }
+            }
+            taps.start.push(taps.index.len());
+        }
+        Ok(Some(taps))
+    }
+
+    fn of(&self, x: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
+        let range = self.start[x]..self.start[x + 1];
+        self.index[range.clone()].iter().copied().zip(self.weight_bits[range].iter().map(|b| f32::from_bits(*b)))
+    }
+}
+
+/// tract's `Resize` on the last two axes of an f32 tensor (H and W of NCHW or CHW), with the plan
+/// worked out once; the leading axes keep their length.
+/// tract resamples H into a full intermediate tensor, then W, each output starting at 0.0 and
+/// adding `w * s` per non-zero tap in tap order; this does the same sums one H-resampled row at a
+/// time, so the result is the same to the bit, without the input copy and zeroed buffers.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastResize {
+    input: Vec<usize>,
+    output: (usize, usize),
+    h: Option<Taps>,
+    w: Option<Taps>,
+}
+
+impl FastResize {
+    fn new(op: &Resize, input: &[usize], output: (usize, usize)) -> Result<FastResize> {
+        ensure!(input.len() >= 2, "FastResize needs at least two axes");
+        let h = Taps::plan(op, input[input.len() - 2], output.0)?;
+        let w = Taps::plan(op, input[input.len() - 1], output.1)?;
+        Ok(FastResize { input: input.to_vec(), output, h, w })
+    }
+
+    fn output_shape(&self) -> TVec<usize> {
+        let mut shape: TVec<usize> = self.input[..self.input.len() - 2].into();
+        shape.extend([self.output.0, self.output.1]);
+        shape
+    }
+}
+
+impl Op for FastResize {
+    fn name(&self) -> StaticName {
+        "FastResize".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastResize {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let r = self.input.len();
+        let (h_in, w_in) = (self.input[r - 2], self.input[r - 1]);
+        let (h_out, w_out) = self.output;
+        ensure!(inputs[0].shape() == &self.input[..], "FastResize input shape changed");
+        let view = inputs[0].try_as_plain_ram()?;
+        let src = view.as_slice::<f32>()?;
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output_shape())? };
+        let mut out_view = out.try_as_plain_ram_mut()?;
+        let dst = out_view.as_slice_mut::<f32>()?;
+        let mut row = vec![0f32; w_in];
+        for (plane, out_plane) in src.chunks_exact(h_in * w_in).zip(dst.chunks_exact_mut(h_out * w_out)) {
+            for (y, out_row) in out_plane.chunks_exact_mut(w_out).enumerate() {
+                let line: &[f32] = match &self.h {
+                    None => &plane[y * w_in..][..w_in],
+                    Some(taps) => {
+                        row.fill(0.0);
+                        for (i, w) in taps.of(y) {
+                            for (d, s) in row.iter_mut().zip(&plane[i * w_in..][..w_in]) {
+                                *d += w * s;
+                            }
+                        }
+                        &row
+                    }
+                };
+                match &self.w {
+                    None => out_row.copy_from_slice(line),
+                    Some(taps) => {
+                        for (x, d) in out_row.iter_mut().enumerate() {
+                            let mut acc = 0.0f32;
+                            for (i, w) in taps.of(x) {
+                                acc += w * line[i];
+                            }
+                            *d = acc;
+                        }
+                    }
+                }
+            }
+        }
+        drop(out_view);
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastResize {
+    as_op!();
+
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(inputs[0].datum_type.fact(self.output_shape())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,5 +421,54 @@ mod tests {
         let out = downscale_planar(&frame, 2, 1);
         let expected = [0.4, 0.2, 0.0, 0.0, 0.0, 0.0];
         assert!(out.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-6), "{out:?}");
+    }
+
+    /// FastResize gives tract's own Resize result to the bit, for the decoder's 2x upsamples and
+    /// for odd sizes, on values of both signs that include negative zeros.
+    #[test]
+    fn fast_resize_matches_tract_to_the_bit() {
+        let op = linear_resize(&pb::NodeProto {
+            attribute: vec![pb::AttributeProto { name: "mode".into(), s: b"linear".to_vec(), ..Default::default() }],
+            ..Default::default()
+        })
+        .unwrap();
+        for &(c, hi, wi, ho, wo) in &[(5, 9, 16, 18, 32), (3, 18, 32, 36, 64), (2, 5, 9, 9, 17), (2, 4, 7, 4, 13), (1, 6, 8, 11, 8)] {
+            let mut seed = 0x9e3779b9u32;
+            let values: Vec<f32> = (0..c * hi * wi)
+                .map(|k| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    if k % 11 == 0 { -0.0 } else { (seed as f32 / u32::MAX as f32 - 0.5) * 7.0 }
+                })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, c, hi, wi), values).unwrap().into_tensor();
+            let sizes = tract_ndarray::arr1(&[1i64, c as i64, ho as i64, wo as i64]).into_tensor();
+            let expected = op.eval(&EvalContext::out_of_plan(), tvec!(input.clone().into(), sizes.into())).unwrap();
+            let fast = FastResize::new(&op, &[1, c, hi, wi], (ho, wo)).unwrap();
+            let got = fast.eval(&EvalContext::out_of_plan(), tvec!(input.into())).unwrap();
+            let bits = |t: &Tensor| {
+                t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            };
+            assert_eq!(got[0].shape(), expected[0].shape());
+            assert_eq!(bits(&got[0]), bits(&expected[0]), "{c}x{hi}x{wi} to {ho}x{wo}");
+        }
+    }
+
+    /// Every decoder Resize of the shipped model is swapped for FastResize at the bench's size.
+    #[test]
+    fn shipped_model_runs_fast_resize() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        assert_eq!(swap_in_fast_resize(&sized, &mut model).unwrap(), 3);
+        assert!(model.nodes.iter().all(|n| n.op.name() != "Resize"));
     }
 }
