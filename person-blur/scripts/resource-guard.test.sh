@@ -37,13 +37,14 @@ check "a slow command on a busy machine runs to its end" 0 $?
 
 # person-blur-26: a command that ended while the guard was reading its processes made the guard exit 1
 # with no message, which the loop took for a broken change; a busy machine stretches that gap. Here
-# ps itself lets the command end, right after listing it.
+# the command ends after the guard saw it running and before it lists the processes.
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 (
   set -euo pipefail
-  ps() { local rc=0; command ps "$@" || rc=$?; touch "$work/listed"; sleep 0.5; return "$rc"; }
-  guarded_run ends bash -c "until [ -e '$work/listed' ]; do sleep 0.05; done"
+  eval "real$(declare -f _processes)"
+  _processes() { touch "$work/looking"; sleep 0.5; real_processes; }
+  guarded_run ends bash -c "until [ -e '$work/looking' ]; do sleep 0.05; done"
 )
 check "a command that ends while the guard looks keeps its status" 0 $?
 
