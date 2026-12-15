@@ -479,6 +479,12 @@ fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Res
             continue;
         }
         let (c, ih, iw) = (i[r - 3], i[r - 2], i[r - 1]);
+        // FastDepthWise reads channel-first data and a [C, 1, taps] kernel. Take the layout from
+        // what tract reports rather than from the shapes alone: a channel-last (HWC) node whose
+        // H happened to equal its channel count would otherwise pass the size checks below.
+        if !depthwise_is_channel_first(&model.nodes[id].op.info()?) || kernel.shape.as_concrete() != Some(&[c, 1, (k[0] * k[1]) as usize][..]) {
+            continue;
+        }
         let (kh, kw, sh, sw) = (k[0] as usize, k[1] as usize, strides[0] as usize, strides[1] as usize);
         let (pt, pl, pb, pr) = (pads[0] as usize, pads[1] as usize, pads[2] as usize, pads[3] as usize);
         if ih + pt + pb < kh || iw + pl + pr < kw || kh * kw > MAX_DW_TAPS {
@@ -506,6 +512,16 @@ fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Res
 }
 
 const MAX_DW_TAPS: usize = 64;
+
+/// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-first (CHW or
+/// NCHW) input and output.
+fn depthwise_is_channel_first(info: &[String]) -> bool {
+    let [geometry] = info else { return false };
+    let first = |key: &str| {
+        geometry.split(key).nth(1).is_some_and(|rest| rest.starts_with("CHW ") || rest.starts_with("NCHW "))
+    };
+    first("input_shape: ") && first("output_shape: ")
+}
 
 /// A depthwise convolution doing tract's sums: each output starts at the channel's bias and adds
 /// `k * x` for every kernel tap that lands inside the input (taps in the padding are skipped),
@@ -1517,6 +1533,17 @@ mod tests {
             assert_eq!(got[0].shape(), expected[0].shape());
             assert_eq!(bits(&got[0]), bits(&expected[0]), "HWC {hi}x{wi}x{c} to {ho}x{wo}");
         }
+    }
+
+    /// The depthwise layout check reads tract's own description of each conv.
+    #[test]
+    fn depthwise_layout_is_read_from_tract() {
+        let geometry = |i: &str, o: &str| vec![format!("Concrete(ConcretePoolGeometry {{ input_shape: {i} (strides: 1), patch: input: 2,2, output_shape: {o} (strides: 1) }})")];
+        assert!(depthwise_is_channel_first(&geometry("CHW 16,72,128", "CHW 16,36,64")));
+        assert!(depthwise_is_channel_first(&geometry("NCHW 1,16,72,128", "NCHW 1,16,72,128")));
+        assert!(!depthwise_is_channel_first(&geometry("HWC 72,128,16", "HWC 36,64,16")));
+        assert!(!depthwise_is_channel_first(&geometry("NHWC 1,72,128,16", "NHWC 1,36,64,16")));
+        assert!(!depthwise_is_channel_first(&[]));
     }
 
     /// Every decoder Resize of the shipped model is swapped for FastResize at the bench's size.
