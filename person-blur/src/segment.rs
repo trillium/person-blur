@@ -299,6 +299,24 @@ impl Taps {
         Ok(Some(taps))
     }
 
+    /// `(index, weight)` of both taps of every output, when each output has exactly two (as
+    /// linear upsampling has): the eval loops then read them without the per-output range.
+    fn pairs(&self) -> Option<impl Iterator<Item = ((usize, f32), (usize, f32))> + '_> {
+        (self.index.len() == 2 * (self.start.len() - 1)).then(|| {
+            let w = |b: &u32| f32::from_bits(*b);
+            self.index
+                .chunks_exact(2)
+                .zip(self.weight_bits.chunks_exact(2))
+                .map(move |(i, b)| ((i[0], w(&b[0])), (i[1], w(&b[1]))))
+        })
+    }
+
+    /// Both taps of output `x`, for taps where [`Taps::pairs`] is `Some`.
+    fn pair(&self, x: usize) -> ((usize, f32), (usize, f32)) {
+        let w = |k: usize| f32::from_bits(self.weight_bits[k]);
+        ((self.index[2 * x], w(2 * x)), (self.index[2 * x + 1], w(2 * x + 1)))
+    }
+
     fn of(&self, x: usize) -> impl Iterator<Item = (usize, f32)> + '_ {
         let range = self.start[x]..self.start[x + 1];
         self.index[range.clone()].iter().copied().zip(self.weight_bits[range].iter().map(|b| f32::from_bits(*b)))
@@ -360,10 +378,21 @@ impl EvalOp for FastResize {
                 let line: &[f32] = match &self.h {
                     None => &plane[y * w_in..][..w_in],
                     Some(taps) => {
-                        row.fill(0.0);
-                        for (i, w) in taps.of(y) {
-                            for (d, s) in row.iter_mut().zip(&plane[i * w_in..][..w_in]) {
-                                *d += w * s;
+                        match taps.pairs().is_some().then(|| taps.pair(y)) {
+                            // The same two additions as the loop below, in one pass.
+                            Some(((i0, w0), (i1, w1))) => {
+                                let (a, b) = (&plane[i0 * w_in..][..w_in], &plane[i1 * w_in..][..w_in]);
+                                for ((d, a), b) in row.iter_mut().zip(a).zip(b) {
+                                    *d = (0.0 + w0 * a) + w1 * b;
+                                }
+                            }
+                            None => {
+                                row.fill(0.0);
+                                for (i, w) in taps.of(y) {
+                                    for (d, s) in row.iter_mut().zip(&plane[i * w_in..][..w_in]) {
+                                        *d += w * s;
+                                    }
+                                }
                             }
                         }
                         &row
@@ -371,6 +400,11 @@ impl EvalOp for FastResize {
                 };
                 match &self.w {
                     None => out_row.copy_from_slice(line),
+                    Some(taps) if taps.pairs().is_some() => {
+                        for (d, ((i0, w0), (i1, w1))) in out_row.iter_mut().zip(taps.pairs().unwrap()) {
+                            *d = (0.0 + w0 * line[i0]) + w1 * line[i1];
+                        }
+                    }
                     Some(taps) => {
                         for (x, d) in out_row.iter_mut().enumerate() {
                             let mut acc = 0.0f32;
