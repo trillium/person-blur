@@ -274,6 +274,9 @@ struct Taps {
     start: Vec<usize>,
     index: Vec<usize>,
     weight_bits: Vec<u32>,
+    /// For an exact 2x upsample whose outputs `2k + 1` and `2k + 2` read inputs `k` and `k + 1`
+    /// with the same weights for every `k`: those weights (odd pair, then even pair), as bits.
+    doubling: Option<[u32; 4]>,
 }
 
 impl Taps {
@@ -285,7 +288,7 @@ impl Taps {
         }
         let plan = op.plan_axis(scale, len_in, len_out);
         ensure!(!plan.extrapolated.contains(&true), "Resize plan reads outside its input");
-        let mut taps = Taps { start: vec![0], index: Vec::new(), weight_bits: Vec::new() };
+        let mut taps = Taps { start: vec![0], index: Vec::new(), weight_bits: Vec::new(), doubling: None };
         for x in 0..len_out {
             for k in 0..plan.window {
                 let w = plan.weights[x * plan.window + k];
@@ -296,6 +299,7 @@ impl Taps {
             }
             taps.start.push(taps.index.len());
         }
+        taps.doubling = taps.doubling(len_in, len_out);
         Ok(Some(taps))
     }
 
@@ -309,6 +313,19 @@ impl Taps {
                 .zip(self.weight_bits.chunks_exact(2))
                 .map(move |(i, b)| ((i[0], w(&b[0])), (i[1], w(&b[1]))))
         })
+    }
+
+    fn doubling(&self, len_in: usize, len_out: usize) -> Option<[u32; 4]> {
+        if len_out != 2 * len_in || len_in < 2 || self.pairs().is_none() {
+            return None;
+        }
+        let bits = |x: usize| [self.weight_bits[2 * x], self.weight_bits[2 * x + 1]];
+        let (odd, even) = (bits(1), bits(2));
+        let fits = (0..len_in - 1).all(|k| {
+            let at = |x: usize, w: [u32; 2]| self.index[2 * x..2 * x + 2] == [k, k + 1] && bits(x) == w;
+            at(2 * k + 1, odd) && at(2 * k + 2, even)
+        });
+        fits.then_some([odd[0], odd[1], even[0], even[1]])
     }
 
     /// Both taps of output `x`, for taps where [`Taps::pairs`] is `Some`.
@@ -400,6 +417,20 @@ impl EvalOp for FastResize {
                 };
                 match &self.w {
                     None => out_row.copy_from_slice(line),
+                    Some(taps) if taps.doubling.is_some() => {
+                        // Exact 2x: outputs 1..2n-1 come in pairs, both reading inputs k and k+1
+                        // with fixed weights, so the loop runs over neighbouring input pairs.
+                        let [o0, o1, e0, e1] = taps.doubling.unwrap().map(f32::from_bits);
+                        let last = w_out - 1;
+                        for x in [0, last] {
+                            let ((i0, w0), (i1, w1)) = taps.pair(x);
+                            out_row[x] = (0.0 + w0 * line[i0]) + w1 * line[i1];
+                        }
+                        for (o, t) in out_row[1..last].chunks_exact_mut(2).zip(line.windows(2)) {
+                            o[0] = (0.0 + o0 * t[0]) + o1 * t[1];
+                            o[1] = (0.0 + e0 * t[0]) + e1 * t[1];
+                        }
+                    }
                     Some(taps) if taps.pairs().is_some() => {
                         for (d, ((i0, w0), (i1, w1))) in out_row.iter_mut().zip(taps.pairs().unwrap()) {
                             *d = (0.0 + w0 * line[i0]) + w1 * line[i1];
@@ -504,5 +535,10 @@ mod tests {
             .unwrap();
         assert_eq!(swap_in_fast_resize(&sized, &mut model).unwrap(), 3);
         assert!(model.nodes.iter().all(|n| n.op.name() != "Resize"));
+        for n in &model.nodes {
+            if let Some(fast) = n.op_as::<FastResize>() {
+                assert!(fast.h.as_ref().unwrap().doubling.is_some() && fast.w.as_ref().unwrap().doubling.is_some());
+            }
+        }
     }
 }
