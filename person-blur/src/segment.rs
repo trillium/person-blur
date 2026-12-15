@@ -1592,6 +1592,8 @@ mod tests {
         }
     }
 
+    // is_x86_feature_detected! does not exist on other targets, and the swap it tests is x86-only.
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fast_spatial_matches_tract_to_the_bit() {
         let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
