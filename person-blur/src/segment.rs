@@ -1336,10 +1336,38 @@ fn swap_in_fast_pointwise(model: &mut TypedModel) -> Result<usize> {
         if !ok {
             continue;
         }
+        // A HardSwish that alone reads the result runs in the same pass, where tract runs its
+        // generic f32 kernel (hosts without AVX-512).
+        #[cfg(target_arch = "x86_64")]
+        let generic_hardswish = !std::arch::is_x86_feature_detected!("avx512f");
+        #[cfg(not(target_arch = "x86_64"))]
+        let generic_hardswish = false;
+        let mut hardswish = None;
+        if generic_hardswish && node.outputs[0].successors.len() == 1 && !model.outputs.contains(&OutletId::new(id, 0)) {
+            let next = &model.nodes[node.outputs[0].successors[0].node];
+            let out = &next.outputs;
+            if next.op.name() == "HardSwish"
+                && next.inputs.len() == 1
+                && out.len() == 1
+                && out[0].fact.datum_type == f32_dt
+                && out[0].fact.shape.as_concrete() == Some(c_shape)
+            {
+                hardswish = Some(next.id);
+                epi.push(PwEpi::HardSwish);
+            }
+        }
         let act = *act;
         let fast = FastPointwise { output: c_shape.to_vec(), act, k, m, n, weights, epi };
         model.nodes[id].op = Box::new(fast);
         model.add_edge(src, InletId::new(id, act))?;
+        if let Some(hs) = hardswish {
+            for inlet in model.nodes[hs].outputs[0].successors.clone() {
+                model.add_edge(OutletId::new(id, 0), inlet)?;
+            }
+            for o in model.outputs.iter_mut().filter(|o| **o == OutletId::new(hs, 0)) {
+                *o = OutletId::new(id, 0);
+            }
+        }
         swapped += 1;
     }
     if swapped > 0 {
@@ -1360,6 +1388,17 @@ enum PwEpi {
     Min(u32),
     /// `acc + c[m, n]`, `c` the op's input `slot`, read at `m_axis` and `n_axis`.
     AddUnicast { slot: usize, m_axis: usize, n_axis: usize },
+    /// tract's generic f32 HardSwish node that followed the matmul:
+    /// `acc * (acc + 3).clamp(0, 6) * (1 / 6)`, multiplied left to right.
+    HardSwish,
+}
+
+const HARDSWISH_INV6: f32 = 1.0 / 6.0;
+
+#[inline(always)]
+fn hardswish_like(x: f32) -> f32 {
+    let relu6 = (x + 3.0).clamp(0.0, 6.0);
+    x * relu6 * HARDSWISH_INV6
 }
 
 /// A 1x1 convolution as tract's matmul computes it (see [`POINTWISE_KERNELS`]), reading the
@@ -1408,6 +1447,7 @@ impl FastPointwise {
                     u += 1;
                     acc + uni[u - 1][j * self.m + i]
                 }
+                PwEpi::HardSwish => hardswish_like(acc),
             };
         }
         acc
@@ -1483,6 +1523,16 @@ impl FastPointwise {
                         u += 1;
                         for (v, a) in acc.iter_mut().enumerate() {
                             *a = _mm256_add_ps(*a, _mm256_loadu_ps(c.add(8 * v)));
+                        }
+                    }
+                    PwEpi::HardSwish => {
+                        // f32::clamp(0, 6) keeps NaN and -0.0: max(0, t) and min(6, t) in
+                        // vmaxps/vminps operand order return t on NaN and on equal zeros.
+                        let (three, zero, six, inv6) =
+                            (_mm256_set1_ps(3.0), _mm256_setzero_ps(), _mm256_set1_ps(6.0), _mm256_set1_ps(HARDSWISH_INV6));
+                        for a in acc.iter_mut() {
+                            let relu6 = _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(*a, three)));
+                            *a = _mm256_mul_ps(_mm256_mul_ps(*a, relu6), inv6);
                         }
                     }
                 }
@@ -2090,7 +2140,18 @@ mod tests {
             .filter(|n| n.op_as::<OptMatMul>().is_some_and(|op| op.mmm.len() == 1 && POINTWISE_KERNELS.contains(&op.mmm[0].name())))
             .map(|n| n.name.clone())
             .collect();
-        let outlets: Vec<OutletId> = model.nodes.iter().filter(|n| names.contains(&n.name)).map(|n| OutletId::new(n.id, 0)).collect();
+        // A matmul whose only reader is a HardSwish is checked through that HardSwish, which
+        // FastPointwise takes in on hosts without AVX-512.
+        let outlets: Vec<OutletId> = model
+            .nodes
+            .iter()
+            .filter(|n| names.contains(&n.name))
+            .map(|n| match &n.outputs[0].successors[..] {
+                [s] if model.nodes[s.node].op.name() == "HardSwish" => OutletId::new(s.node, 0),
+                _ => OutletId::new(n.id, 0),
+            })
+            .collect();
+        let hardswish_after = outlets.iter().filter(|o| model.nodes[o.node].op.name() == "HardSwish").count();
         if !(std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")) {
             assert_eq!(swap_in_fast_pointwise(&mut model.clone()).unwrap(), 0);
             return;
@@ -2103,6 +2164,10 @@ mod tests {
         assert_eq!(swapped, outlets.len());
         let packs = |m: &TypedModel| m.nodes.iter().filter(|n| n.op.name() == "OptMatMulPack").count();
         assert_eq!(packs(&fast) + swapped, packs(&model), "every swapped matmul's pack is gone");
+        let hardswishes = |m: &TypedModel| m.nodes.iter().filter(|n| n.op.name() == "HardSwish").count();
+        let folded = if std::arch::is_x86_feature_detected!("avx512f") { 0 } else { hardswish_after };
+        eprintln!("hardswish folded: {folded}");
+        assert_eq!(hardswishes(&fast) + folded, hardswishes(&model));
         let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
         let mut seed = 0x2545f4914f6cdd1du64;
         let n = 3 * 144 * 256;
@@ -2132,5 +2197,36 @@ mod tests {
                 assert!(first.is_none(), "case {case}: pointwise {i} ({}) differs at {first:?}", names[i]);
             }
         }
+    }
+    /// FastPointwise's fused HardSwish (vector and scalar ends) against tract's HardSwish op on
+    /// values around its kinks and on specials: a 1-deep matmul by 1.0 passes each value through.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_pointwise_hardswish_matches_tract_to_the_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")) {
+            return;
+        }
+        let mut vals = vec![
+            f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0, 0.0, 3.0, -3.0, 6.0, -6.0, 3.0000002, -2.9999998, -3.0000002,
+            2.9999998, 1e-40, -1e-40, 1e30, -1e30, 0.5, -0.5, 1.0 / 3.0, -1.0 / 3.0,
+        ];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        while vals.len() < 8 * 13 + 5 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            vals.push((seed as i32) as f32 / 3.0e8);
+        }
+        let m = vals.len();
+        let op = FastPointwise { output: vec![1, m], act: 0, k: 1, m, n: 1, weights: vec![1.0f32.to_bits()], epi: vec![PwEpi::HardSwish] };
+        let x = tract_ndarray::Array2::from_shape_vec((1, m), vals.clone()).unwrap().into_tensor();
+        let got = op.eval(&EvalContext::out_of_plan(), tvec!(x.into_tvalue())).unwrap().remove(0);
+        // The accumulator is fma(x, 1, +0.0): x, with -0.0 turned to +0.0.
+        let acc: Vec<f32> = vals.iter().map(|v| v.mul_add(1.0, 0.0)).collect();
+        let acc = tract_ndarray::Array2::from_shape_vec((1, m), acc).unwrap().into_tensor();
+        let hs = tract_onnx::tract_core::ops::nn::hard_swish();
+        let expect = hs.eval(&EvalContext::out_of_plan(), tvec!(acc.into_tvalue())).unwrap().remove(0);
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&got), bits(&expect));
     }
 }
