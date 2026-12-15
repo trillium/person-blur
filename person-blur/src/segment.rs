@@ -120,6 +120,7 @@ impl SelfieSegmenter {
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
             swap_in_fast_hard_swish(&mut model)?;
+            swap_in_fast_mean(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -567,6 +568,164 @@ fn hard_swish_in_place(x: &mut [f32]) {
     for v in x {
         *v = hard_swish_scalar(*v);
     }
+}
+
+/// Swaps tract's f32 `Reduce<Mean>` over two or more trailing axes (not the first) for
+/// [`FastMean`]. tract sums those through ndarray's `sum_axis`, one `unrolled_fold` per row, on
+/// every host, so the swap needs no gate. Returns how many it swapped.
+fn swap_in_fast_mean(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::nn::{Reduce, Reducer};
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<Reduce>() else { continue };
+        if op.reducer != Reducer::Mean || model.nodes[id].inputs.len() != 1 {
+            continue;
+        }
+        let input = model.outlet_fact(model.nodes[id].inputs[0])?;
+        let out = &model.nodes[id].outputs[0].fact;
+        if input.datum_type != f32::datum_type() || out.datum_type != f32::datum_type() {
+            continue;
+        }
+        let Some(shape) = input.shape.as_concrete() else { continue };
+        let rank = shape.len();
+        let mut axes = op.axes.to_vec();
+        axes.sort_unstable();
+        axes.dedup();
+        if axes.len() != op.axes.len() || axes.len() < 2 || axes[0] == 0 || axes != (axes[0]..rank).collect::<Vec<_>>() {
+            continue;
+        }
+        let row: usize = shape[axes[0]..].iter().product();
+        let rows: usize = shape[..axes[0]].iter().product();
+        if row < 2 || rows == 0 {
+            continue;
+        }
+        let output: Vec<usize> = shape.iter().enumerate().map(|(i, &d)| if i >= axes[0] { 1 } else { d }).collect();
+        if out.shape.as_concrete() != Some(&output[..]) {
+            continue;
+        }
+        model.nodes[id].op = Box::new(FastMean { rows, row, output });
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// The mean of each row of `row` floats, as tract's `Reducer::Mean` computes it over trailing
+/// axes: ndarray's `unrolled_fold` sum (eight partial sums from 0.0, combined as
+/// `((0 + (p0 + p4)) + (p1 + p5)) + (p2 + p6)) + (p3 + p7)`, then the leftover floats in
+/// order), times `rows as f32 / (rows * row) as f32`. The eight partial sums are the eight
+/// lanes of one AVX register.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastMean {
+    rows: usize,
+    row: usize,
+    output: Vec<usize>,
+}
+
+/// ndarray's `numeric_util::unrolled_fold(xs, f32::zero, f32::add)`.
+fn unrolled_sum(mut xs: &[f32]) -> f32 {
+    let mut acc = 0.0f32;
+    let mut p = [0.0f32; 8];
+    while xs.len() >= 8 {
+        for k in 0..8 {
+            p[k] = p[k] + xs[k];
+        }
+        xs = &xs[8..];
+    }
+    acc = acc + (p[0] + p[4]);
+    acc = acc + (p[1] + p[5]);
+    acc = acc + (p[2] + p[6]);
+    acc = acc + (p[3] + p[7]);
+    for &x in xs {
+        acc = acc + x;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn unrolled_sum_avx(xs: &[f32]) -> f32 {
+    use std::arch::x86_64::*;
+    let (n, p) = (xs.len(), xs.as_ptr());
+    let mut acc = _mm256_setzero_ps();
+    let mut i = 0;
+    while i + 32 <= n {
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(p.add(i)));
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(p.add(i + 8)));
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(p.add(i + 16)));
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(p.add(i + 24)));
+        i += 32;
+    }
+    while i + 8 <= n {
+        acc = _mm256_add_ps(acc, _mm256_loadu_ps(p.add(i)));
+        i += 8;
+    }
+    let pairs = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps::<1>(acc));
+    let mut q = [0.0f32; 4];
+    _mm_storeu_ps(q.as_mut_ptr(), pairs);
+    let mut s = 0.0f32;
+    s = s + q[0];
+    s = s + q[1];
+    s = s + q[2];
+    s = s + q[3];
+    for &x in &xs[i..] {
+        s = s + x;
+    }
+    s
+}
+
+impl Op for FastMean {
+    fn name(&self) -> StaticName {
+        "FastMean".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastMean {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let input = &inputs[0];
+        let contiguous = input.strides() == &*Tensor::natural_strides(input.shape()) && input.len() == self.rows * self.row;
+        let input_owned;
+        let input: &Tensor = if contiguous {
+            input
+        } else {
+            input_owned = input.to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &input_owned
+        };
+        let xv = input.try_as_plain_ram()?;
+        let x = xv.as_slice::<f32>()?;
+        ensure!(x.len() == self.rows * self.row, "FastMean input size changed");
+        let norm = self.rows as f32 / x.len() as f32;
+        // SAFETY: f32 has no invalid bit patterns, and every output is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let avx = has_avx();
+            for (o, xs) in ov.as_slice_mut::<f32>()?.iter_mut().zip(x.chunks_exact(self.row)) {
+                #[cfg(target_arch = "x86_64")]
+                let sum = if avx {
+                    // SAFETY: AVX is present.
+                    unsafe { unrolled_sum_avx(xs) }
+                } else {
+                    unrolled_sum(xs)
+                };
+                #[cfg(not(target_arch = "x86_64"))]
+                let sum = unrolled_sum(xs);
+                *o = sum * norm;
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastMean {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
 }
 
 impl Op for FastHardSwish {
@@ -1797,6 +1956,83 @@ mod tests {
         let b = fast_plan.run(tvec!(input.into())).unwrap();
         for (i, (a, b)) in a.iter().zip(&b).enumerate() {
             assert!(bits(a) == bits(b), "hard swish {i} differs");
+        }
+    }
+    /// FastMean against tract's Reduce<Mean> to the bit: the shipped model's 10 means, and
+    /// odd shapes with signed zeros, large values and lengths off the 8- and 32-float steps.
+    #[test]
+    fn fast_mean_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::nn::{Reduce, Reducer};
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let cases: [(&[usize], &[usize]); 5] =
+            [(&[1, 5, 7, 9], &[2, 3]), (&[2, 3, 4, 5], &[1, 2, 3]), (&[1, 16, 9, 16], &[2, 3]), (&[1, 3, 1, 2], &[2, 3]), (&[1, 4, 33, 1], &[2, 3])];
+        for (shape, axes) in cases {
+            for case in 0..3 {
+                let n: usize = shape.iter().product();
+                let v: Vec<f32> = (0..n)
+                    .map(|i| {
+                        let r = next();
+                        match case {
+                            0 => (r % 1000) as f32 / 999.0,
+                            1 => if i % 5 == 0 { -0.0 } else { (r as i32) as f32 / 1.0e4 },
+                            _ => f32::from_bits((r as u32 & 0x807f_ffff) | 0x3000_0000 | ((r >> 40) as u32 & 0x0f80_0000)),
+                        }
+                    })
+                    .collect();
+                let input = tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), v).unwrap().into_tensor();
+                let tract_op = Reduce::new(axes.iter().copied().collect(), Reducer::Mean);
+                let mut model = TypedModel::default();
+                let src = model.add_source("x", f32::fact(shape)).unwrap();
+                let out = model.wire_node("mean", tract_op.clone(), &[src]).unwrap();
+                model.select_output_outlets(&out).unwrap();
+                let mut fast = model.clone();
+                assert_eq!(swap_in_fast_mean(&mut fast).unwrap(), 1, "{shape:?} {axes:?}");
+                let want = tract_op.eval(&EvalContext::out_of_plan(), tvec!(input.clone().into_tvalue())).unwrap().remove(0);
+                let got = fast.into_runnable().unwrap().run(tvec!(input.into())).unwrap().remove(0);
+                assert_eq!(got.shape(), want.shape());
+                assert_eq!(bits(&got), bits(&want), "{shape:?} {axes:?} case {case}");
+            }
+        }
+
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let outlets: Vec<OutletId> = model
+            .nodes
+            .iter()
+            .filter(|n| n.op_as::<Reduce>().is_some_and(|r| r.reducer == Reducer::Mean))
+            .map(|n| OutletId::new(n.id, 0))
+            .collect();
+        assert_eq!(outlets.len(), 10);
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        assert_eq!(swap_in_fast_mean(&mut fast).unwrap(), 10);
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        for case in 0..2 {
+            let v: Vec<f32> = (0..3 * 144 * 256)
+                .map(|_| if case == 0 { (next() % 1000) as f32 / 999.0 } else { (next() as i32) as f32 / 2.0e8 })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(a.shape(), b.shape());
+                assert!(bits(a) == bits(b), "case {case}, mean {i} differs");
+            }
         }
     }
     /// Every depthwise convolution of the shipped model, run by tract and by FastDepthWise on the
