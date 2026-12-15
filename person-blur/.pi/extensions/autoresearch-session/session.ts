@@ -40,6 +40,15 @@ export function experimentSetInput(input: Readonly<Record<string, unknown>>): Re
   return structuredClone(SESSION_SETUP) as Record<string, unknown>;
 }
 
+/**
+ * Seconds pi-autoresearch lets one experiment take, in place of its default of 600. It counts by the
+ * clock and records a longer experiment as a crash, so on a busy machine the default would reject a
+ * change for the load. The bench stops a change that loops or hangs by itself, by the work it did
+ * (scripts/resource-guard.sh); this, with the guard's 2 minute wait for memory before it, only has to
+ * end within the 30 minutes without output after which ultra-night stops the night.
+ */
+export const EXPERIMENT_TIMEOUT_S = 1500;
+
 /** Whether the session's current segment, as .auto/log.jsonl records it, has a kept run: its baseline. */
 export function hasBaseline(logText: string): boolean {
   // Read the way pi-autoresearch 2.4.0 reads it (jsonl.ts, reconstructJsonlState): a config line

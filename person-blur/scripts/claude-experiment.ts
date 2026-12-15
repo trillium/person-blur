@@ -12,7 +12,8 @@
 //       One experiment: scripts/autoresearch-bench.sh on the code on disk. The session's first
 //       experiment measures the unchanged code as its baseline; after it a change is kept, and
 //       committed, only when instructions_m_per_frame is at least 0.5% below the best kept reading
-//       (best / new >= 1.005, autoresearch.md). Anything else is reverted.
+//       (best / new >= 1.005, autoresearch.md). Anything else is reverted, except an experiment the
+//       machine had no memory to run: that one is refused, with the change left as it is.
 //   node scripts/claude-experiment.ts status
 //       The baseline, the best kept reading, the experiments logged and how many are left.
 //
@@ -38,6 +39,8 @@ const AUTO = join(PROJECT, ".auto");
 const LOG = join(AUTO, "log.jsonl");
 const CHECKED = join(AUTO, "claude-checked");
 const BENCH = join(PROJECT, "scripts", "autoresearch-bench.sh");
+/** The bench's status for a machine that could not run it (NOT_MEASURED in scripts/resource-guard.sh). */
+const NOT_MEASURED = 75;
 
 const PRIMARY = SESSION_SETUP.objectives[0];
 const MIN_DELTA_PERCENT = PRIMARY.min_delta_percent;
@@ -255,6 +258,10 @@ function run(description: string, hypothesis: string | undefined): void {
     maxBuffer: 1 << 26,
     env: { ...process.env, AUTORESEARCH_LOG: LOG },
   });
+  if (bench.status === NOT_MEASURED) {
+    const reason = (bench.stderr ?? "").trim().split("\n").at(-1);
+    refuse(`This machine could not run the experiment (${reason}). Nothing was logged and your change is still on disk: run the same experiment again.`);
+  }
   const endedAt = Date.now();
   const metrics = parseMetrics(bench.stdout ?? "");
   const metric = metrics[PRIMARY.name];

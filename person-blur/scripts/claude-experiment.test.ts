@@ -113,13 +113,15 @@ function scratch() {
   mkdirSync(join(dir, "bin"));
   for (const file of ["segment.rs", "lib.rs", "mask.rs"]) writeFileSync(join(dir, "src", file), `// ${file}\n`);
   writeFileSync(join(dir, ".gitignore"), ".auto/\n/bin\n");
-  // The bench stand-in prints the next line of readings: "metric quality", or "fail".
+  // The bench stand-in prints the next line of readings, "metric quality", or does what it says: "fail",
+  // or "full" for a machine without the memory to measure.
   writeFileSync(
     join(dir, "scripts/autoresearch-bench.sh"),
     `#!/bin/bash
 cd "$(dirname "$0")/.."
 n=$(cat calls 2>/dev/null || echo 0); echo $((n + 1)) > calls
 line=$(sed -n "$((n + 1))p" readings)
+[ "$line" != full ] || { echo "not measured: 900 MiB of memory free after 120s, the experiment needs 4096" >&2; exit 75; }
 [ "$line" != fail ] || { echo "floor broken: tests failed" >&2; exit 1; }
 read -r metric quality <<< "$line"
 echo "METRIC instructions_m_per_frame=$metric"
@@ -140,7 +142,7 @@ echo "METRIC cpu_ms_per_frame=7.5"
 test("the experiment tool takes a baseline, keeps past the margin, reverts the rest, and stops at the cap", () => {
   const { dir, git } = scratch();
   try {
-    writeFileSync(join(dir, "readings"), ["56.00 0.01", "55.00 0.01", "54.95 0.01", "fail"].join("\n"));
+    writeFileSync(join(dir, "readings"), ["56.00 0.01", "full", "55.00 0.01", "54.95 0.01", "fail"].join("\n"));
     const env = {
       ...process.env,
       PATH: `${join(dir, "bin")}:${process.env.PATH}`,
@@ -184,6 +186,14 @@ test("the experiment tool takes a baseline, keeps past the margin, reverts the r
     r = tool("run", "--description", "Unchecked");
     assert.equal(r.status, 3, "an edit after check needs a new check");
     tool("check");
+    // The load-immunity request: what the machine is doing is never held against a change. The
+    // experiment that could not run leaves no line, and the same change is measured next.
+    r = tool("run", "--description", "Reuse the input tensor");
+    assert.equal(r.status, 3);
+    assert.match(r.stdout, /^REFUSED: This machine could not run the experiment \(not measured: 900 MiB of memory free/);
+    assert.equal(readFileSync(join(dir, "src/segment.rs"), "utf8"), "// faster\n");
+    assert.equal(lines().filter((l) => typeof l.run === "number").length, 1);
+
     r = tool("run", "--description", "Reuse the input tensor", "--hypothesis", "one allocation fewer");
     assert.match(r.stdout, /KEEP #2: instructions_m_per_frame 55, 1\.82% below the best kept 56\. Committed as /);
     assert.match(git("log", "-1", "--format=%s"), /^autoresearch #2: Reuse the input tensor$/);

@@ -16,22 +16,30 @@
 # FLICKER_MAX. 4.97 was the same in 10 of 10 unchanged runs, so 5.02 leaves room only for
 # rounding. Output differing from a mask-256, every-frame reference is also a failure.
 #
-# Guards (scripts/resource-guard.sh, macOS and Linux): it waits for free memory and a quiet machine
-# first, stops the build, tests or bench when they run past EXPERIMENT_TIMEOUT_S or hold more than
-# MAX_RSS_MIB, and fails a run whose steady memory growth exceeds MEM_STEADY_MAX_MB. A reading that
-# would be kept is measured a second time and the worse of the two is reported for the metric and
-# each cost reading, so noise does not keep a change.
+# The result does not depend on how busy the machine is (README, "Measuring on a busy machine"):
+# - The metric is an instruction count, and nothing here waits for, or fails on, processor load.
+# - A reading that would be kept is confirmed in turn with the last kept code (HEAD, built in
+#   .auto/kept): change, kept code, change. The worse count of the change is compared with the kept
+#   code's count from the same minutes as well as with the log's, which may be from another day.
+# - Guards (scripts/resource-guard.sh) stop a build, test or bench that loops, hangs or grows past
+#   MAX_RSS_MIB, by the work it did and never by the clock.
+# - Exit 75 means not measured: the machine had too little free memory to start. It says nothing
+#   about the change, so it is neither logged nor reverted.
+# cpu_ms_per_frame, peak_rss_mb and wall_s are the worse of the change's two readings. They move with
+# the load, which is why they decide nothing.
 #
 # Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
-# itself inside `infinitary-load-axi run --processors 20`, so other heavy runs wait and the reading
-# is clean. Inside a hold (INFINITARY_LOAD_HOLD set, as in a night run) it runs directly, because a
-# nested run from a detached spawn (pi-autoresearch's) is refused; that night's own hold must
-# declare at least 20 processors and 4096 MiB.
+# itself inside `infinitary-load-axi run`, declaring the processors it uses (JOBS), so that it takes
+# its turn among other heavy runs. Inside a hold (INFINITARY_LOAD_HOLD set, as in a night run) it
+# runs directly, because a nested run from a detached spawn (pi-autoresearch's) is refused; that
+# night's own hold must declare at least JOBS processors and 4096 MiB.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+JOBS=${JOBS:-8}
+export CARGO_BUILD_JOBS=$JOBS
 if [ -z "${INFINITARY_LOAD_HOLD:-}" ] && command -v infinitary-load-axi >/dev/null 2>&1; then
-  exec infinitary-load-axi run --processors 20 --memory-mib 4096 -- "$0" "$@"
+  exec infinitary-load-axi run --processors "$JOBS" --memory-mib 4096 -- "$0" "$@"
 fi
 
 REPEAT=${REPEAT:-3}
@@ -50,12 +58,13 @@ fi
 # The session's keep margin (autoresearch.md): best kept / new must reach 1.005.
 KEEP_RATIO=${KEEP_RATIO:-1.005}
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
+KEPT_DIR=.auto/kept
 
 # On a Linux box with no GPU, install the software Vulkan driver, ffmpeg and valgrind when missing.
 scripts/linux-setup.sh
 
 source scripts/resource-guard.sh
-wait_for_headroom
+wait_for_memory || exit "$NOT_MEASURED"
 
 tests_log="${TMPDIR:-/tmp}/autoresearch-tests.$$"
 bench_log="${TMPDIR:-/tmp}/autoresearch-bench.$$"
@@ -99,6 +108,16 @@ take_reading() {
   fi
 }
 
+# What the last kept code counts now, on this machine as it is: sets kept.
+count_kept() {
+  local readings
+  guarded_run build scripts/build-ref.sh HEAD "$KEPT_DIR"
+  guarded_run bench env BENCH="$KEPT_DIR/target/release/person-blur-bench" COUNT_ONLY=1 tuning/measure.sh >"$bench_log" \
+    && readings=$(grep '^METRIC instructions_m_per_frame=' "$bench_log") \
+    || { echo "the last kept code failed or printed no count" >&2; exit 1; }
+  kept=${readings#*=}
+}
+
 # The best kept reading of the log's newest segment, empty before a baseline.
 best_kept() {
   [ -f "$LOG" ] || return 0
@@ -112,9 +131,15 @@ take_reading
 best=$(best_kept)
 if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
   first=$metric first_cpu=$cpu first_peak_rss=$peak_rss first_wall=$wall
-  echo "reading $first would be kept (best kept $best): measuring again" >&2
+  echo "reading $first would be kept (best kept $best): counting the kept code, then the change again" >&2
+  count_kept
   take_reading
   metric=$(worse "$first" "$metric")
+  echo "the change counts $metric at worst, the kept code $kept beside it" >&2
+  # When the kept code itself now reads below the log's best, part of the change's gain is the
+  # machine's (a new toolchain, say), not the change's. The loop compares what is printed here with
+  # the log, so it gets the gain over the kept code in the log's terms.
+  metric=$(awk -v m="$metric" -v k="$kept" -v b="$best" 'BEGIN { if (k < b) printf "%.2f", m * b / k; else print m }')
   [ -z "$cpu" ] || cpu=$(worse "$first_cpu" "$cpu")
   peak_rss=$(worse "$first_peak_rss" "$peak_rss")
   wall=$(worse "$first_wall" "$wall")
