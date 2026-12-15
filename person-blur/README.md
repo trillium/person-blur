@@ -115,6 +115,44 @@ target/release/person-blur-bench --clip assets/speaker-720p30.mp4 --variants tun
 It writes `instructions.md` and `instructions.json`, and with `--metrics` prints the two counts as
 `METRIC` lines.
 
+### arm64 under emulation
+
+An x86_64 count does not say how a change does on an M1: tract picks different kernels on each
+(AVX2 and FMA on one, NEON on the other), keeps some tensors in another layout on arm64, and
+rounds differently where it fuses a multiply and an add. On an x86_64 Ubuntu box with no arm64
+machine at hand, the library can be built for aarch64 and run under qemu's user-mode emulation:
+
+```sh
+scripts/arm64-emulation-setup.sh   # once per box, about a minute after the packages
+scripts/arm64-count.sh --tests     # about 2 minutes after the first build: arm64 tests, then the count
+```
+
+The setup script installs the arm64 cross linker and arm64 libraries (Mesa's lavapipe included)
+from Ubuntu's archive, adds Rust's aarch64 target, and builds `qemu-aarch64` from Ubuntu's own
+qemu source package with TCG plugins on, which Ubuntu's `qemu-user` package leaves off. It also
+builds `scripts/qemu-insn-per-thread.c`, a plugin that counts the instructions each guest thread
+retires. Everything it builds goes to `~/.cache/person-blur-arm64` (`ARM64_EMU_DIR`).
+
+`scripts/arm64-count.sh` plays the clip to `tuning/candidate.toml` as arm64 twice at once, 12 and
+24 timed frames after 3 warm-up frames, counts the library's thread in each and prints the
+difference per frame as `METRIC arm64_instructions_m_per_frame`. Decoding, model loading and the
+warm-up cancel out. Repeat runs of the same build read within 0.06% of each other, and two
+builds of the same code within 0.03%. `--tests` first runs `cargo test --release` as arm64: the
+GPU/CPU parity tests on arm64 lavapipe, and the unit tests that compare person-blur's ops with
+tract's to the bit, so a change that matches tract on x86 but not on arm64 fails there.
+
+The emulated CPU is `neoverse-n1` (`QEMU_CPU`): NEON, fp16 and dot product, no SVE, like an M1.
+qemu's default CPU has SVE, and tract then runs SVE matrix kernels that no Mac has. What the
+emulation cannot copy: on macOS tract runs its f32 matrix multiplies on Apple's AMX unit, and the
+GPU work runs on Metal. So a change to person-blur's own code or to tract's NEON paths (depthwise,
+resize, element-wise ops) reads true to arm64 here; a change that mainly saves matrix-multiply
+work still needs a run on the Mac.
+
+On 2026-12-15, main (44d8fd0) read 42.12 and PR 19's branch (9c1ceae) 41.28: 2.0% fewer on
+arm64, where its callgrind count on x86 read 53% fewer. With PR 19's x86-only gate on
+`FastDepthWise` taken out, `--tests` fails: `fast_depthwise_matches_tract_to_the_bit`, depthwise 10
+differs, the mismatch PR 19 found on an arm64 machine.
+
 ## Tuning kit for pi-autoresearch
 
 `tuning/` holds what a [pi-autoresearch](https://github.com/davebcn87/pi-autoresearch) loop
