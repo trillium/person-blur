@@ -77,10 +77,20 @@ case $(uname -s) in
     _free_mib() {
       vm_stat | awk '/page size of/ { size = $8 } /Pages (free|inactive|speculative):/ { gsub(/\./, "", $NF); pages += $NF } END { printf "%d", pages * size / 1048576 }'
     }
+    # Every process: its id, its parent's, resident KiB and processor seconds. ps gives the seconds as
+    # minutes:seconds.hundredths, and the minutes run on past 60.
+    _processes() { ps -A -o pid=,ppid=,rss=,time= | awk '{ split($4, t, ":"); print $1, $2, $3, t[1] * 60 + t[2] }'; }
     ;;
   Linux)
     # MemAvailable is the kernel's own estimate of what can be handed out without swapping.
     _free_mib() { awk '/^MemAvailable:/ { printf "%d", $2 / 1024 }' /proc/meminfo; }
+    # As above, from /proc: ps here gives whole seconds, in which a command that gets a small share of a
+    # busy processor looks idle. The fields count from after the name, which may hold spaces. cat goes on
+    # past a process that has just ended.
+    _processes() {
+      cat /proc/[0-9]*/stat 2>/dev/null | awk -v tick="$(getconf CLK_TCK)" -v page="$(getconf PAGESIZE)" '
+        { id = $1; sub(/.*\) /, ""); print id, $2, $22 * page / 1024, ($12 + $13) / tick }'
+    }
     ;;
   *)
     echo "resource-guard.sh: no readings for $(uname -s); it supports macOS and Linux" >&2
@@ -100,7 +110,7 @@ _now() {
 
 # Process ids of $1 and everything below it.
 _tree() {
-  ps -A -o pid=,ppid= | awk -v root="$1" '
+  _processes | awk -v root="$1" '
     { parent[$1] = $2 }
     END { for (p in parent) { q = p; while (q != "" && q != 0) { if (q == root) { print p; break } q = parent[q] } } }'
 }
@@ -108,16 +118,8 @@ _tree() {
 # What $1 and everything below it hold and have used: resident MiB, processor seconds together, and
 # the processor seconds of the one that used most. Zeros once it has ended.
 _tree_usage() {
-  ps -A -o pid=,ppid=,rss=,time= | awk -v root="$1" '
-    # [[days-]hours:]minutes:seconds; macOS adds hundredths and lets the minutes run on.
-    function seconds(t,   days, part, n, i, s) {
-      s = 0
-      if (split(t, days, "-") == 2) { s = days[1] * 24; t = days[2] }
-      n = split(t, part, ":")
-      for (i = 1; i <= n; i++) s = (i == 1 ? s : s * 60) + part[i]
-      return s
-    }
-    { parent[$1] = $2; rss[$1] = $3; cpu[$1] = seconds($4) }
+  _processes | awk -v root="$1" '
+    { parent[$1] = $2; rss[$1] = $3; cpu[$1] = $4 }
     END {
       for (p in parent) {
         q = p
