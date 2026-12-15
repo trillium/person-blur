@@ -2,7 +2,13 @@
 //! frame rate the way a live camera delivers frames, and writes one table.
 //!
 //!     person-blur-bench --clip assets/speaker-720p30.mp4 --variants variants.toml
-//!         --out results [--power-sampler macmon] [--repeat N] [--idle-seconds S]
+//!         --out results [--power-sampler macmon] [--repeat N] [--idle-seconds S] [--unpaced]
+//!
+//! `--unpaced` plays the frames one right after the other. Pacing leaves the CPU idle between frames,
+//! so an idle Mac lowers its clock and a busy one does not, and the same code then takes less time per
+//! frame on the busy Mac: medians of 10.3 to 11.5 ms idle and 5.5 to 11.9 ms under load on an M1 Max.
+//! Without pauses the clock stays up either way, so a comparison of two builds' frame times is made
+//! unpaced (`scripts/bench-ab.mjs`). What a live camera costs (CPU %, watts) is read paced.
 //!
 //! Per variant it records the process's CPU time as a percentage of one core, frame time
 //! p50 and p99 (upload to GPU completion, without reading the result back), GPU execution
@@ -17,8 +23,9 @@
 //! `rusage_info_v6`), the memory the process grew by after decoding and its peak resident memory
 //! (macOS and Linux), and, unless `--no-quality` is given, how far its masks and sampled output
 //! frames are from a reference run of the same clip at mask 256 with the model on every frame.
-//! `--metrics` prints the median of each reading over the repeats as `METRIC name=value` lines,
-//! the format pi-autoresearch's measure script expects, instead of the table.
+//! `--metrics` prints the median of each reading over the repeats, and the lowest instruction count,
+//! as `METRIC name=value` lines, the format pi-autoresearch's measure script expects, instead of the
+//! table.
 //!
 //! On a machine without a GPU, wgpu runs the shaders on Mesa's software Vulkan driver
 //! (lavapipe). Every reading from such a run is marked: `(software GPU)` after the variant in the
@@ -58,6 +65,7 @@ struct Args {
     quality: bool,
     metrics: bool,
     count_instructions: bool,
+    unpaced: bool,
 }
 
 fn parse() -> Result<Args> {
@@ -75,6 +83,7 @@ fn parse() -> Result<Args> {
         quality: true,
         metrics: false,
         count_instructions: false,
+        unpaced: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -94,6 +103,7 @@ fn parse() -> Result<Args> {
             "--no-quality" => a.quality = false,
             "--metrics" => a.metrics = true,
             "--count-instructions" => a.count_instructions = true,
+            "--unpaced" => a.unpaced = true,
             "--only" => a.only = Some(value()?.split(',').map(str::to_owned).collect()),
             other => bail!("unknown argument {other}"),
         }
@@ -208,7 +218,14 @@ struct RunResult {
     note: String,
     repeat: usize,
     frames: usize,
+    /// Frames came at the clip's rate; false with `--unpaced`, where they came back to back.
+    paced: bool,
     cpu_pct: f64,
+    /// CPU time of the whole process per timed frame.
+    cpu_ms_per_frame: f64,
+    /// Cycles over CPU time: the clock this run was given, averaged over its threads; macOS only. Two
+    /// runs' times compare only at the same clock.
+    clock_ghz: Option<f64>,
     /// CPU energy billed to this process over the run divided by its length.
     cpu_w: Option<f64>,
     /// GPU execution time of blur and composite as a share of wall time.
@@ -354,10 +371,9 @@ fn run_variant(
     }
     let start = Instant::now();
     for (i, f) in frames.iter().enumerate() {
-        let deadline = start + period * i as u32;
-        let now = Instant::now();
-        if now < deadline {
-            std::thread::sleep(deadline - now);
+        if !args.unpaced {
+            let deadline = start + period * i as u32;
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
         }
         let t = Instant::now();
         let snapshot = args.snapshots.contains(&i);
@@ -387,10 +403,9 @@ fn run_variant(
     if counting {
         usage::valgrind::stop_counting();
     }
-    let end_deadline = start + period * frames.len() as u32;
-    let now = Instant::now();
-    if now < end_deadline {
-        std::thread::sleep(end_deadline - now);
+    if !args.unpaced {
+        let end_deadline = start + period * frames.len() as u32;
+        std::thread::sleep(end_deadline.saturating_duration_since(Instant::now()));
     }
     let wall = start.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
@@ -422,7 +437,10 @@ fn run_variant(
         note: variant.note.clone(),
         repeat,
         frames: frames.len(),
+        paced: !args.unpaced,
         cpu_pct: cpu / wall * 100.0,
+        cpu_ms_per_frame: cpu * 1000.0 / frames.len() as f64,
+        clock_ghz: usage1.zip(usage0).and_then(|(b, a)| Some((b.cycles? - a.cycles?) as f64 / 1e9 / cpu)),
         cpu_w: energy.map(|e| e / wall),
         gpu_pct: (gpu_n > 0).then(|| gpu_ms / 1000.0 / wall * 100.0),
         frame_p50_ms: percentile(&times, 0.5),
@@ -579,16 +597,18 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
 }
 
 /// `METRIC name=value` lines for pi-autoresearch: the median over all runs in the report of
-/// each reading, which assumes one variant; `bench_peak_rss_mb` is the highest. A reading that no run
+/// each reading, which assumes one variant; `bench_peak_rss_mb` is the highest, and
+/// `instructions_m_per_frame` the lowest, because other programs add up to 1.0% to a run's count
+/// (interrupts and context switches are billed to it) and never take any away. A reading that no run
 /// has is left out. `software_gpu=1` marks a report with a run on a software GPU.
 fn metric_lines(report: &Report) -> String {
     let med = |f: &dyn Fn(&RunResult) -> Option<f64>| median(report.runs.iter().filter_map(f).collect());
     let mask = med(&|r| r.quality.map(|q| q.mask_diff_pct));
     let output = med(&|r| r.quality.and_then(|q| q.output_diff_pct));
     let rows: Vec<(&str, Option<f64>, usize)> = vec![
-        ("instructions_m_per_frame", med(&|r| r.instructions_m_per_frame), 2),
+        ("instructions_m_per_frame", report.runs.iter().filter_map(|r| r.instructions_m_per_frame).reduce(f64::min), 2),
         ("cycles_m_per_frame", med(&|r| r.cycles_m_per_frame), 2),
-        ("cpu_ms_per_frame", med(&|r| Some(r.cpu_pct / 100.0 * 1000.0 / report.fps)), 3),
+        ("cpu_ms_per_frame", med(&|r| Some(r.cpu_ms_per_frame)), 3),
         ("cpu_mw", med(&|r| r.cpu_w.map(|w| w * 1000.0)), 1),
         ("frame_p50_ms", med(&|r| Some(r.frame_p50_ms)), 2),
         ("frame_p99_ms", med(&|r| Some(r.frame_p99_ms)), 2),
@@ -900,9 +920,9 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
-    fn run(cpu_pct: f64, instr: f64, mask: f64, output: Option<f64>) -> RunResult {
+    fn run(cpu_ms_per_frame: f64, instr: f64, mask: f64, output: Option<f64>) -> RunResult {
         RunResult {
-            cpu_pct,
+            cpu_ms_per_frame,
             instructions_m_per_frame: Some(instr),
             quality: Some(Quality { mask_diff_pct: mask, output_diff_pct: output }),
             ..Default::default()
@@ -920,11 +940,16 @@ mod tests {
     /// Intent: pi-autoresearch reads the median of the repeats, so one outlier run must not move it.
     #[test]
     fn metrics_are_the_median_over_the_repeats() {
-        let r = report(vec![run(20.0, 100.0, 1.0, None), run(24.0, 90.0, 1.0, None), run(80.0, 95.0, 1.0, None)]);
-        let lines = metric_lines(&r);
-        assert_eq!(value(&lines, "instructions_m_per_frame"), Some(95.0));
-        // 24% of one core over a 30 fps frame is 8 ms.
-        assert_eq!(value(&lines, "cpu_ms_per_frame"), Some(8.0));
+        let r = report(vec![run(6.7, 48.0, 1.0, None), run(8.0, 48.0, 1.0, None), run(26.7, 48.0, 1.0, None)]);
+        assert_eq!(value(&metric_lines(&r), "cpu_ms_per_frame"), Some(8.0));
+    }
+
+    /// Intent: the loop keeps a change on its count, and load must not decide that. Three counts of one
+    /// build on an M1 Max under 20 busy loops and a compile; idle, its ten counts were 48.00 to 48.07.
+    #[test]
+    fn the_count_is_the_one_load_added_least_to() {
+        let r = report([48.416, 48.392, 48.131].map(|count| run(8.0, count, 0.0, None)).to_vec());
+        assert_eq!(value(&metric_lines(&r), "instructions_m_per_frame"), Some(48.13));
     }
 
     /// Intent: pi-autoresearch discards an objective of 0 as invalid, and a candidate equal to

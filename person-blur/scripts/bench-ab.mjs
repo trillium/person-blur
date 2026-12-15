@@ -1,0 +1,178 @@
+#!/usr/bin/env node
+// Times one commit against another on this machine, in turn, so that load cannot decide the answer
+// (README, "Measuring on a busy machine"):
+//
+//   node scripts/bench-ab.mjs --base main --head HEAD --out results [--only baseline,cpu]
+//
+// It plays the clip to base and to head in pairs, one right after the other, the order alternating,
+// and looks only at the change within each pair: load that lasts longer than the few seconds of a
+// pair falls on both. The answer is the median over the pairs, given only once the pairs agree on it;
+// a comparison still open after MAX_PAIRS is "unsettled" and decides nothing.
+//
+// Load does not only slow a run. Between paced frames an idle Mac lowers its clock and a busy one does
+// not, so paced frames read faster under load and the fastest run is the most loaded one. So the
+// frames come without pauses (--unpaced), no run is picked for being fast, and a pair whose two runs
+// were given different clocks is left out.
+//
+// Each commit runs in a checkout of its own, with its own variants.toml, model and clip, so a
+// changed setting is compared like changed code. Writes results/ab.json and results/ab.md.
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+export const MIN_PAIRS = 12;
+export const MAX_PAIRS = 40;
+/** Percent the frame time must move to count as faster or slower. */
+export const TIME_MARGIN_PCT = 1;
+/** Percent by which the clocks of a pair's two runs may differ. */
+export const CLOCK_MARGIN_PCT = 2;
+const CONFIDENCE = 0.99;
+
+const SIDES = ["base", "head"];
+const changePct = (from, to) => (to / from - 1) * 100;
+const ascending = (values) => values.toSorted((a, b) => a - b);
+function median(values) {
+  const sorted = ascending(values);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * The range that holds the true median with 99% confidence, from the order of the values alone (the
+ * sign test), so one wild run cannot widen or move it. Undefined below 8 values, which cannot say.
+ */
+function medianRange(values) {
+  const sorted = ascending(values);
+  const n = sorted.length;
+  let chance = 0.5 ** n;
+  let tail = 0;
+  let cut = 0;
+  while (2 * (tail + chance) <= 1 - CONFIDENCE) {
+    tail += chance;
+    chance = (chance * (n - cut)) / (cut + 1);
+    cut += 1;
+  }
+  return cut === 0 ? undefined : [sorted[cut - 1], sorted[n - cut]];
+}
+
+const sameClock = ({ base, head }) =>
+  base.clock_ghz == null || head.clock_ghz == null || Math.abs(changePct(base.clock_ghz, head.clock_ghz)) <= CLOCK_MARGIN_PCT;
+
+/** What the pairs of one variant say. Each is `{ base, head }`, the bench's own runs. */
+export function compare(pairs) {
+  const used = pairs.filter(sameClock);
+  const read = (from, side, name) => from.map((pair) => pair[side][name]);
+  const result = { verdict: "unsettled", pairs: pairs.length, clock_differed: pairs.length - used.length, time: null, instructions: null };
+  if (pairs.length > 0 && SIDES.every((side) => read(pairs, side, "instructions_m_per_frame").every(Number.isFinite))) {
+    // Other programs only ever add to a count, so each side's lowest is the closest to its own work.
+    const [base, head] = SIDES.map((side) => Math.min(...read(pairs, side, "instructions_m_per_frame")));
+    result.instructions = { base, head, change_pct: changePct(base, head) };
+  }
+  if (used.length === 0) return result;
+  const changes = used.map(({ base, head }) => changePct(base.frame_p50_ms, head.frame_p50_ms));
+  const change = median(changes);
+  const range = medianRange(changes);
+  result.time = { base: median(read(used, "base", "frame_p50_ms")), head: median(read(used, "head", "frame_p50_ms")), change_pct: change, range_pct: range ?? null };
+  if (!range) return result;
+  const [low, high] = range;
+  if (high < 0 && change <= -TIME_MARGIN_PCT) result.verdict = "faster";
+  else if (low > 0 && change >= TIME_MARGIN_PCT) result.verdict = "slower";
+  else if (Math.abs(change) < TIME_MARGIN_PCT && high - low <= 2 * TIME_MARGIN_PCT) result.verdict = "same";
+  return result;
+}
+
+/** Plays one variant until its pairs agree; `measure(side, pair)` plays the clip once and returns its run. */
+export function playInPairs(measure) {
+  const pairs = [];
+  while (pairs.length < MAX_PAIRS) {
+    const n = pairs.length;
+    const runs = {};
+    for (const side of n % 2 ? SIDES.toReversed() : SIDES) runs[side] = measure(side, n);
+    pairs.push(runs);
+    // Looked at after both orders, so that neither side is first more often.
+    if (pairs.length >= MIN_PAIRS && pairs.length % 2 === 0 && compare(pairs).verdict !== "unsettled") break;
+  }
+  return pairs;
+}
+
+const signed = (pct) => `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
+const VERDICTS = {
+  faster: "**faster**",
+  same: "same speed",
+  slower: "**slower**",
+  unsettled: "unsettled: run it again",
+};
+
+/** The table for people: one row per variant. */
+export function markdown(results) {
+  const rows = results.map(({ variant, verdict, pairs, time, instructions }) => {
+    const ms = time
+      ? `${signed(time.change_pct)}${time.range_pct ? ` (${time.range_pct.map(signed).join(" to ")})` : ""}, ${time.base.toFixed(2)} → ${time.head.toFixed(2)} ms`
+      : "-";
+    const count = instructions ? `${signed(instructions.change_pct)}, ${instructions.base.toFixed(2)} → ${instructions.head.toFixed(2)} M` : "-";
+    return `| ${variant} | ${VERDICTS[verdict]} | ${ms} | ${count} | ${pairs} |`;
+  });
+  return ["| Variant | Verdict | Time per frame | Instructions per frame | Pairs |", "|---|---|---|---|---:|", ...rows, ""].join("\n");
+}
+
+function main() {
+  const { values: args } = parseArgs({
+    options: {
+      base: { type: "string" },
+      head: { type: "string", default: "HEAD" },
+      out: { type: "string" },
+      only: { type: "string", default: "baseline,cpu" },
+      variants: { type: "string", default: "variants.toml" },
+      frames: { type: "string", default: "300" },
+    },
+  });
+  if (!args.base || !args.out) {
+    console.error("usage: bench-ab.mjs --base <commit> --out <folder> [--head <commit>] [--only a,b] [--variants file.toml] [--frames N]");
+    process.exit(2);
+  }
+  const root = dirname(dirname(fileURLToPath(import.meta.url)));
+  const commitOf = (ref) => execFileSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], { cwd: root, encoding: "utf8" }).trim();
+  const commits = { base: commitOf(args.base), head: commitOf(args.head) };
+  // The two folders' names are of one length: the length of a program's path moves its stack, and one
+  // build has read 22% slower for the folder it ran from.
+  const work = mkdtempSync(join(tmpdir(), "bench-ab-"));
+  try {
+    for (const side of SIDES) {
+      console.error(`building ${side} ${commits[side]}`);
+      execFileSync(join(root, "scripts/build-ref.sh"), [commits[side], join(work, side)], {
+        stdio: ["ignore", "ignore", "inherit"],
+        env: { ...process.env, HARNESS: root },
+      });
+    }
+    const results = args.only.split(",").map((variant) => {
+      const runs = playInPairs((side, pair) => {
+        const out = join(work, "out");
+        execFileSync(
+          join(work, side, "target/release/person-blur-bench"),
+          ["--unpaced", "--clip", "assets/speaker-720p30.mp4", "--variants", args.variants, "--only", variant, "--out", out]
+            .concat(["--frames", args.frames, "--idle-seconds", "0", "--snapshots", "", "--no-quality"]),
+          { cwd: join(work, side), stdio: ["ignore", "ignore", "pipe"] },
+        );
+        const [run] = JSON.parse(readFileSync(join(out, "results.json"), "utf8")).runs;
+        console.error(
+          `${variant} pair ${pair + 1} ${side}: ${run.frame_p50_ms.toFixed(3)} ms at ${run.clock_ghz?.toFixed(2) ?? "-"} GHz, ` +
+            `${run.instructions_m_per_frame?.toFixed(2) ?? "-"} M instructions`,
+        );
+        return run;
+      });
+      return { variant, ...compare(runs), runs };
+    });
+    const out = resolve(args.out);
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "ab.json"), `${JSON.stringify({ ...commits, results }, null, 2)}\n`);
+    writeFileSync(join(out, "ab.md"), markdown(results));
+    console.log(markdown(results));
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

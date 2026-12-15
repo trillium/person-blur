@@ -1,8 +1,8 @@
 //! Per-process resource counters.
 //!
-//! macOS: `proc_pid_rusage`, flavor `rusage_info_v6`. Instructions and cycles retired do not
-//! move with clock speed or with other programs sharing the machine, so they are the steadiest
-//! reading of how much work a frame costs.
+//! macOS: `proc_pid_rusage`, flavor `rusage_info_v6`. Instructions retired do not move with clock
+//! speed, and other programs sharing the machine add at most 1.0% to them, so they are the steadiest
+//! reading of how much work a frame costs. Cycles over CPU time is the clock the process was given.
 //!
 //! Linux: resident memory from `/proc/self/statm`. Most virtual machines give a process no
 //! hardware instruction counter (no PMU is passed through, and Ubuntu's `perf_event_paranoid` of
