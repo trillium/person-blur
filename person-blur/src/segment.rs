@@ -1471,30 +1471,40 @@ impl FastPointwise {
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx,fma")]
     #[inline]
-    unsafe fn tile<const V: usize>(&self, x: *const f32, w: *const f32, out: *mut f32, uni: &[&[f32]], j: usize, m0: usize) {
+    unsafe fn tile<const V: usize, const K: usize>(&self, x: *const f32, w: *const f32, out: *mut f32, uni: &[&[f32]], j: usize, m0: usize) {
         use std::arch::x86_64::*;
         unsafe {
-            let mut acc = [_mm256_setzero_ps(); V];
+            // K, when not 0, is self.k known at compile time, so the k loop unrolls fully.
+            let k = if K > 0 { K } else { self.k };
+            let m = self.m;
             let mut xp = x.add(m0);
-            let mut kk = 0;
+            // The first step adds to +0.0, as tract's cleared accumulators do.
+            let wb = _mm256_broadcast_ss(&*w);
+            let zero = _mm256_setzero_ps();
+            let mut acc = [zero; V];
+            for v in 0..V {
+                acc[v] = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(8 * v)), wb, zero);
+            }
+            xp = xp.add(m);
+            let mut kk = 1;
             // Four k steps per pass, still in k order for every accumulator.
-            while kk + 4 <= self.k {
+            while kk + 4 <= k {
                 for u in 0..4 {
                     let wb = _mm256_broadcast_ss(&*w.add(kk + u));
-                    let xr = xp.add(u * self.m);
+                    let xr = xp.add(u * m);
                     for v in 0..V {
                         acc[v] = _mm256_fmadd_ps(_mm256_loadu_ps(xr.add(8 * v)), wb, acc[v]);
                     }
                 }
-                xp = xp.add(4 * self.m);
+                xp = xp.add(4 * m);
                 kk += 4;
             }
-            while kk < self.k {
+            while kk < k {
                 let wb = _mm256_broadcast_ss(&*w.add(kk));
                 for v in 0..V {
                     acc[v] = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(8 * v)), wb, acc[v]);
                 }
-                xp = xp.add(self.m);
+                xp = xp.add(m);
                 kk += 1;
             }
             let mut u = 0;
@@ -1554,7 +1564,13 @@ impl FastPointwise {
             let mut m0 = 0;
             while m0 + 96 <= self.m {
                 for j in 0..self.n {
-                    self.tile::<12>(xp, w.add(j * self.k), op, uni, j, m0);
+                    let wj = w.add(j * self.k);
+                    match self.k {
+                        16 => self.tile::<12, 16>(xp, wj, op, uni, j, m0),
+                        24 => self.tile::<12, 24>(xp, wj, op, uni, j, m0),
+                        32 => self.tile::<12, 32>(xp, wj, op, uni, j, m0),
+                        _ => self.tile::<12, 0>(xp, wj, op, uni, j, m0),
+                    }
                 }
                 m0 += 96;
             }
@@ -1563,17 +1579,17 @@ impl FastPointwise {
                 for j in 0..self.n {
                     let wj = w.add(j * self.k);
                     match left {
-                        1 => self.tile::<1>(xp, wj, op, uni, j, m0),
-                        2 => self.tile::<2>(xp, wj, op, uni, j, m0),
-                        3 => self.tile::<3>(xp, wj, op, uni, j, m0),
-                        4 => self.tile::<4>(xp, wj, op, uni, j, m0),
-                        5 => self.tile::<5>(xp, wj, op, uni, j, m0),
-                        6 => self.tile::<6>(xp, wj, op, uni, j, m0),
-                        7 => self.tile::<7>(xp, wj, op, uni, j, m0),
-                        8 => self.tile::<8>(xp, wj, op, uni, j, m0),
-                        9 => self.tile::<9>(xp, wj, op, uni, j, m0),
-                        10 => self.tile::<10>(xp, wj, op, uni, j, m0),
-                        _ => self.tile::<11>(xp, wj, op, uni, j, m0),
+                        1 => self.tile::<1, 0>(xp, wj, op, uni, j, m0),
+                        2 => self.tile::<2, 0>(xp, wj, op, uni, j, m0),
+                        3 => self.tile::<3, 0>(xp, wj, op, uni, j, m0),
+                        4 => self.tile::<4, 0>(xp, wj, op, uni, j, m0),
+                        5 => self.tile::<5, 0>(xp, wj, op, uni, j, m0),
+                        6 => self.tile::<6, 0>(xp, wj, op, uni, j, m0),
+                        7 => self.tile::<7, 0>(xp, wj, op, uni, j, m0),
+                        8 => self.tile::<8, 0>(xp, wj, op, uni, j, m0),
+                        9 => self.tile::<9, 0>(xp, wj, op, uni, j, m0),
+                        10 => self.tile::<10, 0>(xp, wj, op, uni, j, m0),
+                        _ => self.tile::<11, 0>(xp, wj, op, uni, j, m0),
                     }
                 }
                 m0 += 8 * left;
