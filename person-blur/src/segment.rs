@@ -121,6 +121,7 @@ impl SelfieSegmenter {
             swap_in_owned_bin(&mut model)?;
             swap_in_fast_hard_swish(&mut model)?;
             swap_in_fast_mean(&mut model)?;
+            swap_in_fast_by_scalar(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -627,16 +628,16 @@ fn unrolled_sum(mut xs: &[f32]) -> f32 {
     let mut p = [0.0f32; 8];
     while xs.len() >= 8 {
         for k in 0..8 {
-            p[k] = p[k] + xs[k];
+            p[k] += xs[k];
         }
         xs = &xs[8..];
     }
-    acc = acc + (p[0] + p[4]);
-    acc = acc + (p[1] + p[5]);
-    acc = acc + (p[2] + p[6]);
-    acc = acc + (p[3] + p[7]);
+    acc += p[0] + p[4];
+    acc += p[1] + p[5];
+    acc += p[2] + p[6];
+    acc += p[3] + p[7];
     for &x in xs {
-        acc = acc + x;
+        acc += x;
     }
     acc
 }
@@ -663,12 +664,12 @@ unsafe fn unrolled_sum_avx(xs: &[f32]) -> f32 {
     let mut q = [0.0f32; 4];
     _mm_storeu_ps(q.as_mut_ptr(), pairs);
     let mut s = 0.0f32;
-    s = s + q[0];
-    s = s + q[1];
-    s = s + q[2];
-    s = s + q[3];
+    s += q[0];
+    s += q[1];
+    s += q[2];
+    s += q[3];
     for &x in &xs[i..] {
-        s = s + x;
+        s += x;
     }
     s
 }
@@ -723,6 +724,180 @@ impl EvalOp for FastMean {
 impl TypedOp for FastMean {
     fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
+
+/// Swaps tract's f32 multiply and max by a per-block scalar (`OptBinByScalar`) for
+/// [`FastByScalar`], on x86-64 with AVX where tract's kernel for the op is the generic one
+/// (`SMulByScalar4`, `SMaxByScalar4`). Returns how many it swapped.
+fn swap_in_fast_by_scalar(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::binary::OptBinByScalar;
+    use tract_onnx::tract_core::tract_linalg::{isa, routines, BinOp};
+    if !has_avx() {
+        return Ok(0);
+    }
+    let generic = |op: BinOp, name: &str| {
+        routines::best_for(routines::Func::BinByScalar(op), f32::datum_type(), &isa::native()).is_some_and(|r| r.name() == name)
+    };
+    let (mul_ok, max_ok) = (generic(BinOp::Mul, "SMulByScalar4"), generic(BinOp::Max, "SMaxByScalar4"));
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<OptBinByScalar>() else { continue };
+        let kind = match op.linalg_op {
+            BinOp::Mul if mul_ok => ScalarKind::Mul,
+            BinOp::Max if max_ok => ScalarKind::Max,
+            _ => continue,
+        };
+        let node = &model.nodes[id];
+        if node.inputs.len() != 2 {
+            continue;
+        }
+        let (a, b) = (model.outlet_fact(node.inputs[0])?, model.outlet_fact(node.inputs[1])?);
+        let f32_dt = f32::datum_type();
+        if a.datum_type != f32_dt || b.datum_type != f32_dt || node.outputs[0].fact.datum_type != f32_dt {
+            continue;
+        }
+        model.nodes[id].op = Box::new(FastByScalar { kind });
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum ScalarKind {
+    Mul,
+    Max,
+}
+
+/// tract's `OptBinByScalar` for f32 `a * s` and `max(a, s)`, `s` one value of `b` per block of
+/// `a`: in place on `a` (copied only if shared), blocks shorter than 16 floats through tract's
+/// own loop (`x * s`, `if x > s { x } else { s }`), longer ones as its generic kernels compute
+/// them, eight floats at a time with AVX: `x * s` with `x` as the first source (the operand
+/// order of tract's compiled kernel, which decides the NaN returned when both are NaN), and
+/// `x.max(s)` as rustc lowered it there: `x` if `s` is NaN, else `if x > s { x } else { s }`
+/// (vmaxps x, s).
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastByScalar {
+    kind: ScalarKind,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn by_scalar_avx(kind: ScalarKind, x: &mut [f32], s: f32) {
+    use std::arch::x86_64::*;
+    if kind == ScalarKind::Max && s.is_nan() {
+        return;
+    }
+    let sv = _mm256_set1_ps(s);
+    let op = |v: __m256| match kind {
+        ScalarKind::Mul => {
+            // `x * s` with `x` as the first source, as in tract's compiled kernel: LLVM would
+            // be free to swap the operands of a plain multiply, which only changes which NaN
+            // comes back when both are NaN.
+            let r: __m256;
+            std::arch::asm!("vmulps {r}, {x}, {s}", r = lateout(ymm_reg) r, x = in(ymm_reg) v, s = in(ymm_reg) sv, options(pure, nomem, nostack, preserves_flags));
+            r
+        }
+        ScalarKind::Max => _mm256_max_ps(v, sv),
+    };
+    let (n, p) = (x.len(), x.as_mut_ptr());
+    let mut i = 0;
+    while i + 32 <= n {
+        let (a, b, c, d) = (_mm256_loadu_ps(p.add(i)), _mm256_loadu_ps(p.add(i + 8)), _mm256_loadu_ps(p.add(i + 16)), _mm256_loadu_ps(p.add(i + 24)));
+        _mm256_storeu_ps(p.add(i), op(a));
+        _mm256_storeu_ps(p.add(i + 8), op(b));
+        _mm256_storeu_ps(p.add(i + 16), op(c));
+        _mm256_storeu_ps(p.add(i + 24), op(d));
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(p.add(i), op(_mm256_loadu_ps(p.add(i))));
+        i += 8;
+    }
+    for v in &mut x[i..] {
+        *v = by_scalar_kernel(kind, *v, s);
+    }
+}
+
+/// One value of tract's generic by-scalar kernel.
+#[inline(always)]
+fn by_scalar_kernel(kind: ScalarKind, x: f32, s: f32) -> f32 {
+    match kind {
+        ScalarKind::Mul => x * s,
+        ScalarKind::Max => {
+            if s.is_nan() || x > s {
+                x
+            } else {
+                s
+            }
+        }
+    }
+}
+
+impl Op for FastByScalar {
+    fn name(&self) -> StaticName {
+        "FastByScalar".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastByScalar {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        use tract_onnx::tract_core::ops::binary::BinMiniOp;
+        let (a, b) = args_2!(inputs);
+        let natural = |t: &Tensor| t.len() == t.shape().iter().product::<usize>() && t.strides() == &*Tensor::natural_strides(t.shape());
+        let first_unary_axis = b.shape().iter().enumerate().rev().take_while(|&(_, &d)| d == 1).map(|(i, _)| i).last();
+        let blocks = first_unary_axis.map(|f| a.shape()[..f].iter().product::<usize>());
+        let ok = natural(&a) && natural(&b) && a.datum_type() == f32::datum_type() && b.datum_type() == f32::datum_type();
+        let (Some(n_blocks), true) = (blocks, ok) else {
+            let c = match self.kind {
+                ScalarKind::Mul => tract_onnx::tract_core::ops::math::Mul.eval(a, b, f32::datum_type())?,
+                ScalarKind::Max => tract_onnx::tract_core::ops::math::Max.eval(a, b, f32::datum_type())?,
+            };
+            return Ok(tvec!(c.into_tvalue()));
+        };
+        let mut a = a.into_tensor();
+        if a.len() == 0 {
+            return Ok(tvec!(a.into_tvalue()));
+        }
+        let period = a.len().checked_div(n_blocks).unwrap_or(0);
+        ensure!(period > 0 && b.len() == n_blocks && a.len() == period * n_blocks, "FastByScalar shapes do not match");
+        {
+            let bv = b.try_as_plain_ram()?;
+            let bs = bv.as_slice::<f32>()?;
+            let mut av = a.try_as_plain_ram_mut()?;
+            let x = av.as_slice_mut::<f32>()?;
+            if period > 1 && period < 16 {
+                for (c, &s) in x.chunks_exact_mut(period).zip(bs) {
+                    match self.kind {
+                        ScalarKind::Mul => c.iter_mut().for_each(|x| *x *= s),
+                        ScalarKind::Max => c.iter_mut().for_each(|x| *x = if *x > s { *x } else { s }),
+                    }
+                }
+            } else {
+                for (c, &s) in x.chunks_exact_mut(period).zip(bs) {
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: only swapped in where AVX is present.
+                    unsafe {
+                        by_scalar_avx(self.kind, c, s)
+                    };
+                    #[cfg(not(target_arch = "x86_64"))]
+                    c.iter_mut().for_each(|x| *x = by_scalar_kernel(self.kind, *x, s));
+                }
+            }
+        }
+        Ok(tvec!(a.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastByScalar {
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(inputs[0].shape.clone())))
     }
 
     as_op!();
@@ -1971,6 +2146,15 @@ mod tests {
             seed
         };
         let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 100, 1001] {
+            let xs: Vec<f32> = (0..n).map(|i| if i % 7 == 0 { -0.0 } else { (next() as i32) as f32 / 1.0e5 }).collect();
+            let want = tract_ndarray::ArrayView1::from(&xs[..]).sum().to_bits();
+            assert_eq!(unrolled_sum(&xs).to_bits(), want, "scalar, {n} floats");
+            if has_avx() {
+                // SAFETY: AVX is present.
+                assert_eq!(unsafe { unrolled_sum_avx(&xs) }.to_bits(), want, "avx, {n} floats");
+            }
+        }
         let cases: [(&[usize], &[usize]); 5] =
             [(&[1, 5, 7, 9], &[2, 3]), (&[2, 3, 4, 5], &[1, 2, 3]), (&[1, 16, 9, 16], &[2, 3]), (&[1, 3, 1, 2], &[2, 3]), (&[1, 4, 33, 1], &[2, 3])];
         for (shape, axes) in cases {
@@ -2032,6 +2216,91 @@ mod tests {
             for (i, (a, b)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(a.shape(), b.shape());
                 assert!(bits(a) == bits(b), "case {case}, mean {i} differs");
+            }
+        }
+    }
+    /// FastByScalar against tract's OptBinByScalar to the bit: small models whose multiply and
+    /// max tract optimizes into it (long and short blocks, NaN, signed zeros), and the shipped
+    /// model's by-scalar ops.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_by_scalar_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::binary::OptBinByScalar;
+        use tract_onnx::tract_core::ops::math;
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials = [0.0f32, -0.0, f32::NAN, -f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0, -1.0, f32::MIN_POSITIVE / 2.0];
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let mut gen = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let r = next();
+                    if i % 3 == 0 { specials[(r % specials.len() as u64) as usize] } else { (r as i32) as f32 / 3.0e8 }
+                })
+                .collect()
+        };
+        let mut swapped_any = 0;
+        for (a_shape, b_shape) in [([1usize, 16, 9, 16], [1usize, 16, 1, 1]), ([1, 32, 2, 3], [1, 32, 1, 1]), ([1, 8, 5, 7], [1, 1, 1, 1]), ([1, 4, 1, 37], [1, 4, 1, 1])] {
+            for max in [false, true] {
+                let mut model = TypedModel::default();
+                let a = model.add_source("a", f32::fact(a_shape)).unwrap();
+                let b = model.add_source("b", f32::fact(b_shape)).unwrap();
+                let op = if max { math::max() } else { math::mul() };
+                let out = model.wire_node("op", op, &[a, b]).unwrap();
+                model.select_output_outlets(&out).unwrap();
+                let model = model.into_optimized().unwrap();
+                if !model.nodes.iter().any(|n| n.op_as::<OptBinByScalar>().is_some()) {
+                    continue;
+                }
+                let mut fast = model.clone();
+                let swapped = swap_in_fast_by_scalar(&mut fast).unwrap();
+                if swapped == 0 {
+                    continue;
+                }
+                swapped_any += swapped;
+                let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+                for _ in 0..3 {
+                    let av = tract_ndarray::ArrayD::from_shape_vec(a_shape.to_vec(), gen(a_shape.iter().product())).unwrap().into_tensor();
+                    let bv = tract_ndarray::ArrayD::from_shape_vec(b_shape.to_vec(), gen(b_shape.iter().product())).unwrap().into_tensor();
+                    let want = tract_plan.run(tvec!(av.clone().into(), bv.clone().into())).unwrap();
+                    let got = fast_plan.run(tvec!(av.into(), bv.into())).unwrap();
+                    assert_eq!(bits(&got[0]), bits(&want[0]), "{a_shape:?} by {b_shape:?} max {max}");
+                }
+            }
+        }
+        assert!(swapped_any > 0);
+
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let outlets: Vec<OutletId> =
+            model.nodes.iter().filter(|n| n.op_as::<OptBinByScalar>().is_some()).map(|n| OutletId::new(n.id, 0)).collect();
+        assert!(!outlets.is_empty());
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        assert_eq!(swap_in_fast_by_scalar(&mut fast).unwrap(), outlets.len());
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        for case in 0..2 {
+            let v: Vec<f32> = (0..3 * 144 * 256)
+                .map(|_| if case == 0 { (next() % 1000) as f32 / 999.0 } else { (next() as i32) as f32 / 2.0e8 })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert!(bits(a) == bits(b), "case {case}, by-scalar op {i} differs");
             }
         }
     }

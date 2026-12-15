@@ -234,10 +234,7 @@ impl Blur {
         let rendered = match &mut self.renderer {
             Renderer::Cpu(c) => Ok(Some(c.render(memory.expect(CPU_INPUT), smoothed, &soft))),
             #[cfg(feature = "wgpu-backend")]
-            Renderer::Gpu(g) => g.render(smoothed, &soft, read_back).map(|out| {
-                stats.gpu_ms = g.last_gpu_ms();
-                out
-            }),
+            Renderer::Gpu(g) => g.render(smoothed, &soft, read_back).inspect(|_| stats.gpu_ms = g.last_gpu_ms()),
         };
         let out = match rendered {
             Ok(out) => out,
