@@ -439,6 +439,16 @@ in `.pi/extensions/qwen3-coder-tool-calls/`
   a bare `<function=NAME>` block written without `<tool_call>`. A raw quote ends a string only where
   the text after it goes on as JSON, and a key always ends at its first quote.
 
+### On a cloud box
+
+The same session document, bench, targets and experiment tool also run on a fresh cloud machine
+without a GPU, driven by an AI agent session such as a Claude cloud session: `autoresearch-box/` at
+the repository top, which reads person-blur's settings from `autoresearch-box.json` there and runs
+`scripts/claude-experiment.ts` for each experiment, following this folder's
+`person-blur-autoresearch` skill. Its runs start a fresh `.auto/log.jsonl` with their own baseline,
+since counts from different machines are not comparable, and keep no state on the machine; the
+result arrives as a pull request. See [`../autoresearch-box/README.md`](../autoresearch-box/README.md).
+
 ### Runs page
 
 Every run of the night script is kept in a run store, `$AUTORESEARCH_RUNS` (by default
