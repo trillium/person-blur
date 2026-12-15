@@ -116,6 +116,7 @@ impl SelfieSegmenter {
                 .with_input_fact(0, f32::fact([1, 3, height, width]).into())?
                 .into_optimized()?;
             swap_in_fast_resize(&proto, &mut model)?;
+            swap_in_owned_bin(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -282,6 +283,148 @@ fn swap_in_fast_resize(proto: &pb::ModelProto, model: &mut TypedModel) -> Result
         swapped += 1;
     }
     Ok(swapped)
+}
+
+/// Swaps tract's same-shape f32 `Add` and `Mul` nodes (`OptBinUnicast`) for [`OwnedBin`]. Returns
+/// how many it swapped.
+fn swap_in_owned_bin(model: &mut TypedModel) -> Result<usize> {
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let kind = match model.nodes[id].op.name().as_ref() {
+            "OptAddUnicast" => BinKind::Add,
+            "OptMulUnicast" => BinKind::Mul,
+            _ => continue,
+        };
+        let node = &model.nodes[id];
+        if node.inputs.len() != 2 {
+            continue;
+        }
+        let a = model.outlet_fact(node.inputs[0])?;
+        let b = model.outlet_fact(node.inputs[1])?;
+        let out = &node.outputs[0].fact;
+        let f32_dt = f32::datum_type();
+        if a.datum_type != f32_dt || b.datum_type != f32_dt || out.datum_type != f32_dt {
+            continue;
+        }
+        let (Some(sa), Some(sb), Some(so)) = (a.shape.as_concrete(), b.shape.as_concrete(), out.shape.as_concrete())
+        else {
+            continue;
+        };
+        if sa != sb || sa != so {
+            continue;
+        }
+        let shape = sa.to_vec();
+        model.nodes[id].op = Box::new(OwnedBin { kind, shape });
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum BinKind {
+    Add,
+    Mul,
+}
+
+impl BinKind {
+    #[inline(always)]
+    fn apply(self, x: f32, y: f32) -> f32 {
+        match self {
+            BinKind::Add => x + y,
+            BinKind::Mul => x * y,
+        }
+    }
+}
+
+/// An element-wise f32 `a + b` or `a * b` on two inputs of the same shape. tract's
+/// `OptBinUnicast` takes ownership of `a` and computes in place, so when `a` is still needed by
+/// another node (a skip connection) it first deep-copies it. This writes into whichever input
+/// it owns, or into a fresh uninitialized tensor when both are shared, so no input is copied.
+/// Each output is the one IEEE operation `a[i] op b[i]`; add and multiply are commutative to the
+/// bit, so the result does not depend on which buffer receives it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct OwnedBin {
+    kind: BinKind,
+    shape: Vec<usize>,
+}
+
+impl OwnedBin {
+    fn natural(&self, t: &Tensor) -> bool {
+        t.datum_type() == f32::datum_type()
+            && t.shape() == &self.shape[..]
+            && t.len() == self.shape.iter().product::<usize>()
+            && t.strides() == &*Tensor::natural_strides(t.shape())
+    }
+
+    /// `dst[i] = dst[i] op src[i]` when `dst_is_a`, else `dst[i] = src[i] op dst[i]`.
+    fn in_place(&self, dst: &mut [f32], src: &[f32], dst_is_a: bool) {
+        let k = self.kind;
+        if dst_is_a {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = k.apply(*d, *s);
+            }
+        } else {
+            for (d, s) in dst.iter_mut().zip(src) {
+                *d = k.apply(*s, *d);
+            }
+        }
+    }
+}
+
+impl Op for OwnedBin {
+    fn name(&self) -> StaticName {
+        "OwnedBin".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for OwnedBin {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (a, b) = args_2!(inputs);
+        if !self.natural(&a) || !self.natural(&b) {
+            use tract_onnx::tract_core::ops::binary::BinMiniOp;
+            let c = match self.kind {
+                BinKind::Add => tract_onnx::tract_core::ops::math::Add.eval(a, b, f32::datum_type())?,
+                BinKind::Mul => tract_onnx::tract_core::ops::math::Mul.eval(a, b, f32::datum_type())?,
+            };
+            return Ok(tvec!(c.into_tvalue()));
+        }
+        let (mut dst, src, dst_is_a) = if a.is_exclusive() {
+            (a.into_tensor(), b, true)
+        } else if b.is_exclusive() {
+            (b.into_tensor(), a, false)
+        } else {
+            // SAFETY: f32 has no invalid bit patterns, and every value is written below.
+            let mut out = unsafe { Tensor::uninitialized::<f32>(&self.shape)? };
+            {
+                let av = a.try_as_plain_ram()?;
+                let bv = b.try_as_plain_ram()?;
+                let mut ov = out.try_as_plain_ram_mut()?;
+                let k = self.kind;
+                for ((o, x), y) in ov.as_slice_mut::<f32>()?.iter_mut().zip(av.as_slice::<f32>()?).zip(bv.as_slice::<f32>()?) {
+                    *o = k.apply(*x, *y);
+                }
+            }
+            return Ok(tvec!(out.into_tvalue()));
+        };
+        {
+            let sv = src.try_as_plain_ram()?;
+            let mut dv = dst.try_as_plain_ram_mut()?;
+            self.in_place(dv.as_slice_mut::<f32>()?, sv.as_slice::<f32>()?, dst_is_a);
+        }
+        Ok(tvec!(dst.into_tvalue()))
+    }
+}
+
+impl TypedOp for OwnedBin {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.shape)))
+    }
+
+    as_op!();
 }
 
 /// The core `Resize` equivalent to an ONNX Resize node, when it is a plain linear one.
@@ -573,9 +716,54 @@ mod tests {
             .unwrap();
         assert_eq!(swap_in_fast_resize(&sized, &mut model).unwrap(), 3);
         assert!(model.nodes.iter().all(|n| n.op.name() != "Resize"));
+        let owned = swap_in_owned_bin(&mut model).unwrap();
+        eprintln!("owned bin swaps: {owned}; left: {:?}", model.nodes.iter().map(|n| n.op.name().to_string()).filter(|n| n.contains("Unicast")).collect::<Vec<_>>());
+        assert!(owned > 0);
         for n in &model.nodes {
             if let Some(fast) = n.op_as::<FastResize>() {
                 assert!(fast.h.as_ref().unwrap().doubling.is_some() && fast.w.as_ref().unwrap().doubling.is_some());
+            }
+        }
+    }
+    #[test]
+    fn owned_bin_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::binary::BinMiniOp;
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let shape = [3usize, 7, 11];
+        let n: usize = shape.iter().product();
+        let specials = [-0.0f32, 0.0, f32::MIN_POSITIVE / 4.0, -f32::MIN_POSITIVE / 3.0, f32::INFINITY, 1e30, -1e30];
+        let mut gen = |n: usize| -> Tensor {
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    let r = next();
+                    if i % 9 == 0 { specials[(r % specials.len() as u64) as usize] } else { (r as i32) as f32 / 3.0e8 }
+                })
+                .collect();
+            tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), v).unwrap().into_tensor()
+        };
+        for kind in [BinKind::Add, BinKind::Mul] {
+            let op = OwnedBin { kind, shape: shape.to_vec() };
+            // 0: both owned, 1: a shared, 2: b shared, 3: both shared.
+            for mode in 0..4 {
+                let (a, b) = (gen(n), gen(n));
+                let expect = match kind {
+                    BinKind::Add => tract_onnx::tract_core::ops::math::Add.eval(a.clone().into_tvalue(), b.clone().into_tvalue(), f32::datum_type()),
+                    BinKind::Mul => tract_onnx::tract_core::ops::math::Mul.eval(a.clone().into_tvalue(), b.clone().into_tvalue(), f32::datum_type()),
+                }
+                .unwrap();
+                let (a, b) = (a.into_tvalue(), b.into_tvalue());
+                let keep_a = (mode & 1 == 1).then(|| a.clone());
+                let keep_b = (mode & 2 == 2).then(|| b.clone());
+                let got = op.eval(&EvalContext::out_of_plan(), tvec!(a, b)).unwrap().remove(0);
+                let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert_eq!(bits(&got), bits(&expect), "{kind:?} mode {mode}");
+                drop((keep_a, keep_b));
             }
         }
     }
