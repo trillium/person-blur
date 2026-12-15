@@ -119,6 +119,7 @@ impl SelfieSegmenter {
             swap_in_fast_depthwise(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_view_shape(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -427,6 +428,138 @@ impl TypedOp for OwnedBin {
     }
 
     as_op!();
+}
+
+/// Swaps each `IntoShape` whose only consumers are matmul packs (`OptMatMulPack`, which only
+/// read their input) for [`ViewShape`]. Returns how many it swapped.
+fn swap_in_view_shape(model: &mut TypedModel) -> Result<usize> {
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<IntoShape>() else { continue };
+        if op.strides != Tensor::natural_strides(&op.dims) {
+            continue;
+        }
+        let succ = model.outlet_successors(OutletId::new(id, 0));
+        if succ.is_empty() || succ.iter().any(|s| model.nodes[s.node].op.name() != "OptMatMulPack") {
+            continue;
+        }
+        let op = ViewShape { reshape: op.clone() };
+        model.nodes[id].op = Box::new(op);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// tract's `IntoShape` without its copy. `IntoShape` takes ownership of its input to relabel
+/// the shape, so when the input is still needed elsewhere (a skip connection) it first
+/// deep-copies it. This keeps that case's bytes where they are: the output is a tensor of the
+/// new shape whose storage, [`SharedView`], holds the input's `Arc` and reads its plain bytes.
+/// An input this node owns, or one that is not plain contiguous memory, goes through
+/// `IntoShape` itself. The values are the input's, in the same order, either way.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct ViewShape {
+    reshape: IntoShape,
+}
+
+impl Op for ViewShape {
+    fn name(&self) -> StaticName {
+        "ViewShape".into()
+    }
+
+    fn info(&self) -> TractResult<Vec<String>> {
+        self.reshape.info()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for ViewShape {
+    op_out_of_plan!();
+
+    fn eval(&self, ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let input = &inputs[0];
+        if inputs.len() != 1
+            || input.is_exclusive()
+            || input.len() != self.reshape.len
+            || !input.datum_type().is_copy()
+            || input.strides() != &*Tensor::natural_strides(input.shape())
+            || input.as_plain_ram_storage().is_none()
+        {
+            return self.reshape.eval(ctx, inputs);
+        }
+        let dt = input.datum_type();
+        let shared = args_1!(inputs).into_arc_tensor();
+        Ok(tvec!(Tensor::from_storage(dt, &self.reshape.dims, SharedView(shared)).into_tvalue()))
+    }
+}
+
+impl TypedOp for ViewShape {
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        self.reshape.output_facts(inputs)
+    }
+
+    as_op!();
+}
+
+/// Storage that reads another tensor's plain, contiguous bytes under a shape of the same length
+/// ([`ViewShape`]'s output). It never writes them: a caller that asks for mutable or owned bytes
+/// gets its own copy first, so the shared tensor is unchanged whatever reads the view.
+#[derive(Clone, Debug)]
+struct SharedView(Arc<Tensor>);
+
+impl PartialEq for SharedView {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_bytes() == other.0.as_bytes()
+    }
+}
+
+impl Eq for SharedView {}
+
+impl std::fmt::Display for SharedView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SharedView of {:?}", self.0)
+    }
+}
+
+impl TensorStorage for SharedView {
+    fn byte_len(&self) -> usize {
+        self.0.as_bytes().len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.byte_len() == 0
+    }
+
+    fn deep_clone(&self) -> Box<dyn TensorStorage> {
+        Box::new(self.0.as_plain_ram_storage().expect("SharedView of plain storage").clone())
+    }
+
+    fn as_plain_ram(&self) -> Option<&PlainStorage> {
+        self.0.as_plain_ram_storage()
+    }
+
+    fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
+        // Copy on write: the shared tensor is someone else's, so a writer gets its own bytes.
+        Arc::make_mut(&mut self.0).as_plain_ram_storage_mut()
+    }
+
+    fn into_plain_ram(self: Box<Self>) -> Option<PlainStorage> {
+        let tensor = Arc::try_unwrap(self.0).unwrap_or_else(|shared| (*shared).clone());
+        tensor.into_blob().ok().map(PlainStorage::from)
+    }
+
+    fn dyn_hash(&self, state: &mut dyn std::hash::Hasher) {
+        state.write_u8(0);
+        state.write(self.0.as_bytes())
+    }
+
+    fn exotic_fact(&self, _shape: &[usize]) -> TractResult<Option<Box<dyn ExoticFact>>> {
+        Ok(None)
+    }
+
+    fn is_exotic(&self) -> bool {
+        false
+    }
 }
 
 /// Swaps tract's f32 depthwise convolutions (`DepthWiseConv`, NCHW or CHW with leading axes of
@@ -1647,6 +1780,78 @@ mod tests {
             let (a, b) = (bits(&a[0]), bits(&b[0]));
             let first = a.iter().zip(&b).position(|(a, b)| a != b);
             assert!(first.is_none(), "case {case}: first conv differs at {first:?}");
+        }
+    }
+    /// ViewShape relabels a shared input without copying it and gives IntoShape's values; a
+    /// writer to the view gets its own copy, so the shared tensor is unchanged. The whole model
+    /// with every eligible IntoShape swapped matches the model without to the bit.
+    #[test]
+    fn view_shape_matches_tract_to_the_bit() {
+        let reshape = IntoShape { mapping: AxesMapping::natural_for_rank(1, 1, 3).unwrap(), len: 24, dims: tvec!(2, 12), strides: tvec!(12, 1) };
+        let op = ViewShape { reshape: reshape.clone() };
+        let values: Vec<f32> = (0..24).map(|i| if i % 5 == 0 { -0.0 } else { i as f32 * 0.37 - 3.0 }).collect();
+        let shared = tract_ndarray::Array3::from_shape_vec((2, 3, 4), values.clone()).unwrap().into_tensor().into_tvalue();
+        let expected = reshape.eval(&EvalContext::out_of_plan(), tvec!(shared.clone())).unwrap().remove(0);
+        let got = op.eval(&EvalContext::out_of_plan(), tvec!(shared.clone())).unwrap().remove(0);
+        assert!(got.storage_as::<SharedView>().is_some(), "a shared input is viewed, not copied");
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(got.shape(), expected.shape());
+        assert_eq!(got.strides(), expected.strides());
+        assert_eq!(bits(&got), bits(&expected));
+        assert_eq!(got.as_ptr::<f32>().unwrap(), shared.as_ptr::<f32>().unwrap());
+        let mut owned = got.into_tensor();
+        owned.try_as_plain_ram_mut().unwrap().as_slice_mut::<f32>().unwrap()[0] = 9.0;
+        assert_eq!(bits(&shared), values.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), "the shared input is untouched");
+        let exclusive = tract_ndarray::Array3::from_shape_vec((2, 3, 4), values).unwrap().into_tensor().into_tvalue();
+        let got = op.eval(&EvalContext::out_of_plan(), tvec!(exclusive)).unwrap().remove(0);
+        assert!(got.storage_as::<SharedView>().is_none(), "an owned input is relabelled in place");
+        assert_eq!(bits(&got), bits(&expected));
+
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let mut fast = model.clone();
+        assert!(swap_in_view_shape(&mut fast).unwrap() >= 4);
+        // The four reshapes that copied a skip-connection input are among the swapped.
+        let shared: Vec<&str> = fast
+            .nodes
+            .iter()
+            .filter(|n| n.op.name() == "ViewShape" && fast.outlet_successors(n.inputs[0]).len() > 1)
+            .map(|n| n.name.as_str())
+            .collect();
+        assert_eq!(shared.len(), 4, "{shared:?}");
+        let outputs = model.output_outlets().unwrap().to_vec();
+        model.select_output_outlets(&outputs).unwrap();
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let n = 3 * 144 * 256;
+        for case in 0..3 {
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match case {
+                        0 => (seed % 1000) as f32 / 999.0,
+                        1 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                        _ => (seed as i32) as f32 / 2.0e5,
+                    }
+                })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (a, b) in a.iter().zip(&b) {
+                assert_eq!(a.shape(), b.shape());
+                assert!(bits(a) == bits(b), "case {case}: model output differs");
+            }
         }
     }
 }
