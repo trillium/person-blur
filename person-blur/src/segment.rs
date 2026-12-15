@@ -1261,7 +1261,10 @@ fn swap_in_fast_pointwise(model: &mut TypedModel) -> Result<usize> {
         let mut epi = Vec::new();
         for o in &ops[1..ops.len() - 1] {
             let e = match o {
-                ProtoFusedSpec::BinPerCol(v, BinOp::Add, _) => konst(*v).filter(|b| b.len() == n).map(|b| PwEpi::AddPerCol(b.iter().map(|v| v.to_bits()).collect())),
+                // A constant that is not NaN, so `value + acc` and `acc + value` agree to the bit.
+                ProtoFusedSpec::BinPerCol(v, BinOp::Add, _) => konst(*v)
+                    .filter(|b| b.len() == n && !b.iter().any(|v| v.is_nan()))
+                    .map(|b| PwEpi::AddPerCol(b.iter().map(|v| v.to_bits()).collect())),
                 ProtoFusedSpec::BinScalar(v, BinOp::Max) => konst(*v).filter(|s| s.len() == 1).map(|s| PwEpi::Max(s[0].to_bits())),
                 ProtoFusedSpec::BinScalar(v, BinOp::Min) => konst(*v).filter(|s| s.len() == 1).map(|s| PwEpi::Min(s[0].to_bits())),
                 ProtoFusedSpec::AddUnicast(OutputStoreSpec::View { m_axis: Some(ma), n_axis: Some(na), .. }, v, _) => {
@@ -1296,7 +1299,7 @@ fn swap_in_fast_pointwise(model: &mut TypedModel) -> Result<usize> {
         let info = pack.op.info()?.join(" ");
         let axis = |key: &str| info.split(key).nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok());
         let (Some(kax), Some(mnax)) = (axis("k axis: "), axis("mn axis: ")) else { continue };
-        let src = pack.inputs[0];
+        let mut src = pack.inputs[0];
         let src_fact = model.outlet_fact(src)?;
         let Some(s) = src_fact.shape.as_concrete() else { continue };
         if src_fact.datum_type != f32_dt
@@ -1306,6 +1309,19 @@ fn swap_in_fast_pointwise(model: &mut TypedModel) -> Result<usize> {
             || s.iter().enumerate().any(|(i, &d)| i != kax && i != mnax && d != 1)
         {
             continue;
+        }
+        // A reshape that only feeds the pack keeps the values in the same order, so read its
+        // input instead: tract's reshape copies its input when the input feeds another node too.
+        while model.nodes[src.node].op.name() == "IntoShape"
+            && model.nodes[src.node].inputs.len() == 1
+            && model.nodes[src.node].outputs[0].successors.len() == 1
+        {
+            let before = model.nodes[src.node].inputs[0];
+            let f = model.outlet_fact(before)?;
+            if f.datum_type != f32_dt || f.shape.as_concrete().map(|s| s.iter().product::<usize>()) != Some(k * m) {
+                break;
+            }
+            src = before;
         }
         let mut weights = Vec::with_capacity(n * k);
         let mut row = vec![0.0f32; k];
