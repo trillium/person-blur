@@ -37,6 +37,17 @@ pub trait Segmenter: Send {
         fill(&mut rgb)?;
         self.segment_owned(rgb, width, height)
     }
+
+    /// Segments a planar RGB input borrowed only for this call, such as a mapped GPU readback.
+    /// A segmenter may read it in place while its model runs instead of copying it out; this
+    /// default copies it into [`Segmenter::segment_filled`]'s buffer.
+    fn segment_borrowed(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        self.segment_filled(width, height, &mut |out| {
+            ensure!(out.len() == rgb.len(), "segmentation input has the wrong size");
+            out.copy_from_slice(rgb);
+            Ok(())
+        })
+    }
 }
 
 /// Model input and mask size for a frame: `long_side` on the frame's long side and the
@@ -95,7 +106,7 @@ type Plan = std::sync::Arc<TypedSimplePlan>;
 pub struct SelfieSegmenter {
     proto: pb::ModelProto,
     native: (usize, usize),
-    plans: HashMap<(usize, usize), Plan>,
+    plans: HashMap<(usize, usize), (Plan, bool)>,
 }
 
 impl SelfieSegmenter {
@@ -108,6 +119,12 @@ impl SelfieSegmenter {
     }
 
     fn plan(&mut self, width: usize, height: usize) -> Result<&Plan> {
+        Ok(&self.plan_and_borrow(width, height)?.0)
+    }
+
+    /// The plan for this input size, and whether its input goes only to [`FastSpatialConv`],
+    /// which can read a [`BorrowedInput`] in place (any other reader would have to copy it).
+    fn plan_and_borrow(&mut self, width: usize, height: usize) -> Result<&(Plan, bool)> {
         if !self.plans.contains_key(&(width, height)) {
             let mut proto = self.proto.clone();
             retarget_decoder(&mut proto, self.native, (width, height))?;
@@ -120,8 +137,9 @@ impl SelfieSegmenter {
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
             swap_in_view_shape(&mut model)?;
+            let borrows = input_read_by_fast_spatial(&model)?;
             let plan = model.into_runnable()?;
-            self.plans.insert((width, height), plan);
+            self.plans.insert((width, height), (plan, borrows));
         }
         Ok(&self.plans[&(width, height)])
     }
@@ -155,6 +173,21 @@ impl Segmenter for SelfieSegmenter {
             fill(view.as_slice_mut::<f32>()?)?;
         }
         self.run_model(input, width, height)
+    }
+
+    /// Runs the model on `rgb` where it lies when the first conv is [`FastSpatialConv`] and the
+    /// only reader of the input: the input tensor's storage, a [`BorrowedInput`], points at
+    /// `rgb` for this call and is revoked before it returns. Otherwise copies it into the
+    /// model's input tensor.
+    fn segment_borrowed(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
+        if !self.plan_and_borrow(width, height)?.1 {
+            return self.segment_filled(width, height, &mut |out| {
+                out.copy_from_slice(rgb);
+                Ok(())
+            });
+        }
+        BorrowedInput::with_tensor(rgb, &[1, 3, height, width], |input| self.run_model(input, width, height))
     }
 }
 
@@ -559,6 +592,136 @@ impl TensorStorage for SharedView {
 
     fn is_exotic(&self) -> bool {
         false
+    }
+}
+
+/// Whether the model's one input goes to a [`FastSpatialConv`] and nothing else, so a
+/// [`BorrowedInput`] is read in place and never copied.
+fn input_read_by_fast_spatial(model: &TypedModel) -> Result<bool> {
+    let inputs = model.input_outlets()?;
+    let [input] = inputs else { return Ok(false) };
+    let succ = model.outlet_successors(*input);
+    Ok(succ.len() == 1 && succ[0].slot == 0 && model.nodes[succ[0].node].op_as::<FastSpatialConv>().is_some())
+}
+
+/// A planar f32 input borrowed for one model run: tensor storage pointing at the caller's
+/// slice (for the GPU path, the mapped readback), so the model input needs no copy. Only
+/// [`FastSpatialConv`] reads it in place, through [`BorrowedInput::read`]; any other reader
+/// asking for plain bytes gets a copy. The pointer sits behind a mutex and is cleared by the
+/// [`Revoke`] guard in [`BorrowedInput::with_tensor`] before the borrow ends, so a tensor that
+/// outlived the run could only fail to read it, never read freed memory.
+#[derive(Debug)]
+struct BorrowedInput {
+    source: Arc<std::sync::Mutex<Option<RawSlice>>>,
+    len: usize,
+    copy: std::sync::OnceLock<PlainStorage>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RawSlice(*const f32, usize);
+
+// SAFETY: the pointer is only dereferenced under BorrowedInput's mutex while it is set, and it
+// is set only while the slice it was made from is borrowed (see BorrowedInput::tensor).
+unsafe impl Send for RawSlice {}
+unsafe impl Sync for RawSlice {}
+
+/// Clears a [`BorrowedInput`]'s pointer when dropped.
+struct Revoke(Arc<std::sync::Mutex<Option<RawSlice>>>);
+
+impl Drop for Revoke {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl BorrowedInput {
+    /// Runs `f` on a tensor of `shape` over `values`, revoking the tensor's pointer when `f`
+    /// returns or unwinds, while `values` is still borrowed.
+    fn with_tensor<R>(values: &[f32], shape: &[usize], f: impl FnOnce(Tensor) -> R) -> R {
+        assert_eq!(values.len(), shape.iter().product::<usize>());
+        let source = Arc::new(std::sync::Mutex::new(Some(RawSlice(values.as_ptr(), values.len()))));
+        let _revoke = Revoke(source.clone());
+        let storage = BorrowedInput { source, len: values.len(), copy: Default::default() };
+        f(Tensor::from_storage(f32::datum_type(), shape, storage))
+    }
+
+    /// Runs `f` on the borrowed values, or fails once they are revoked.
+    fn read<R>(&self, f: impl FnOnce(&[f32]) -> TractResult<R>) -> TractResult<R> {
+        let source = self.source.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(RawSlice(ptr, len)) = *source else { bail!("borrowed model input read after its run") };
+        // SAFETY: set only while `with_tensor` borrows the slice, and the lock is held for as
+        // long as `f` reads it.
+        f(unsafe { std::slice::from_raw_parts(ptr, len) })
+    }
+
+    fn materialize(&self) -> TractResult<&PlainStorage> {
+        if let Some(copy) = self.copy.get() {
+            return Ok(copy);
+        }
+        let blob = self.read(|x| Tensor::from_shape(&[x.len()], x)?.into_blob())?;
+        Ok(self.copy.get_or_init(|| PlainStorage::from(blob)))
+    }
+}
+
+impl PartialEq for BorrowedInput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.source, &other.source)
+    }
+}
+
+impl Eq for BorrowedInput {}
+
+impl std::fmt::Display for BorrowedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "BorrowedInput of {} f32", self.len)
+    }
+}
+
+impl TensorStorage for BorrowedInput {
+    fn byte_len(&self) -> usize {
+        self.len * 4
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn deep_clone(&self) -> Box<dyn TensorStorage> {
+        Box::new(self.materialize().expect("borrowed model input cloned after its run").clone())
+    }
+
+    fn as_plain_ram(&self) -> Option<&PlainStorage> {
+        self.copy.get()
+    }
+
+    fn as_plain_ram_mut(&mut self) -> Option<&mut PlainStorage> {
+        self.materialize().ok()?;
+        self.copy.get_mut()
+    }
+
+    fn into_plain_ram(self: Box<Self>) -> Option<PlainStorage> {
+        self.materialize().ok()?;
+        self.copy.into_inner()
+    }
+
+    fn dyn_hash(&self, state: &mut dyn std::hash::Hasher) {
+        state.write_usize(Arc::as_ptr(&self.source) as usize)
+    }
+
+    fn exotic_fact(&self, _shape: &[usize]) -> TractResult<Option<Box<dyn ExoticFact>>> {
+        Ok(None)
+    }
+
+    fn is_exotic(&self) -> bool {
+        false
+    }
+
+    fn in_ram(&self) -> bool {
+        self.copy.get().is_some()
+    }
+
+    fn materialize_plain_ram(&self) -> TractResult<&PlainStorage> {
+        self.materialize()
     }
 }
 
@@ -1252,6 +1415,14 @@ impl EvalOp for FastSpatialConv {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let kv = inputs[1].try_as_plain_ram()?;
+        let bv = inputs[2].try_as_plain_ram()?;
+        let (k, b) = (kv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        // A borrowed model input (contiguous by construction) is read where it lies.
+        if let Some(borrowed) = inputs[0].storage_as::<BorrowedInput>() {
+            ensure!(inputs[0].datum_type() == f32::datum_type(), "FastSpatialConv input is not f32");
+            return Ok(tvec!(borrowed.read(|x| self.compute(x, k, b))?.into_tvalue()));
+        }
         let contiguous = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape()) && t.len() == t.shape().iter().product::<usize>();
         let input_owned;
         let input: &Tensor = if contiguous(&inputs[0]) {
@@ -1261,9 +1432,13 @@ impl EvalOp for FastSpatialConv {
             &input_owned
         };
         let xv = input.try_as_plain_ram()?;
-        let kv = inputs[1].try_as_plain_ram()?;
-        let bv = inputs[2].try_as_plain_ram()?;
-        let (x, k, b) = (xv.as_slice::<f32>()?, kv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        Ok(tvec!(self.compute(xv.as_slice::<f32>()?, k, b)?.into_tvalue()))
+    }
+}
+
+impl FastSpatialConv {
+    /// The convolution of `x` (the contiguous input), kernel `k` and bias `b`.
+    fn compute(&self, x: &[f32], k: &[f32], b: &[f32]) -> TractResult<Tensor> {
         let in_len = self.ic * self.plane_i;
         ensure!(x.len() == in_len && k.len() == self.oc * self.ic * self.kvol && b.len() == self.oc, "FastSpatialConv input sizes changed");
         // SAFETY: f32 has no invalid bit patterns; every output point is written by one run
@@ -1322,7 +1497,7 @@ impl EvalOp for FastSpatialConv {
                 }
             }
         }
-        Ok(tvec!(out.into_tvalue()))
+        Ok(out)
     }
 }
 
@@ -1852,6 +2027,48 @@ mod tests {
                 assert_eq!(a.shape(), b.shape());
                 assert!(bits(a) == bits(b), "case {case}: model output differs");
             }
+        }
+    }
+    /// A model input borrowed in place gives the same mask, to the bit, as the copied input;
+    /// where the first conv is FastSpatialConv it is read where it lies. A borrowed tensor
+    /// copies itself for any other reader, and one kept past its run can no longer be read.
+    #[test]
+    fn borrowed_input_matches_tract_to_the_bit() {
+        let values: Vec<f32> = (0..24).map(|i| if i % 5 == 0 { -0.0 } else { i as f32 * 0.37 - 3.0 }).collect();
+        let escaped = BorrowedInput::with_tensor(&values, &[2, 3, 4], |t| {
+            let bits: Vec<u32> = t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect();
+            assert_eq!(bits, values.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+            BorrowedInput::with_tensor(&values, &[24], |u| u)
+        });
+        assert!(escaped.try_as_plain_ram().is_err(), "revoked after its run");
+
+        let mut seg = SelfieSegmenter::load(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let (w, h) = (256, 144);
+        let borrows = seg.plan_and_borrow(w, h).unwrap().1;
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            borrows,
+            std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") && !std::arch::is_x86_feature_detected!("avx512f")
+        );
+        eprintln!("model input borrowed in place: {borrows}");
+        let mut seed = 0x2545f4914f6cdd1du64;
+        for case in 0..3 {
+            let v: Vec<f32> = (0..3 * w * h)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match case {
+                        0 => (seed % 1000) as f32 / 999.0,
+                        1 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                        _ => (seed as i32) as f32 / 2.0e5,
+                    }
+                })
+                .collect();
+            let a = seg.segment(&v, w, h).unwrap();
+            let b = seg.segment_borrowed(&v, w, h).unwrap();
+            let bits = |m: &Mask| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            assert!(bits(&a) == bits(&b), "case {case}: borrowed input changes the mask");
         }
     }
 }

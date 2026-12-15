@@ -199,7 +199,7 @@ impl Blur {
             let t = Instant::now();
             self.latest = Some(match &mut self.renderer {
                 #[cfg(feature = "wgpu-backend")]
-                Renderer::Gpu(g) => self.segmenter.segment_filled(sw, sh, &mut |rgb| g.segmentation_input_into(rgb))?,
+                Renderer::Gpu(g) => g.with_segmentation_input(&mut |rgb| self.segmenter.segment_borrowed(rgb, sw, sh))?,
                 Renderer::Cpu(_) => {
                     let rgb = segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh);
                     self.segmenter.segment_owned(rgb, sw, sh)?

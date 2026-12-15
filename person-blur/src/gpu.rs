@@ -99,6 +99,32 @@ impl GpuContext {
         Ok(data)
     }
 
+    /// Maps `buffer` and runs `f` on its first `n` floats where they lie, then unmaps it. The
+    /// mapping stays alive for the whole call, so `f` may read the slice until it returns.
+    fn with_buffer_f32<R>(&self, buffer: &wgpu::Buffer, n: usize, f: &mut dyn FnMut(&[f32]) -> Result<R>) -> Result<R> {
+        let (tx, rx) = mpsc::channel();
+        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.wait()?;
+        rx.recv().context("map callback dropped")?.map_err(|e| anyhow!("buffer map failed: {e}"))?;
+        let result = (|| {
+            let view = buffer.slice(..).get_mapped_range().map_err(|e| anyhow!("buffer view failed: {e}"))?;
+            ensure!(view.len() >= n * 4, "buffer holds fewer than {n} floats");
+            match bytemuck::try_cast_slice::<u8, f32>(&view[..n * 4]) {
+                Ok(values) => f(values),
+                // A mapping not aligned for f32 (wgpu aligns them, so not expected): copy it.
+                Err(_) => {
+                    let mut values = vec![0.0f32; n];
+                    bytemuck::cast_slice_mut::<f32, u8>(&mut values).copy_from_slice(&view[..n * 4]);
+                    f(&values)
+                }
+            }
+        })();
+        buffer.unmap();
+        result
+    }
+
     /// Maps `buffer` and copies its first `out.len()` floats straight into `out` (every value
     /// written), with one copy out of the mapping in place of a byte copy and then an f32 copy.
     fn read_buffer_f32_into(&self, buffer: &wgpu::Buffer, out: &mut [f32]) -> Result<()> {
@@ -500,6 +526,23 @@ impl GpuRenderer {
     /// [`GpuRenderer::segmentation_input`] written into `out`, which must hold exactly the
     /// planar input (segmentation width * height * 3 floats); every value is written.
     pub fn segmentation_input_into(&mut self, out: &mut [f32]) -> Result<()> {
+        self.submit_segmentation_input()?;
+        let s = self.sized.as_ref().context("no frame uploaded")?;
+        ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
+        self.ctx.read_buffer_f32_into(&s.seg_read, out)
+    }
+
+    /// Runs `f` on the planar segmentation input (see [`GpuRenderer::segmentation_input`])
+    /// where the readback buffer is mapped, without copying it out; the mapping lasts until `f`
+    /// returns.
+    pub fn with_segmentation_input<R>(&mut self, f: &mut dyn FnMut(&[f32]) -> Result<R>) -> Result<R> {
+        self.submit_segmentation_input()?;
+        let s = self.sized.as_ref().context("no frame uploaded")?;
+        self.ctx.with_buffer_f32(&s.seg_read, (s.seg_read.size() / 4) as usize, f)
+    }
+
+    /// Queues the downscale of the current frame and its copy into the readback buffer.
+    fn submit_segmentation_input(&mut self) -> Result<()> {
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
         let view = s.frame_tex.create_view(&Default::default());
@@ -522,8 +565,7 @@ impl GpuRenderer {
         }
         enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
         self.ctx.queue.submit([enc.finish()]);
-        ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
-        self.ctx.read_buffer_f32_into(&s.seg_read, out)
+        Ok(())
     }
 
     fn upload_mask(&self, mask: &Mask, soft: &Mask) {
