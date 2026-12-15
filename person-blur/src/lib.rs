@@ -202,7 +202,7 @@ impl Blur {
                 Renderer::Gpu(g) => g.segmentation_input()?,
                 Renderer::Cpu(_) => segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh),
             };
-            self.latest = Some(self.segmenter.segment(&rgb, sw, sh)?);
+            self.latest = Some(self.segmenter.segment_owned(rgb, sw, sh)?);
             stats.segment_ms = ms(t);
         }
 

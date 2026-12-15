@@ -15,6 +15,12 @@ use crate::mask::Mask;
 /// [0, 1] at `width` x `height`.
 pub trait Segmenter: Send {
     fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask>;
+
+    /// [`Segmenter::segment`] on an input the caller no longer needs, so a segmenter that wants
+    /// an owned buffer can take it without a copy.
+    fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
+        self.segment(&rgb, width, height)
+    }
 }
 
 /// Model input and mask size for a frame: `long_side` on the frame's long side and the
@@ -102,8 +108,13 @@ impl SelfieSegmenter {
 
 impl Segmenter for SelfieSegmenter {
     fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
+        self.segment_owned(rgb.to_vec(), width, height)
+    }
+
+    /// Builds the model's input tensor from the buffer itself rather than a copy of it.
+    fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
         ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
-        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb.to_vec())?.into_tensor();
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb)?.into_tensor();
         let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
         let alphas = outputs[0].to_plain_array_view::<f32>()?;
         ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());

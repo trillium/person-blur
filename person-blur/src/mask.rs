@@ -97,13 +97,14 @@ pub fn blur_mask(mask: &Mask, radius: u32) -> Mask {
             for x in 0..r {
                 dst[x] = edge(x);
             }
-            for (x, out) in dst.iter_mut().enumerate().take(w - r).skip(r) {
-                let taps = &src[x - r..=x + r];
-                let mut acc = 0.0;
-                for (&wk, &v) in weights.iter().zip(taps) {
-                    acc += wk * v;
+            // Interior: tap by tap across the whole row, so the inner loop runs over x and
+            // vectorizes. Each pixel still starts at 0.0 and adds its taps in the same order,
+            // so the sums are the same to the bit.
+            let interior = &mut dst[r..w - r];
+            for (k, &wk) in weights.iter().enumerate() {
+                for (o, &v) in interior.iter_mut().zip(&src[k..k + (w - 2 * r)]) {
+                    *o += wk * v;
                 }
-                *out = acc;
             }
             for x in w - r..w {
                 dst[x] = edge(x);
