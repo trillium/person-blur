@@ -13,7 +13,7 @@
 //       experiment measures the unchanged code as its baseline; after it a change is kept, and
 //       committed, only when instructions_m_per_frame is at least 0.5% below the best kept reading
 //       (best / new >= 1.005, autoresearch.md). Anything else is reverted, except an experiment the
-//       machine had no memory to run: that one is refused, with the change left as it is.
+//       bench could not measure: that one is refused, with the change left as it is.
 //   node scripts/claude-experiment.ts status
 //       The baseline, the best kept reading, the experiments logged and how many are left.
 //
