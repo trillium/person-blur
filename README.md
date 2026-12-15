@@ -10,9 +10,9 @@ low enough to run beside other work. The repository has four parts:
   (`person-blur/capi/include/person_blur.h`) over the mask pipeline.
 - [`obs-person-blur/`](obs-person-blur): **Person Blur**, a video filter for OBS Studio on Apple
   silicon. It uses the C API for the segmentation model and draws the blur with OBS's renderer.
-- [`autoresearch-box/`](autoresearch-box): a throwaway cloud machine that runs one
-  pi-autoresearch session with hosted models on person-blur or any project with a profile file,
-  and opens the best change as a pull request.
+- [`autoresearch-box/`](autoresearch-box): scripts and a skill that let an AI agent session on a
+  fresh cloud machine run one autoresearch session on person-blur or any project with a profile
+  file, and open the best change as a pull request.
 
 ## Build and install the OBS filter
 

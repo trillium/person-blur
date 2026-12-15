@@ -1,24 +1,32 @@
 # Autoresearch box
 
-A throwaway machine that runs one [pi-autoresearch](https://github.com/davebcn87/pi-autoresearch)
-session on any project and hands back the best change as a pull request. person-blur is its
-first project; another repository plugs in with one profile file. It runs on a fresh
-GitHub-hosted runner (`.github/workflows/autoresearch-box.yml`) or any Ubuntu machine.
+Scripts that turn a fresh Linux machine, driven by an AI agent session, into one autoresearch run
+on any project, and hand back the best change as a pull request. A Claude cloud session that
+clones this repository is the intended machine: the session is the agent, so its usage comes out
+of the subscription plan it runs on and the box needs no model API key. person-blur is the first
+project; another repository plugs in with one profile file.
 
-A run has four phases, each a step of the workflow (`run.sh <phase>`, or `run.sh all`):
+## A run
+
+The session follows [`.claude/skills/autoresearch-box/SKILL.md`](../.claude/skills/autoresearch-box/SKILL.md),
+which calls `setup.sh` and then the phases of `run.sh`:
 
 1. **hello**: reports the machine before anything else: CPU, memory, disk, GPU or software
    Vulkan, time and resource limits, network reach, toolchains, which credential names exist
-   (never their values), the agent's models and tools, and whether the tailnet can use a TUN
-   device or must run in userspace (`hello.sh`, also saved as `public/hello.json`).
-2. **prepare**: joins the tailnet, reads the run's whole brief from one bead, leaves the tailnet,
-   clones the project and starts a branch `autoresearch/<time>-box`.
-3. **loop**: installs the project's packages, runs its setup, writes pi-autoresearch's session
-   files (`run.sh project` does only this, so a profile can be checked with no model), and runs
-   rounds of a planner and a worker (`loop.mjs`) until the experiment cap, the deadline or the
-   budget.
-4. **deliver**: pushes the branch and opens a pull request when a change was kept, then joins the
-   tailnet again to post the summary on the bead. It never merges.
+   (never their values), and whether the tailnet can use a TUN device or must run in userspace
+   (`hello.sh`, also saved as `public/hello.json`). The session adds its own model and tools,
+   which a script cannot see.
+2. **prepare**: takes the run's whole brief from one bead, read byte for byte over the tailnet or
+   handed over as a file; clones the project and starts a branch `autoresearch/<time>-box`.
+3. **project**: installs the project's packages, runs its setup, writes the session files in
+   `.auto/` and prints what the agent reads before its first experiment.
+4. **experiment**, once per idea: the agent changes the project, then `run.sh experiment run
+   --description "..."` measures it and keeps or reverts it. The first experiment measures the
+   unchanged code as the baseline.
+5. **deliver**: writes the summary and, when a change was kept, pushes the branch and opens a pull
+   request, or lists the steps for the session to do with its own GitHub access. It never merges;
+   a person reviews the pull request.
+6. **comment**: posts the summary and the pull request's address on the bead.
 
 ## The metric is the run's own
 
@@ -26,25 +34,30 @@ Each run measures its own baseline first, on the same machine, and every figure 
 is a change from that baseline: the project's metric, CPU time, peak memory and wall-clock time.
 Nothing is compared with another machine. Two machines of the same kind read the same build
 differently (0.8% apart on two of GitHub's x86_64 runners for person-blur), so a run refuses to
-start on a pi-autoresearch log that came from elsewhere and always begins a fresh one.
+start on an experiment log that came from elsewhere and always begins a fresh one.
 
 A project whose bench prints its own CPU, memory and wall readings names them in its profile.
 Otherwise the box wraps the bench in `meter.py`, which adds `box_cpu_s`, `box_peak_rss_mb` and
 `box_wall_s` from the operating system's accounting of the bench's processes.
 
-## Models and money
+## The agent and the experiment tool
 
-The planner, a strong hosted model (default `anthropic/claude-opus-5-5`), reads the project and
-the results so far with read-only tools and names up to three changes. The worker, a cheaper one
-(default `anthropic/claude-sonnet-5-5`), makes them through pi-autoresearch's `experiment` tool,
-which measures each and keeps or reverts it. Both run through pi with `--tools`, so each model
-gets only the tools named for it.
+The agent chooses and makes each change. The experiment tool (`experiment.mjs`, through `run.sh
+experiment`) decides what stays, whatever the agent does:
 
-`AUTORESEARCH_BUDGET_USD` (default 20, refused above `AUTORESEARCH_BUDGET_CEILING_USD`, default
-70) is a hard limit: the loop adds up every model turn's cost as it arrives and stops pi the moment
-the run would pass it. pi's own cost figure is used when its provider reports one; otherwise the
-cost comes from the token counts and `prices.json`, and a model with no price stops the run
-rather than spending unmetered. `AUTORESEARCH_MAX_EXPERIMENTS` (default 30) caps experiments.
+- It keeps a change, and commits it on the run's branch, only when the project's checks pass and
+  its metric beats the best kept reading by `keep_margin_pct` (default 0.5%). Anything else is
+  reverted to the last kept commit. A bench that fails or prints no metric is a crash.
+- Only the profile's `scope` may differ from the last commit; never the bench, the session
+  document, the profile, `.auto/` or anything outside the project's folder.
+- It refuses to start an experiment past `AUTORESEARCH_MAX_EXPERIMENTS` (default 30) or after the
+  run's hours (`AUTORESEARCH_HOURS`, default 5), both given to `run.sh hello`.
+- It logs every experiment to `.auto/log.jsonl` in pi-autoresearch 2.4.0's format, which
+  `summary.mjs` reads.
+
+A project with an experiment tool of its own names it in its profile, and `run.sh experiment`
+runs that tool instead, with the run's cap and deadline in `AUTORESEARCH_MAX_EXPERIMENTS`,
+`MAX_EXPERIMENTS` and `AUTORESEARCH_DEADLINE`.
 
 ## Plugging in a project
 
@@ -58,27 +71,45 @@ profile names a folder, a bench that prints `METRIC <name>=<number>`, a goal and
   "bench": "bench.sh",
   "goal": "Make count_primes in primes.py faster while it still returns the same counts.",
   "metric": { "name": "primes_ms", "direction": "lower" },
-  "scope": ["primes.py"]
+  "scope": ["primes.py"],
+  "checks": ["python3 test_primes.py"]
 }
 ```
 
 That is `examples/toy/`, which the tests run. person-blur's profile (`../autoresearch-box.json`)
-also keeps its own session document, tools (`cargo_check`), targets and system packages.
+keeps its own session document, system packages and Rust toolchain, and names its own experiment
+tool, `scripts/claude-experiment.ts`, with the skill that goes with it.
 
-## Running it
+## Starting a run
 
-On GitHub, run the workflow **Autoresearch box** with a bead id, or set the repository variable
-`AUTORESEARCH_NIGHTLY_BEAD` for a nightly run. Locally, with no tailnet or bead:
+A person starts every run; nothing in this repository starts an agent session. Open a Claude cloud
+session on this repository and ask it to follow the `autoresearch-box` skill, naming the project
+(`owner/name`), the experiment cap, the hours and the bead that holds the brief, or pasting the
+brief itself. The session needs push access to the project to open the pull request.
+
+The same commands run on any Ubuntu or Debian machine with an agent session in a clone of this
+repository:
 
 ```sh
-AUTORESEARCH_BRIEF_FILE=brief.md AUTORESEARCH_REPO=owner/name AUTORESEARCH_NO_PUSH=1 \
-  ANTHROPIC_API_KEY=... autoresearch-box/run.sh all
+bash autoresearch-box/setup.sh
+AUTORESEARCH_MAX_EXPERIMENTS=20 AUTORESEARCH_HOURS=3 bash autoresearch-box/run.sh hello
+AUTORESEARCH_BRIEF_FILE=brief.md AUTORESEARCH_REPO=owner/name bash autoresearch-box/run.sh prepare
+bash autoresearch-box/run.sh project
+bash autoresearch-box/run.sh experiment run --description "Baseline"
+# ...the agent's experiments...
+bash autoresearch-box/run.sh deliver
 ```
 
-`run.sh` lists every input. `setup.sh` installs the box's tools on a fresh machine (node, a pinned
-pi, tailscale, the mariadb client), checking each download against its published SHA-256 sum.
+`run.sh` lists every input. `setup.sh` installs the box's tools (node and tailscale, and with root
+or passwordless sudo git, curl, jq, python3 and the mariadb client), checking each download against
+its published SHA-256 sum.
+The run's state lives in `~/.cache/autoresearch-run`, so each phase can be a separate command.
 
-## One-time setup for the workflow
+## Reading the brief from beads (optional)
+
+With `TS_AUTHKEY` and the `BEADS_*` variables in the session's environment, `prepare` reads the
+brief from its bead itself and `comment` posts the summary there. Without them the session hands
+the brief over as a file, and the bead comment comes back in its final report.
 
 **Tailnet.** Merge `tailnet-policy.hujson` into the tailnet's policy, with the beads server's
 address in place of its placeholder: boxes join as `tag:autoresearch` and may open only the beads
@@ -107,40 +138,31 @@ summary and pull request name the bead and that hash, never the brief's words. A
 to the working set of the server's branch, where every reader sees it at once; the next commit
 of the beads store takes it into history.
 
-**Repository secrets:** `ANTHROPIC_API_KEY`, `TS_AUTHKEY`, `BEADS_HOST` (the beads server's
-tailnet address), `BEADS_USER`, `BEADS_PASSWORD`, `BEADS_DATABASE`, and optionally
-`AUTORESEARCH_GH_TOKEN`. **Variables:** optionally `BEADS_PORT` (default 3307),
-`AUTORESEARCH_NIGHTLY_BEAD`, `AUTORESEARCH_NIGHTLY_REPO`, `AUTORESEARCH_BUDGET_USD`,
-`AUTORESEARCH_MAX_EXPERIMENTS` and the two model names.
-
-Without `AUTORESEARCH_GH_TOKEN` the job opens the pull request with its own token, which needs
-**Allow GitHub Actions to create and approve pull requests** (Settings, Actions, General); a pull
-request opened that way starts no workflow runs of its own. A fine-grained token with contents
-and pull-request write access to the project does both, and is needed for a project in another
-repository.
+**Environment:** `TS_AUTHKEY`, `BEADS_HOST` (the beads server's tailnet address), `BEADS_USER`,
+`BEADS_PASSWORD`, `BEADS_DATABASE`, and optionally `BEADS_PORT` (default 3307). With
+`AUTORESEARCH_GH_TOKEN`, a fine-grained token with contents and pull-request write access to the
+project, `deliver` pushes the branch and opens the pull request itself.
 
 ## What stays private
 
-On a public repository the job's log and artifacts are public. The scripts print no brief, plan or
-secret; pi's error output is shown with the brief's lines removed; only the run folder's `public/`
-part (machine report, summary, loop record, pull request link) is uploaded. The brief, the
-planner's plans and pi's session files stay on the runner and go with it.
-
-Each workflow step receives only the secrets it uses: the model key only in the loop step, the
-tailnet key and beads password only in the two beads steps. Within a step, pi and the project's
-setup run with the box's own secrets removed from their environment. The model key has to stay,
-and a model with a file-reading tool can read files the same user can read; keep the key's own
-spending limit at the provider as a second cap.
+The scripts print no brief or secret. The brief stays in the run folder's `private/` part; its
+`public/` part holds what may be shown: the machine report, the summary, the pull request's title
+and address, and the bead comment. The project's setup, checks, bench and experiment tool run with
+the box's own secrets removed from their environment: names starting `TS_`, `BEADS_` or `MYSQL_`,
+and names ending in `TOKEN`, `PASSWORD`, `_PWD`, `SECRET`, `AUTHKEY`, `AUTH_KEY` or `_API_KEY`. The agent itself can read
+whatever its session can, so give a session only the secrets above.
 
 ## Tests
 
 ```sh
-node --test 'autoresearch-box/test/*.test.mjs'  # summary on real person-blur logs, costs, budget and cap
-bash autoresearch-box/test/run.test.sh         # all four phases on the toy project, with a stand-in pi
-bash autoresearch-box/test/tailnet-bead.test.sh  # Linux: a local headscale and Dolt server stand in
+node --test 'autoresearch-box/test/*.test.mjs'   # summaries of real person-blur logs; the experiment tool
+bash autoresearch-box/test/run.test.sh          # a whole run on the toy project, the test as the agent
+bash autoresearch-box/test/tailnet-bead.test.sh # Linux: a local headscale and Dolt server stand in
 ```
 
-The first two run anywhere with node, python3 and git. The third needs Linux and network access:
+The first two run anywhere with node, python3 and git. The experiment tool's tests check its keep
+rule against every decision of a real person-blur night, and its baseline, commits, reverts,
+checks, scope, cap and deadline on the toy project. The third needs Linux and network access:
 it downloads headscale and Dolt, starts both, and checks that a box joins with an ephemeral tagged
 key in both tailnet modes, reads a brief byte for byte, posts a comment, cannot open another port,
 leaves the tailnet and stops its tailscaled when done, can join again, and that a key without the

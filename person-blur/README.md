@@ -441,12 +441,13 @@ in `.pi/extensions/qwen3-coder-tool-calls/`
 
 ### On a cloud box
 
-The same session document, bench, targets and tools also run on a fresh cloud machine without a
-GPU, with hosted models for the planner and the worker: `autoresearch-box/` at the repository top,
-which reads person-blur's settings from `autoresearch-box.json` there. Its runs start a fresh
-`.auto/log.jsonl` with their own baseline, since counts from different machines are not comparable,
-and keep no state on the machine; the result arrives as a pull request. See
-[`../autoresearch-box/README.md`](../autoresearch-box/README.md).
+The same session document, bench, targets and experiment tool also run on a fresh cloud machine
+without a GPU, driven by an AI agent session such as a Claude cloud session: `autoresearch-box/` at
+the repository top, which reads person-blur's settings from `autoresearch-box.json` there and runs
+`scripts/claude-experiment.ts` for each experiment, following this folder's
+`person-blur-autoresearch` skill. Its runs start a fresh `.auto/log.jsonl` with their own baseline,
+since counts from different machines are not comparable, and keep no state on the machine; the
+result arrives as a pull request. See [`../autoresearch-box/README.md`](../autoresearch-box/README.md).
 
 ### Runs page
 
