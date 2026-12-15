@@ -119,6 +119,7 @@ impl SelfieSegmenter {
             swap_in_fast_depthwise(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_fast_hard_swish(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -424,6 +425,119 @@ impl EvalOp for OwnedBin {
 impl TypedOp for OwnedBin {
     fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         Ok(tvec!(f32::fact(&self.shape)))
+    }
+
+    as_op!();
+}
+
+/// Swaps tract's f32 `HardSwish` for [`FastHardSwish`], only on a host where tract runs its
+/// generic kernel (`generic_hardswish_f32_4n`, four floats at a time through the scalar path)
+/// and AVX is there. Returns how many it swapped.
+fn swap_in_fast_hard_swish(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::element_wise::ElementWiseOp;
+    use tract_onnx::tract_core::ops::nn::HardSwish;
+    use tract_onnx::tract_core::tract_linalg::routines::Func;
+    if !has_avx() || Func::Hardswish.ew_f32()?.name() != "generic_hardswish_f32_4n" {
+        return Ok(0);
+    }
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(ew) = model.nodes[id].op_as::<ElementWiseOp>() else { continue };
+        if ew.0.downcast_ref::<HardSwish>().is_none() || ew.1.is_some() || model.nodes[id].inputs.len() != 1 {
+            continue;
+        }
+        let input = model.outlet_fact(model.nodes[id].inputs[0])?;
+        if input.datum_type != f32::datum_type() || model.nodes[id].outputs[0].fact.datum_type != f32::datum_type() {
+            continue;
+        }
+        model.nodes[id].op = Box::new(FastHardSwish);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// tract's generic f32 hard swish, `x * (x + 3).clamp(0, 6) * (1 / 6)` evaluated left to right,
+/// eight floats at a time with AVX. In place on the input when it owns it, as tract does.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastHardSwish;
+
+/// One value of tract's `generic_hardswish_f32_4n`, with the same operations in the same order.
+#[inline(always)]
+fn hard_swish_scalar(x: f32) -> f32 {
+    const INV6: f32 = 1.0 / 6.0;
+    let relu6 = (x + 3.0).clamp(0.0, 6.0);
+    x * relu6 * INV6
+}
+
+/// [`hard_swish_scalar`] over the slice. `clamp(0, 6)` is `max(0, t)` then `min(6, .)` with the
+/// constant first, so a NaN `t` passes through as `f32::clamp` lets it (vmaxps/vminps return
+/// their second operand when either is NaN); for any other `t`, -0.0 included, the two agree.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn hard_swish_avx(x: &mut [f32]) {
+    use std::arch::x86_64::*;
+    let (three, six, zero, inv6) = (_mm256_set1_ps(3.0), _mm256_set1_ps(6.0), _mm256_setzero_ps(), _mm256_set1_ps(1.0 / 6.0));
+    let n = x.len();
+    let p = x.as_mut_ptr();
+    let one = |v: __m256| {
+        let r = _mm256_min_ps(six, _mm256_max_ps(zero, _mm256_add_ps(v, three)));
+        _mm256_mul_ps(_mm256_mul_ps(v, r), inv6)
+    };
+    let mut i = 0;
+    while i + 32 <= n {
+        let (a, b, c, d) = (_mm256_loadu_ps(p.add(i)), _mm256_loadu_ps(p.add(i + 8)), _mm256_loadu_ps(p.add(i + 16)), _mm256_loadu_ps(p.add(i + 24)));
+        _mm256_storeu_ps(p.add(i), one(a));
+        _mm256_storeu_ps(p.add(i + 8), one(b));
+        _mm256_storeu_ps(p.add(i + 16), one(c));
+        _mm256_storeu_ps(p.add(i + 24), one(d));
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(p.add(i), one(_mm256_loadu_ps(p.add(i))));
+        i += 8;
+    }
+    for v in &mut x[i..] {
+        *v = hard_swish_scalar(*v);
+    }
+}
+
+fn hard_swish_in_place(x: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx() {
+        // SAFETY: AVX is present (checked at run time).
+        unsafe { hard_swish_avx(x) };
+        return;
+    }
+    for v in x {
+        *v = hard_swish_scalar(*v);
+    }
+}
+
+impl Op for FastHardSwish {
+    fn name(&self) -> StaticName {
+        "FastHardSwish".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastHardSwish {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, mut inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        // Like tract's ElementWiseOp: take the input (copied only if shared) and map its buffer.
+        let mut t = inputs.remove(0).into_tensor();
+        {
+            let mut tv = t.try_as_plain_ram_mut()?;
+            hard_swish_in_place(tv.as_slice_mut::<f32>()?);
+        }
+        Ok(tvec!(t.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastHardSwish {
+    fn output_facts(&self, inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(inputs[0].clone().without_value()))
     }
 
     as_op!();
@@ -1541,6 +1655,92 @@ mod tests {
                 assert_eq!(bits(&got), bits(&expect), "{kind:?} mode {mode}");
                 drop((keep_a, keep_b));
             }
+        }
+    }
+    /// FastHardSwish against tract's HardSwish op as this host runs it (AVX-512 natively, the
+    /// generic kernel under valgrind) and against the generic formula, to the bit; and the
+    /// shipped model's 11 hard swishes swapped where tract picks the generic kernel.
+    #[test]
+    fn fast_hard_swish_matches_tract_to_the_bit() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials = [
+            -0.0f32, 0.0, 3.0, -3.0, 6.0, -6.0, 1.0, -1.0, 1e30, -1e30, 65504.0, -65504.0, f32::INFINITY, f32::NEG_INFINITY,
+            f32::NAN, -f32::NAN, f32::MIN_POSITIVE / 4.0, -f32::MIN_POSITIVE / 3.0, f32::MAX, f32::MIN,
+            f32::from_bits(3.0f32.to_bits() + 1), f32::from_bits(3.0f32.to_bits() - 1),
+            f32::from_bits((-3.0f32).to_bits() + 1), f32::from_bits((-3.0f32).to_bits() - 1),
+        ];
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        for len in [0usize, 1, 7, 8, 31, 32, 33, 1000, 4099] {
+            for case in 0..3 {
+                let v: Vec<f32> = (0..len)
+                    .map(|i| {
+                        let r = next();
+                        match case {
+                            0 if i % 5 == 0 => specials[(r % specials.len() as u64) as usize],
+                            0 => (r as i32) as f32 / 2.0e8,
+                            1 => (r as i32) as f32 / 1.0e9 * 4.0 - 1.0,
+                            _ => f32::from_bits(r as u32),
+                        }
+                    })
+                    .collect();
+                let expect: Vec<u32> = v.iter().map(|x| hard_swish_scalar(*x).to_bits()).collect();
+                let input = tract_ndarray::Array1::from_vec(v).into_tensor();
+                let by_tract = tract_onnx::tract_core::ops::nn::hard_swish()
+                    .eval(&EvalContext::out_of_plan(), tvec!(input.clone().into_tvalue()))
+                    .unwrap()
+                    .remove(0);
+                let keep = input.clone().into_tvalue();
+                let shared = FastHardSwish.eval(&EvalContext::out_of_plan(), tvec!(keep.clone())).unwrap().remove(0);
+                let owned = FastHardSwish.eval(&EvalContext::out_of_plan(), tvec!(input.into_tvalue())).unwrap().remove(0);
+                let nan_free = |b: &[u32]| b.iter().map(|b| if f32::from_bits(*b).is_nan() { 0x7fc0_0000 } else { *b }).collect::<Vec<_>>();
+                assert_eq!(bits(&owned), expect, "len {len} case {case} vs formula");
+                assert_eq!(bits(&shared), expect, "len {len} case {case} shared");
+                if case == 2 {
+                    // Random bit patterns include signalling NaNs, whose payload tract's
+                    // AVX-512 kernel may quiet from another operand; compare NaN as NaN there.
+                    assert_eq!(nan_free(&bits(&owned)), nan_free(&bits(&by_tract)), "len {len} case {case} vs tract");
+                } else {
+                    assert_eq!(bits(&owned), bits(&by_tract), "len {len} case {case} vs tract");
+                }
+                drop(keep);
+            }
+        }
+
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let outlets: Vec<OutletId> =
+            model.nodes.iter().filter(|n| n.op.name() == "HardSwish").map(|n| OutletId::new(n.id, 0)).collect();
+        assert_eq!(outlets.len(), 11);
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        let swapped = swap_in_fast_hard_swish(&mut fast).unwrap();
+        use tract_onnx::tract_core::tract_linalg::routines::Func;
+        if !has_avx() || Func::Hardswish.ew_f32().unwrap().name() != "generic_hardswish_f32_4n" {
+            assert_eq!(swapped, 0);
+            return;
+        }
+        assert_eq!(swapped, 11);
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        let v: Vec<f32> = (0..3 * 144 * 256).map(|_| (next() % 1000) as f32 / 999.0).collect();
+        let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+        let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+        let b = fast_plan.run(tvec!(input.into())).unwrap();
+        for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+            assert!(bits(a) == bits(b), "hard swish {i} differs");
         }
     }
     /// Every depthwise convolution of the shipped model, run by tract and by FastDepthWise on the
