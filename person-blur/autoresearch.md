@@ -109,3 +109,41 @@ Baseline at 2a39b4c: `instructions_m_per_frame` 87.79, `software_gpu_instruction
 - Ideas not tried yet: cache the per-frame texture views and bind groups in `GpuRenderer::render`
   and `segmentation_input` (target gpu-encode); reuse the f16 scratch buffers in `upload_mask`
   across frames; avoid `rgb.to_vec()` in `segment` by building the tensor from an owned Vec.
+
+### 2026-12-14 night, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), $50 cap
+
+Baseline at 9abd6b9: `instructions_m_per_frame` 86.11, `software_gpu_instructions_m_per_frame`
+640.43, `cpu_ms_per_frame` 74.2, `peak_rss_mb` 2446, `wall_s` 201. Software-GPU numbers.
+5 experiments (baseline included), 2 kept, 2 discarded. Final 83.68 (2.8% fewer). Stopped with
+budget left: what remains in the editable files is about 2% of the main thread (see below).
+
+- Kept, 86.11 to 85.67 (0.51%): two copies of the segmentation input dropped. `Segmenter` gains a
+  provided `segment_owned(Vec<f32>, ..)`, which `SelfieSegmenter` overrides to build the tensor
+  from the Vec itself (no `rgb.to_vec()`); `Blur::run` calls it. `segmentation_input` reads the
+  mapped buffer straight into a `Vec<f32>` (`read_buffer_f32`) instead of a byte Vec and a cast
+  `to_vec`. Commit 5812e4d.
+- Kept, 85.67 to 83.68 (2.4%): `blur_mask` horizontal pass. Interior pixels accumulate tap by tap
+  across the row (x innermost, as the vertical pass already did) instead of a per-pixel reduction
+  over the taps, which could not vectorize. Same start value and tap order, so bit-identical.
+  Commit 97cea90.
+- Discarded, +0.10%: texture views and the five bind groups made once per size in
+  `ensure_sized` instead of every frame. wgpu's bind-group setup is cheap here; not worth retrying.
+- Discarded, +0.20%: one tract `TypedSimpleState` per input size kept across frames (`spawn()`
+  once) instead of `plan.run()`. Session setup is not where tract's time goes.
+
+Where the main thread goes (callgrind_annotate on thread 1 of the count run, at 9abd6b9):
+`SimplePlan::run` 87% inclusive, of which tract's `Resize::eval` 41% (`resample_axis` 33% self,
+plus a `memset` per output element: on the last axis `inner` is 1, so it fills and loops per
+float). Convolutions and matmuls most of the rest; `Tensor::deep_clone` from tract's `IntoShape`
+and binary ops about 2%. `quality::grid` and `MaskReadings::push` (bench side, not editable) about
+5%. `blur_mask` was 3.5% before the change above; upload, render and `segmentation_input` about 2.5%.
+
+Ideas not tried, and why:
+- The big lever is tract's bilinear `Resize` (41%). The fix belongs in tract (a fast path for the
+  last axis, or a version that has one); `Cargo.toml` and the model are off limits for this loop,
+  so it needs the owner's call. Rewriting the graph's Resize nodes would change the model.
+- Running tract's matmuls on worker threads would move instructions off the counted thread without
+  lowering CPU work: it games the metric, so it stays out.
+- Small leftovers, each likely under the 0.5% margin: reuse the f16 scratch Vecs in `upload_mask`;
+  drop the `smoothed` clone in `Blur::run`; a persistent staging buffer for the frame upload (the
+  `write_texture` copy is about 0.6% and one copy stays either way).
