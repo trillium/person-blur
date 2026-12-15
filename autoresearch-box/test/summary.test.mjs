@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { experiments } from "../loop.mjs";
+import { experiments } from "../experiment.mjs";
 import { markdown, summarize } from "../summary.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -42,8 +42,9 @@ test("the baseline is the first kept experiment, not the first logged one, which
 });
 
 test("a kept change that measured worse than the baseline is not offered as the best", () => {
-  // pi-autoresearch leaves keep or discard to the worker. Run 14 of the real night measured 57.06
-  // against the baseline's 56.89 and was discarded; here a worker kept it.
+  // A project's own experiment tool may leave keep or discard to its agent, as pi-autoresearch does.
+  // Run 14 of the real night measured 57.06 against the baseline's 56.89 and was discarded; here an
+  // agent kept it.
   const night = experiments(join(fixtures, "night-log.jsonl"));
   const worse = night.find((e) => e.run === 14);
   const s = summarize([night.find((e) => e.run === 1), { ...worse, status: "keep" }], profile);

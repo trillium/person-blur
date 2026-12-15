@@ -1,8 +1,0 @@
-{
-  "about": "US dollars per million tokens, used only when pi reports no cost for a model turn (a provider entry with no prices). cacheWrite is the one-hour write rate, twice input, so an estimate never falls short of what the turn cost. Keep it in step with the provider's price page; AUTORESEARCH_PRICES names another file.",
-  "models": {
-    "claude-opus-5-5": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 8 },
-    "claude-sonnet-5-5": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 4 },
-    "claude-haiku-5-5": { "input": 0.5, "output": 2.5, "cacheRead": 0.05, "cacheWrite": 1 }
-  }
-}

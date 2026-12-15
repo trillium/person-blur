@@ -4,17 +4,15 @@
 #   autoresearch-box/setup.sh
 #
 #   apt: git curl jq python3 xz-utils mariadb-client   (the project's own packages come from its profile)
-#   node  NODE_VERSION, unless node 22.19 or later is already there (pi needs it)
-#   pi    PI_VERSION of @earendil-works/pi-coding-agent
+#   node  NODE_VERSION, unless node 22.19 or later is already there (it runs TypeScript tools as is)
 #   tailscale and tailscaled, TAILSCALE_VERSION, static binaries
 #
 # Downloads are checked against the publisher's SHA-256 sums. Everything goes under
-# AUTORESEARCH_PREFIX (default ~/.local); on GitHub Actions its bin folder joins the PATH of the
-# later steps.
+# AUTORESEARCH_PREFIX (default ~/.local), whose bin folder the session puts on its PATH; on GitHub
+# Actions it joins the PATH of the later steps.
 set -euo pipefail
 
 NODE_VERSION=${NODE_VERSION:-24.24.0}
-PI_VERSION=${PI_VERSION:-1.10.0}
 TAILSCALE_VERSION=${TAILSCALE_VERSION:-1.106.5}
 prefix=${AUTORESEARCH_PREFIX:-$HOME/.local}
 mkdir -p "$prefix/bin"
@@ -29,9 +27,12 @@ case "$(uname -m)" in
   *) echo "setup: no builds for $(uname -m)" >&2; exit 1 ;;
 esac
 
-if command -v apt-get >/dev/null; then
+# A cloud session may run without root; it then needs the system packages already, and says which.
+if command -v apt-get >/dev/null && { [ "$(id -u)" = 0 ] || sudo -n true 2>/dev/null; }; then
   as_root apt-get update -qq
   as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git curl jq python3 xz-utils ca-certificates mariadb-client >/dev/null
+else
+  for tool in git curl python3 xz mariadb; do command -v "$tool" >/dev/null || echo "setup: no root to install $tool; it is missing" >&2; done
 fi
 
 node_ok() { command -v node >/dev/null && node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=19)?0:1)'; }
@@ -43,11 +44,6 @@ if ! node_ok; then
   tar -xJf "$work/$name" -C "$prefix" --strip-components=1
 fi
 echo "node $(node --version)"
-
-if [ "$(pi --version 2>/dev/null || true)" != "$PI_VERSION" ]; then
-  npm install --global --silent --no-fund --no-audit --prefix "$prefix" "@earendil-works/pi-coding-agent@$PI_VERSION"
-fi
-echo "pi $(pi --version)"
 
 if [ "$(tailscale version 2>/dev/null | head -n 1)" != "$TAILSCALE_VERSION" ]; then
   name=tailscale_${TAILSCALE_VERSION}_$arch.tgz

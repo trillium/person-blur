@@ -4,7 +4,7 @@ only its metric:
 
     python3 autoresearch-box/meter.py <bench command> [args...]
 
-After the command's own output it prints three METRIC lines, which pi-autoresearch keeps beside
+After the command's own output it prints three METRIC lines, which the experiment log keeps beside
 the primary metric of every experiment:
 
     METRIC box_cpu_s=...        user plus system CPU seconds of the command and its children

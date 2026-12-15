@@ -131,9 +131,6 @@ add toolchains ollama "$(version_of ollama --version)"
 # --- credentials: names only, never values
 names=$(env | cut -d= -f1 | grep -E '(_API_KEY|_TOKEN|_SECRET|_AUTHKEY|_AUTH_KEY|PASSWORD|_PWD)$' | grep -vE '^(OLDPWD|PWD)$' | sort | paste -sd ' ' -)
 add credentials env_names "${names:-none}"
-# A workflow gives each step only the secrets it needs, so the report's own step sees none of them;
-# the workflow lists the names it holds for the later steps here instead.
-[ -z "${AUTORESEARCH_SECRET_NAMES:-}" ] || add credentials later_steps "$(echo $AUTORESEARCH_SECRET_NAMES)"
 if git config --get-regexp '^credential\.' >/dev/null 2>&1 || git config --get-regexp 'extraheader' >/dev/null 2>&1; then
   add credentials git_push "a git credential helper or header is configured"
 elif [ -n "${GH_TOKEN:-}${AUTORESEARCH_GH_TOKEN:-}" ]; then
@@ -143,13 +140,10 @@ else
 fi
 
 # --- the agent's tools
-add agent pi "$(version_of pi --version)"
-add agent pi_autoresearch "${AUTORESEARCH_PI_AUTORESEARCH:-npm:pi-autoresearch@2.4.0} (loaded per run)"
-add agent planner_model "${AUTORESEARCH_PLANNER_MODEL:-anthropic/claude-opus-5-5}"
-add agent worker_model "${AUTORESEARCH_WORKER_MODEL:-anthropic/claude-sonnet-5-5}"
-add agent planner_tools "read, grep, find, ls (no edits)"
-add agent worker_tools "${AUTORESEARCH_TOOLS:-read, grep, find, ls, edit, write, experiment* and the profile tools}"
-add agent tool_allowlist "pi runs with --tools, so the model gets only the tools named above"
+# The agent is the session running these scripts, such as a Claude cloud session. A script
+# cannot see its model or tools, so the session adds them to its own report.
+add agent session "the session that runs this script (it names its model and tools itself)"
+add agent experiment_tool "autoresearch-box/run.sh experiment (the project's own tool when its profile names one)"
 add agent claude "$(version_of claude --version)"
 
 # --- Tailscale

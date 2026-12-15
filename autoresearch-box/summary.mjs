@@ -14,7 +14,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { experiments } from "./loop.mjs";
+import { experiments } from "./experiment.mjs";
 
 export const METER_READINGS = { cpu: "box_cpu_s", memory: "box_peak_rss_mb", wall: "box_wall_s" };
 
@@ -83,7 +83,6 @@ export function markdown(s) {
   if (s.bead) lines.push(`Brief: bead \`${s.bead.id}\`, sha256 \`${s.bead.brief_sha256}\` (${s.bead.brief_bytes} bytes).`, "");
   lines.push(
     `${s.experiments} experiments: ${Object.entries(s.counts).map(([k, v]) => `${v} ${k}`).join(", ") || "none"}.`,
-    s.loop ? `Spent $${s.loop.spentUsd.toFixed(2)} of $${s.loop.budgetUsd}; stopped because ${s.loop.stopReason}. Planner ${s.loop.planner}, worker ${s.loop.worker}.` : "",
     "",
   );
   if (!s.baseline) {
@@ -117,7 +116,6 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const profile = JSON.parse(readFileSync(profilePath, "utf8"));
   const s = summarize(experiments(join(workdir, ".auto", "log.jsonl")), profile, {
     bead: optional(join(runDir, "private", "bead.json")),
-    loop: optional(join(runDir, "loop.json")),
   });
   mkdirSync(join(runDir, "public"), { recursive: true });
   writeFileSync(join(runDir, "public", "summary.json"), JSON.stringify(s, null, 2) + "\n");

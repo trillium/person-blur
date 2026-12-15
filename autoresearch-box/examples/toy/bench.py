@@ -1,4 +1,4 @@
-"""Times count_primes and prints the primary metric, primes_ms, for pi-autoresearch.
+"""Times count_primes and prints the primary metric, primes_ms, for the experiment tool.
 
 Exits 1 without the metric when a count is wrong, so a change that breaks the function is a crash.
 """

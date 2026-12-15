@@ -3,40 +3,43 @@
 // a project needs to plug into the box:
 //
 //   {
-//     "workdir": "app",                         folder pi runs in, relative to the repository top
+//     "workdir": "app",                         the project's folder, relative to the repository top
 //     "bench": "scripts/bench.sh",              prints METRIC <name>=<number> lines; relative to workdir
-//     "goal": "Lower parse_ms ...",             one sentence the worker and planner read
+//     "goal": "Lower parse_ms ...",             one sentence the agent reads
 //     "metric": { "name": "parse_ms", "direction": "lower" },
 //     "readings": { "cpu": "...", "memory": "...", "wall": "..." },   optional: the bench's own
 //                                               METRIC names for CPU time, peak memory and wall time;
 //                                               without them the box meter adds box_cpu_s,
 //                                               box_peak_rss_mb and box_wall_s
-//     "session": "autoresearch.md",             optional: the session document pi-autoresearch keeps
-//                                               as .auto/prompt.md; one is written from goal and scope
-//     "scope": ["src/"],                        optional: what the worker may change (written session)
-//     "tools": "read,grep,find,ls,edit,write,experiment*",   optional: the worker's pi tools
-//     "targets": { "file": "targets.json", "env": "TARGET" },  optional: rotate one target per round
-//     "worker_notes": "...",                    optional: one paragraph added to every worker prompt
+//     "session": "autoresearch.md",             optional: the session document, kept as .auto/prompt.md;
+//                                               one is written from goal and scope
+//     "scope": ["src/"],                        optional: what the agent may change (default: any
+//                                               file but the bench, the session document and the profile)
+//     "checks": ["cargo test -q"],              optional: commands that must pass before a change is
+//                                               kept, the quality floor; the box's experiment tool runs them
+//     "keep_margin_pct": 0.5,                   optional: how much better a kept change must measure
+//     "timeout_seconds": 3600,                  optional: the longest one check or bench may take
+//     "experiment": "node scripts/tool.ts",     optional: the project's own experiment tool, used
+//                                               instead of the box's; it logs to .auto/log.jsonl in
+//                                               pi-autoresearch's format
+//     "instructions": "SKILL.md",               optional: the project's own loop instructions for the
+//                                               agent, read instead of the box's
+//     "notes": "...",                           optional: one paragraph the agent reads before it starts
 //     "apt": ["ffmpeg"], "setup": ["cargo build --release"],   optional: run before the baseline
-//     "path": ["~/.cargo/bin"],                 optional: folders put first on PATH for setup and pi
-//     "experiment_seconds": 240,                optional: pi-autoresearch's experimentTimeGoalSeconds.
-//                                               A slower experiment gets the worker told to make
-//                                               measure.sh faster, so keep it well above one reading
+//     "path": ["~/.cargo/bin"],                 optional: folders put first on PATH for setup and experiments
 //     "title_scope": "app"                      optional: the pull request title's scope
 //   }
 //
 //   node profile.mjs check <profile>
 //   node profile.mjs apt|setup|path <profile>                 one item per line
 //   node profile.mjs session <profile> <workdir> <box>        writes .auto/prompt.md and measure.sh
-//   node profile.mjs config <profile> <run-dir> <box>         prints loop.mjs's config
+//   node profile.mjs experiment <profile>                     the project's own experiment tool, if any
+//   node profile.mjs brief <profile>                          what the agent reads before it starts
 //   node profile.mjs title <profile> <summary.json>           the pull request's title
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-
-export const DEFAULT_TOOLS = "read,grep,find,ls,edit,write,experiment*";
-export const PI_AUTORESEARCH = "npm:pi-autoresearch@2.4.0";
 
 const relative = (v) => typeof v === "string" && v !== "" && !v.startsWith("/") && !v.split("/").includes("..");
 
@@ -55,15 +58,16 @@ export function faults(p) {
       if (!/^[A-Za-z0-9_.]+$/.test(p.readings?.[k] ?? "")) out.push(`readings.${k} must be a METRIC name`);
     }
   }
-  if (p.tools !== undefined && !/^[A-Za-z0-9_*,-]+$/.test(p.tools)) out.push("tools must be a comma-separated list of pi tool names");
-  if (p.targets !== undefined && (!relative(p.targets?.file) || !/^[A-Z_][A-Z0-9_]*$/.test(p.targets?.env ?? ""))) {
-    out.push("targets needs a file inside workdir and an env variable name");
-  }
+  if (p.checks !== undefined && !(Array.isArray(p.checks) && p.checks.every((x) => typeof x === "string" && x.trim()))) out.push("checks must list shell commands");
+  if (p.keep_margin_pct !== undefined && !(p.keep_margin_pct >= 0)) out.push("keep_margin_pct must be 0 or more");
+  if (p.timeout_seconds !== undefined && !(p.timeout_seconds > 0)) out.push("timeout_seconds must be above 0");
+  if (p.experiment !== undefined && !(typeof p.experiment === "string" && p.experiment.trim())) out.push("experiment must be a command");
+  if (p.instructions !== undefined && !relative(p.instructions)) out.push("instructions must be a path inside workdir");
+  if (p.notes !== undefined && typeof p.notes !== "string") out.push("notes must be a paragraph");
   if (p.apt !== undefined && !(Array.isArray(p.apt) && p.apt.every((x) => /^[a-z0-9][a-z0-9.+-]*$/.test(x)))) out.push("apt must list Debian package names");
   if (p.setup !== undefined && !(Array.isArray(p.setup) && p.setup.every((x) => typeof x === "string"))) out.push("setup must list shell commands");
   if (p.path !== undefined && !(Array.isArray(p.path) && p.path.every((x) => typeof x === "string" && !x.includes(":")))) out.push("path must list folders");
   if (p.scope !== undefined && !(Array.isArray(p.scope) && p.scope.every((x) => typeof x === "string"))) out.push("scope must list paths");
-  if (p.experiment_seconds !== undefined && !(p.experiment_seconds > 0)) out.push("experiment_seconds must be above 0");
   return out;
 }
 
@@ -77,7 +81,7 @@ export function writtenSession(p) {
     "",
     `Files in scope: ${p.scope?.length ? p.scope.join(", ") : "the project's source files"}. Never edit the benchmark, its inputs or anything under .auto/.`,
     "",
-    "One idea per experiment. A change stays only when experiment keeps it; a discarded idea is not tried again in the same form.",
+    "One idea per experiment. A change stays only when the experiment tool keeps it; a discarded idea is not tried again in the same form.",
     "",
   ].join("\n");
 }
@@ -88,52 +92,19 @@ export function measureScript(p, box) {
   return `#!/bin/bash\n# Written by the autoresearch box from the project's profile.\ncd "$(dirname "$0")/.."\n${run}\n`;
 }
 
-/** pi's extra arguments: pi-autoresearch when the project's own pi settings do not load it, and the box's wait. */
-export function piArgs(workdir, box) {
-  const settings = join(workdir, ".pi", "settings.json");
-  let packages = [];
-  if (existsSync(settings)) {
-    try {
-      packages = JSON.parse(readFileSync(settings, "utf8")).packages ?? [];
-    } catch {
-      packages = [];
-    }
-  }
-  const loads = packages.some((x) => String(typeof x === "string" ? x : x?.source ?? "").startsWith("npm:pi-autoresearch"));
-  return [...(loads ? [] : ["-e", PI_AUTORESEARCH]), "-e", join(box, "pi", "box-wait.ts")];
-}
-
-export function loopConfig(p, workdir, runDir, box, env) {
-  const number = (name, fallback) => {
-    const v = Number(env[name] ?? fallback);
-    if (!Number.isFinite(v) || v <= 0) throw new Error(`${name} must be a number above 0`);
-    return v;
-  };
-  return {
-    workdir,
-    runDir,
-    brief: join(runDir, "private", "brief.md"),
-    agentDir: join(runDir, "pi-agent"),
-    pi: [env.AUTORESEARCH_PI || "pi"],
-    piArgs: piArgs(workdir, box),
-    planner: { model: env.AUTORESEARCH_PLANNER_MODEL || "anthropic/claude-opus-5-5", tools: "read,grep,find,ls" },
-    worker: { model: env.AUTORESEARCH_WORKER_MODEL || "anthropic/claude-sonnet-5-5" },
-    tools: p.tools ?? DEFAULT_TOOLS,
-    goal: p.goal,
-    metric: p.metric,
-    session: p.session ?? null,
-    workerNotes: p.worker_notes ?? null,
-    targets: p.targets ?? null,
-    budgetUsd: number("AUTORESEARCH_BUDGET_USD", 20),
-    reserveUsd: number("AUTORESEARCH_RESERVE_USD", 0.25),
-    maxExperiments: Math.floor(number("AUTORESEARCH_MAX_EXPERIMENTS", 30)),
-    experimentsPerRound: Math.floor(number("AUTORESEARCH_EXPERIMENTS_PER_ROUND", 3)),
-    stalledRounds: Math.floor(number("AUTORESEARCH_STALLED_ROUNDS", 3)),
-    deadline: number("AUTORESEARCH_DEADLINE"),
-    keepEnv: (env.AUTORESEARCH_KEEP_ENV ?? "").split(",").filter(Boolean),
-    autoConfig: p.experiment_seconds ? { experimentTimeGoalSeconds: p.experiment_seconds } : {},
-    prices: JSON.parse(readFileSync(env.AUTORESEARCH_PRICES || join(box, "prices.json"), "utf8")).models,
-  };
+/** What the agent reads before its first experiment: the goal, the rules and how to run one. */
+export function brief(p) {
+  const tool = p.experiment
+    ? `This project has its own experiment tool. \`autoresearch-box/run.sh experiment <arguments>\` runs \`${p.experiment} <arguments>\` in ${p.workdir}${p.instructions ? `; ${p.instructions} there says which arguments and how the loop goes. Follow it` : ""}.`
+    : 'Run one experiment with `autoresearch-box/run.sh experiment run --description "what changed" --hypothesis "why it should help"`, and see where things stand with `autoresearch-box/run.sh experiment status`.';
+  return [
+    `Goal: ${p.goal}`,
+    `Metric: ${p.metric.name}, ${p.metric.direction} is better, measured on this machine against this run's own baseline.`,
+    // A project's own tool holds its own file rules, which its instructions give.
+    ...(p.experiment && !p.scope?.length ? [] : [`Files you may change: ${p.scope?.length ? p.scope.join(", ") : "any file but the bench, the session document and the profile"}.`]),
+    tool,
+    ...(p.notes ? [p.notes] : []),
+  ].join("\n");
 }
 
 export function title(p, summary) {
@@ -156,11 +127,10 @@ function load(path) {
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const [command, path, a, b] = process.argv.slice(2);
   if (!command || !path) {
-    console.error("usage: profile.mjs check|apt|setup|session|config|title <profile> ...");
+    console.error("usage: profile.mjs check|apt|setup|path|session|experiment|brief|title <profile> ...");
     process.exit(2);
   }
   const p = load(path);
-  const workdirOf = () => join(dirname(path), p.workdir);
   switch (command) {
     case "check":
       console.log(`profile ok: ${p.metric.name} (${p.metric.direction} is better) in ${p.workdir}`);
@@ -183,8 +153,11 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
       chmodSync(join(workdir, ".auto", "measure.sh"), 0o755);
       break;
     }
-    case "config":
-      console.log(JSON.stringify(loopConfig(p, workdirOf(), a, b, process.env), null, 2));
+    case "experiment":
+      if (p.experiment) console.log(p.experiment);
+      break;
+    case "brief":
+      console.log(brief(p));
       break;
     case "title":
       console.log(title(p, JSON.parse(readFileSync(a, "utf8"))));
