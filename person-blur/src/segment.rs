@@ -275,12 +275,12 @@ fn swap_in_fast_resize(proto: &pb::ModelProto, model: &mut TypedModel) -> Result
         let input = model.outlet_fact(model.nodes[id].inputs[0])?;
         let output = &model.nodes[id].outputs[0].fact;
         let (Some(i), Some(o)) = (input.shape.as_concrete(), output.shape.as_concrete()) else { continue };
-        // tract drops the batch axis of 1, so the decoder's tensors arrive as CHW.
-        let r = i.len();
-        if input.datum_type != f32::datum_type() || r < 2 || o.len() != r || i[..r - 2] != o[..r - 2] {
+        // tract drops the batch axis of 1, so the decoder's tensors arrive as CHW on x86 and
+        // mostly as HWC (channel last) on arm64; FastResize::new finds the two resized axes.
+        if input.datum_type != f32::datum_type() {
             continue;
         }
-        let fast = FastResize::new(&op, i, (o[r - 2], o[r - 1]))?;
+        let Some(fast) = FastResize::new(&op, i, o)? else { continue };
         model.nodes[id].op = Box::new(fast);
         swapped += 1;
     }
@@ -433,6 +433,11 @@ impl TypedOp for OwnedBin {
 /// 1) for [`FastDepthWise`], taking the geometry from the ONNX Conv of the same name. Returns how
 /// many it swapped.
 fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
+    // FastDepthWise does tract's x86 sums: a separate multiply, then add. On arm64 tract fuses
+    // them (vfmaq_f32) for most outputs, so the swap would change the result there.
+    if !cfg!(target_arch = "x86_64") {
+        return Ok(0);
+    }
     let graph = proto.graph.as_ref().context("model has no graph")?;
     let mut swapped = 0;
     for id in 0..model.nodes.len() {
@@ -1303,22 +1308,37 @@ impl Taps {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct FastResize {
     input: Vec<usize>,
+    /// Index of the H axis; W follows it, and every axis after W (the channels of a
+    /// channel-last tensor) stays as it is.
+    axis: usize,
     output: (usize, usize),
     h: Option<Taps>,
     w: Option<Taps>,
 }
 
 impl FastResize {
-    fn new(op: &Resize, input: &[usize], output: (usize, usize)) -> Result<FastResize> {
-        ensure!(input.len() >= 2, "FastResize needs at least two axes");
-        let h = Taps::plan(op, input[input.len() - 2], output.0)?;
-        let w = Taps::plan(op, input[input.len() - 1], output.1)?;
-        Ok(FastResize { input: input.to_vec(), output, h, w })
+    /// The resized axes are H and W, next to each other: the last two (CHW), or the two before a
+    /// last axis that keeps its size (HWC). tract resamples H then W either way, so each output
+    /// holds the same sums. `None` for any other shape change.
+    fn new(op: &Resize, input: &[usize], output: &[usize]) -> Result<Option<FastResize>> {
+        let r = input.len();
+        if r < 2 || output.len() != r {
+            return Ok(None);
+        }
+        let channel_last = r >= 3 && input[r - 1] == output[r - 1] && input[r - 3..r - 1] != output[r - 3..r - 1];
+        let axis = if channel_last { r - 3 } else { r - 2 };
+        if input[..axis] != output[..axis] || input[axis + 2..] != output[axis + 2..] {
+            return Ok(None);
+        }
+        let h = Taps::plan(op, input[axis], output[axis])?;
+        let w = Taps::plan(op, input[axis + 1], output[axis + 1])?;
+        Ok(Some(FastResize { input: input.to_vec(), axis, output: (output[axis], output[axis + 1]), h, w }))
     }
 
     fn output_shape(&self) -> TVec<usize> {
-        let mut shape: TVec<usize> = self.input[..self.input.len() - 2].into();
-        shape.extend([self.output.0, self.output.1]);
+        let mut shape: TVec<usize> = self.input[..].into();
+        shape[self.axis] = self.output.0;
+        shape[self.axis + 1] = self.output.1;
         shape
     }
 }
@@ -1335,9 +1355,11 @@ impl EvalOp for FastResize {
     op_out_of_plan!();
 
     fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
-        let r = self.input.len();
-        let (h_in, w_in) = (self.input[r - 2], self.input[r - 1]);
+        let (h_in, w_in) = (self.input[self.axis], self.input[self.axis + 1]);
         let (h_out, w_out) = self.output;
+        // Values per W position: 1 for CHW, the channel count for HWC.
+        let inner: usize = self.input[self.axis + 2..].iter().product();
+        let (w_in, w_out_n) = (w_in * inner, w_out * inner);
         ensure!(inputs[0].shape() == &self.input[..], "FastResize input shape changed");
         let view = inputs[0].try_as_plain_ram()?;
         let src = view.as_slice::<f32>()?;
@@ -1345,8 +1367,8 @@ impl EvalOp for FastResize {
         let mut out_view = out.try_as_plain_ram_mut()?;
         let dst = out_view.as_slice_mut::<f32>()?;
         let mut row = vec![0f32; w_in];
-        for (plane, out_plane) in src.chunks_exact(h_in * w_in).zip(dst.chunks_exact_mut(h_out * w_out)) {
-            for (y, out_row) in out_plane.chunks_exact_mut(w_out).enumerate() {
+        for (plane, out_plane) in src.chunks_exact(h_in * w_in).zip(dst.chunks_exact_mut(h_out * w_out_n)) {
+            for (y, out_row) in out_plane.chunks_exact_mut(w_out_n).enumerate() {
                 let line: &[f32] = match &self.h {
                     None => &plane[y * w_in..][..w_in],
                     Some(taps) => {
@@ -1372,6 +1394,19 @@ impl EvalOp for FastResize {
                 };
                 match &self.w {
                     None => out_row.copy_from_slice(line),
+                    Some(taps) if inner > 1 => {
+                        // Channel last: each W position is a run of `inner` values, every one
+                        // the same sum over its taps as below.
+                        for (x, out_px) in out_row.chunks_exact_mut(inner).enumerate() {
+                            for (ch, d) in out_px.iter_mut().enumerate() {
+                                let mut acc = 0.0f32;
+                                for (i, w) in taps.of(x) {
+                                    acc += w * line[i * inner + ch];
+                                }
+                                *d = acc;
+                            }
+                        }
+                    }
                     Some(taps) if taps.doubling.is_some() => {
                         // Exact 2x: outputs 1..2n-1 come in pairs, both reading inputs k and k+1
                         // with fixed weights, so the loop runs over neighbouring input pairs.
@@ -1465,13 +1500,22 @@ mod tests {
             let input = tract_ndarray::Array4::from_shape_vec((1, c, hi, wi), values).unwrap().into_tensor();
             let sizes = tract_ndarray::arr1(&[1i64, c as i64, ho as i64, wo as i64]).into_tensor();
             let expected = op.eval(&EvalContext::out_of_plan(), tvec!(input.clone().into(), sizes.into())).unwrap();
-            let fast = FastResize::new(&op, &[1, c, hi, wi], (ho, wo)).unwrap();
-            let got = fast.eval(&EvalContext::out_of_plan(), tvec!(input.into())).unwrap();
+            let fast = FastResize::new(&op, &[1, c, hi, wi], &[1, c, ho, wo]).unwrap().unwrap();
+            let got = fast.eval(&EvalContext::out_of_plan(), tvec!(input.clone().into())).unwrap();
             let bits = |t: &Tensor| {
                 t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
             };
             assert_eq!(got[0].shape(), expected[0].shape());
             assert_eq!(bits(&got[0]), bits(&expected[0]), "{c}x{hi}x{wi} to {ho}x{wo}");
+            // The same values channel last (HWC), as tract lays them out on arm64.
+            let hwc = input.into_shape(&[c, hi, wi]).unwrap().permute_axes(&[1, 2, 0]).unwrap();
+            let sizes = tract_ndarray::arr1(&[ho as i64, wo as i64, c as i64]).into_tensor();
+            let expected = op.eval(&EvalContext::out_of_plan(), tvec!(hwc.clone().into(), sizes.into())).unwrap();
+            let fast = FastResize::new(&op, &[hi, wi, c], &[ho, wo, c]).unwrap().unwrap();
+            assert_eq!(fast.axis, 0);
+            let got = fast.eval(&EvalContext::out_of_plan(), tvec!(hwc.into())).unwrap();
+            assert_eq!(got[0].shape(), expected[0].shape());
+            assert_eq!(bits(&got[0]), bits(&expected[0]), "HWC {hi}x{wi}x{c} to {ho}x{wo}");
         }
     }
 
@@ -1490,7 +1534,7 @@ mod tests {
             .unwrap();
         assert_eq!(swap_in_fast_resize(&sized, &mut model).unwrap(), 3);
         assert!(model.nodes.iter().all(|n| n.op.name() != "Resize"));
-        assert_eq!(swap_in_fast_depthwise(&sized, &mut model).unwrap(), 11);
+        assert_eq!(swap_in_fast_depthwise(&sized, &mut model).unwrap(), if cfg!(target_arch = "x86_64") { 11 } else { 0 });
         swap_in_fast_spatial(&sized, &mut model).unwrap();
         let owned = swap_in_owned_bin(&mut model).unwrap();
         eprintln!("owned bin swaps: {owned}; left: {:?}", model.nodes.iter().map(|n| n.op.name().to_string()).filter(|n| n.contains("Unicast")).collect::<Vec<_>>());
@@ -1544,7 +1588,9 @@ mod tests {
         }
     }
     /// Every depthwise convolution of the shipped model, run by tract and by FastDepthWise on the
-    /// same inputs, matches to the bit; the inputs include zeros, -0.0 and large values.
+    /// same inputs, matches to the bit; the inputs include zeros, -0.0 and large values. The swap
+    /// is x86-only (see swap_in_fast_depthwise).
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fast_depthwise_matches_tract_to_the_bit() {
         let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
