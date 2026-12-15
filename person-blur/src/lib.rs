@@ -197,12 +197,14 @@ impl Blur {
         stats.upload_ms = ms(t);
         if segment_now {
             let t = Instant::now();
-            let rgb = match &mut self.renderer {
+            self.latest = Some(match &mut self.renderer {
                 #[cfg(feature = "wgpu-backend")]
-                Renderer::Gpu(g) => g.segmentation_input()?,
-                Renderer::Cpu(_) => segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh),
-            };
-            self.latest = Some(self.segmenter.segment_owned(rgb, sw, sh)?);
+                Renderer::Gpu(g) => self.segmenter.segment_filled(sw, sh, &mut |rgb| g.segmentation_input_into(rgb))?,
+                Renderer::Cpu(_) => {
+                    let rgb = segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh);
+                    self.segmenter.segment_owned(rgb, sw, sh)?
+                }
+            });
             stats.segment_ms = ms(t);
         }
 

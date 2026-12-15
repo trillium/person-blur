@@ -23,6 +23,20 @@ pub trait Segmenter: Send {
     fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
         self.segment(&rgb, width, height)
     }
+
+    /// Segments a planar RGB input that `fill` writes, given a buffer of `width * height * 3`
+    /// values. `fill` must write every value: a segmenter may hand it uninitialized memory, so
+    /// it can be the model's own input buffer and the input needs no zeroing or copy.
+    fn segment_filled(
+        &mut self,
+        width: usize,
+        height: usize,
+        fill: &mut dyn FnMut(&mut [f32]) -> Result<()>,
+    ) -> Result<Mask> {
+        let mut rgb = vec![0.0f32; width * height * 3];
+        fill(&mut rgb)?;
+        self.segment_owned(rgb, width, height)
+    }
 }
 
 /// Model input and mask size for a frame: `long_side` on the frame's long side and the
@@ -118,6 +132,30 @@ impl Segmenter for SelfieSegmenter {
     fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
         ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
         let input = tract_ndarray::Array4::from_shape_vec((1, 3, height, width), rgb)?.into_tensor();
+        self.run_model(input, width, height)
+    }
+
+    /// Fills the model's input tensor in place, skipping the zeroed buffer and the copy into
+    /// an aligned tensor that [`Segmenter::segment_owned`] needs.
+    fn segment_filled(
+        &mut self,
+        width: usize,
+        height: usize,
+        fill: &mut dyn FnMut(&mut [f32]) -> Result<()>,
+    ) -> Result<Mask> {
+        // SAFETY: f32 has no invalid bit patterns, and `fill` writes every value (the
+        // Segmenter::segment_filled contract) before the tensor is read.
+        let mut input = unsafe { Tensor::uninitialized::<f32>(&[1, 3, height, width])? };
+        {
+            let mut view = input.try_as_plain_ram_mut()?;
+            fill(view.as_slice_mut::<f32>()?)?;
+        }
+        self.run_model(input, width, height)
+    }
+}
+
+impl SelfieSegmenter {
+    fn run_model(&mut self, input: Tensor, width: usize, height: usize) -> Result<Mask> {
         let outputs = self.plan(width, height)?.run(tvec!(input.into()))?;
         let alphas = outputs[0].to_plain_array_view::<f32>()?;
         ensure!(alphas.len() == width * height, "model returned {} values for {width}x{height}", alphas.len());
