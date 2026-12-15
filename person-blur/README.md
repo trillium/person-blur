@@ -240,7 +240,7 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - It runs the two builds in pairs, one right after the other, the order alternating, and looks only at
   the change within each pair. Load that outlasts a pair falls on both.
 - Each run records its clock (`clock_ghz`: cycles over CPU time), and a pair whose two clocks differ by
-  more than 2% is left out.
+  more than 2% is left out. Linux and virtual machines report no clock, so there every pair counts.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
