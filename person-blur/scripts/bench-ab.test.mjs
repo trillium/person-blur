@@ -55,6 +55,14 @@ test("a change that saves instructions but no time is not faster", () => {
   assert.equal(result.instructions.change_pct.toFixed(1), "-1.4");
 });
 
+test("a machine without counters, such as a Linux or macOS virtual machine, still times the pairs", () => {
+  const uncounted = (run) => ({ ...run, instructions_m_per_frame: null, clock_ghz: null });
+  const pairs = recorded("before-16", "after-18").map(({ base, head }) => ({ base: uncounted(base), head: uncounted(head) }));
+  const result = compare(pairs);
+  assert.equal(result.verdict, "faster");
+  assert.equal(result.instructions, null);
+});
+
 // Runs of one build on an M1 Max at 30 frames a second: median frame ms, and the clock its cycles and
 // CPU time gave. Idle the clock falls between frames; beside 20 busy loops it stays up.
 const IDLE = { frame_p50_ms: 11.04, clock_ghz: 1.55, instructions_m_per_frame: 48.02 };
