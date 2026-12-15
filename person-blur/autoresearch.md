@@ -147,3 +147,43 @@ Ideas not tried, and why:
 - Small leftovers, each likely under the 0.5% margin: reuse the f16 scratch Vecs in `upload_mask`;
   drop the `smoothed` clone in `Blur::run`; a persistent staging buffer for the frame upload (the
   `write_texture` copy is about 0.6% and one copy stays either way).
+
+### 2026-12-14 late, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), $65–70 budget
+
+From 44d8fd0: 83.68 to 39.37 instructions_m per frame (53% fewer) in 6 kept experiments of 12.
+Every kept change is bit-identical to main: unit tests compare against tract to the bit, and a
+30-frame hash of the model output, smoothed mask and GPU output frame matches main both natively
+and under valgrind (the box has AVX-512 natively; valgrind hides it, so tract picks different
+kernels there. Bit tests that depend on the kernel must also be run under `valgrind --tool=none`).
+
+- Kept, 83.68 to 68.26: `FastResize`. tract's bilinear Resize nodes (matched by their ONNX name,
+  rank 3 after optimization) become an op with precomputed taps and the same sums.
+- Kept, 68.26 to 55.14: two-tap path for the resize. Kept, 55.14 to 50.86: exact 2x W pass.
+- Kept, 50.86 to 49.98: `Segmenter::segment_filled`. The GPU readback fills the model's own
+  uninitialized input tensor: no zeroed Vec, no copy.
+- Kept, 49.98 to 49.19: `OwnedBin`. Same-shape f32 Adds write into whichever input they own.
+- Discarded twice, then kept, 49.19 to 42.15: `FastDepthWise`, tract's depthwise sums (bias,
+  then `+ k*x` per in-bounds tap in raster order, separate multiply and add). v1 (66.18) left the
+  narrow planes on scalar edge paths; v2 (72.68) built lane masks per tap in the hot loop. v3
+  precomputes tap offsets and a [block][kx] mask table, runs 4 blocks per tap inside and 2
+  masked blocks at the edges, and splits stride-2 rows into even/odd planes.
+- Discarded, +0.19%: no zero-filled buffers in `blur_mask` and `upload_mask` (the mask is small).
+- Kept, 42.15 to 39.37: `FastSpatialConv`, the dense first conv. It mirrors tract's
+  `DirectSpatialConv` zones and runs (patch rebuilt with `PatchSpec` and checked against the op's
+  `info()`), uses fused multiply-adds exactly where tract's AVX2+FMA `conv_w4` loop does and a
+  separate multiply then add elsewhere. Only swapped when tract would pick that kernel.
+
+How to profile the model: callgrind on the bench binary lost its symbols here; profile a small
+binary that runs the model instead (`valgrind --tool=callgrind ./maskhash 3`) and use
+`callgrind_annotate --tree=caller` for memcpy and deep_clone callers.
+
+Where the model's time goes now (per frame, about 31M): tract's matmuls about 10M, the
+depthwise convs about 8M, the first conv about 2M, the rest small ops and allocation.
+
+Ideas not tried, and why:
+- The 4 `IntoShape` reshapes before 1x1 convs deep-clone their input (about 0.8 MB a frame),
+  because the same tensor feeds a later skip connection. Avoiding it needs a reshaped view or
+  extra plan dependencies; tract's pack keeps the input's Arc between runs, so it is not simple.
+- Fusing the ReLU and HardSwish that follow 7 depthwise convs into `FastDepthWise`: about 0.5%.
+- Changes that are not bit-identical need the owner's call: moving the decoder's Resize past a
+  1x1 conv, or tract's conv knobs.
