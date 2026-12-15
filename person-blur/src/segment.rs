@@ -362,6 +362,15 @@ impl OwnedBin {
     /// `dst[i] = dst[i] op src[i]` when `dst_is_a`, else `dst[i] = src[i] op dst[i]`.
     fn in_place(&self, dst: &mut [f32], src: &[f32], dst_is_a: bool) {
         let k = self.kind;
+        #[cfg(target_arch = "x86_64")]
+        if has_avx() {
+            let n = dst.len().min(src.len());
+            let d = dst.as_mut_ptr();
+            let (a, b) = if dst_is_a { (d as *const f32, src.as_ptr()) } else { (src.as_ptr(), d as *const f32) };
+            // SAFETY: AVX is present; `d`, `a` and `b` hold `n` floats, and `d` is `a` or `b`.
+            unsafe { bin_avx_kind(k, d, a, b, n) };
+            return;
+        }
         if dst_is_a {
             for (d, s) in dst.iter_mut().zip(src) {
                 *d = k.apply(*d, *s);
@@ -371,6 +380,45 @@ impl OwnedBin {
                 *d = k.apply(*s, *d);
             }
         }
+    }
+}
+
+/// `out[i] = a[i] op b[i]` for `i < n`, eight floats at a time with AVX: the same one IEEE add
+/// or multiply per element, `a` as the first operand. `out` may be `a` or `b` (each element is
+/// read before it is written).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn bin_avx<const MUL: bool>(out: *mut f32, a: *const f32, b: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let op = |x: __m256, y: __m256| if MUL { _mm256_mul_ps(x, y) } else { _mm256_add_ps(x, y) };
+    let mut i = 0;
+    while i + 32 <= n {
+        let r0 = op(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)));
+        let r1 = op(_mm256_loadu_ps(a.add(i + 8)), _mm256_loadu_ps(b.add(i + 8)));
+        let r2 = op(_mm256_loadu_ps(a.add(i + 16)), _mm256_loadu_ps(b.add(i + 16)));
+        let r3 = op(_mm256_loadu_ps(a.add(i + 24)), _mm256_loadu_ps(b.add(i + 24)));
+        _mm256_storeu_ps(out.add(i), r0);
+        _mm256_storeu_ps(out.add(i + 8), r1);
+        _mm256_storeu_ps(out.add(i + 16), r2);
+        _mm256_storeu_ps(out.add(i + 24), r3);
+        i += 32;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(out.add(i), op(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i))));
+        i += 8;
+    }
+    while i < n {
+        *out.add(i) = if MUL { *a.add(i) * *b.add(i) } else { *a.add(i) + *b.add(i) };
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn bin_avx_kind(k: BinKind, out: *mut f32, a: *const f32, b: *const f32, n: usize) {
+    match k {
+        BinKind::Add => bin_avx::<false>(out, a, b, n),
+        BinKind::Mul => bin_avx::<true>(out, a, b, n),
     }
 }
 
@@ -407,7 +455,15 @@ impl EvalOp for OwnedBin {
                 let bv = b.try_as_plain_ram()?;
                 let mut ov = out.try_as_plain_ram_mut()?;
                 let k = self.kind;
-                for ((o, x), y) in ov.as_slice_mut::<f32>()?.iter_mut().zip(av.as_slice::<f32>()?).zip(bv.as_slice::<f32>()?) {
+                let (o, x, y) = (ov.as_slice_mut::<f32>()?, av.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+                #[cfg(target_arch = "x86_64")]
+                if has_avx() {
+                    let n = o.len().min(x.len()).min(y.len());
+                    // SAFETY: AVX is present and all three hold `n` floats.
+                    unsafe { bin_avx_kind(k, o.as_mut_ptr(), x.as_ptr(), y.as_ptr(), n) };
+                    return Ok(tvec!(out.into_tvalue()));
+                }
+                for ((o, x), y) in o.iter_mut().zip(x).zip(y) {
                     *o = k.apply(*x, *y);
                 }
             }
