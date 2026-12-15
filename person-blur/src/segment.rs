@@ -119,6 +119,7 @@ impl SelfieSegmenter {
             swap_in_fast_depthwise(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_fast_pointwise(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -1201,6 +1202,405 @@ impl TypedOp for FastSpatialConv {
     as_op!();
 }
 
+/// The tract kernels whose arithmetic [`FastPointwise`] reproduces: each clears its accumulators
+/// to +0.0, adds `a * b` for k = 0, 1, .. with one fused multiply-add per step, then applies the
+/// fused ops in order as `op(value, acc)` (`vaddps acc, value, acc`, `vmaxps acc, value, acc`) and
+/// `acc + c` for a fused add of a matrix.
+const POINTWISE_KERNELS: [&str; 4] = ["fma_mmm_f32_8x8", "fma_mmm_f32_16x6", "fma_mmm_f32_24x4", "fma_mmm_f32_40x2"];
+
+/// Swaps tract's f32 matmuls of the 1x1 convolutions (`OptMatMulPack` of the activation, then
+/// `OptMatMul` against packed constant weights) for [`FastPointwise`], which reads the activation
+/// unpacked. Only where tract picked one of [`POINTWISE_KERNELS`], whose sums it repeats to the
+/// bit, and only for the shapes and fused ops checked below. Returns how many it swapped.
+fn swap_in_fast_pointwise(model: &mut TypedModel) -> Result<usize> {
+    #[cfg(target_arch = "x86_64")]
+    let host_ok = std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let host_ok = false;
+    if !host_ok {
+        return Ok(0);
+    }
+    use tract_onnx::tract_core::ops::matmul::optimized::{MatMulOperand, OptMatMul, ProtoFusedSpec};
+    use tract_onnx::tract_core::tract_linalg::mmm::OutputStoreSpec;
+    use tract_onnx::tract_core::tract_linalg::BinOp;
+    let f32_dt = f32::datum_type();
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<OptMatMul>() else { continue };
+        if op.mmm.len() != 1 || !POINTWISE_KERNELS.contains(&op.mmm[0].name()) || !op.trivial_path || op.c_fact.datum_type != f32_dt {
+            continue;
+        }
+        let (Some(c_shape), Some(cm), Some(cn)) = (op.c_fact.shape.as_concrete(), op.c_m_axis, op.c_n_axis) else { continue };
+        // Output (m, n) at n * m_len + m: the n axis before the m axis, every other axis 1.
+        if cn >= cm || c_shape.iter().enumerate().any(|(i, &d)| i != cm && i != cn && d != 1) {
+            continue;
+        }
+        let (m, n) = (c_shape[cm], c_shape[cn]);
+        let ops = &op.micro_ops;
+        if ops.len() < 2 || m == 0 || n == 0 {
+            continue;
+        }
+        let ProtoFusedSpec::AddMatMul { geo, a: MatMulOperand::Input(act), b: MatMulOperand::Const(w), .. } = &ops[0] else { continue };
+        let Some(k) = geo.k.as_i64().map(|k| k as usize) else { continue };
+        if k == 0 || w.k() != k || w.mn() != n {
+            continue;
+        }
+        let ProtoFusedSpec::Store(oss) = &ops[ops.len() - 1] else { continue };
+        if oss.len() != 1 || !matches!(oss[0], OutputStoreSpec::View { m_axis: Some(a), n_axis: Some(b), .. } if a == cm && b == cn) {
+            continue;
+        }
+        let node = &model.nodes[id];
+        let konst = |slot: usize| -> Option<Vec<f32>> {
+            let fact = model.outlet_fact(*node.inputs.get(slot)?).ok()?;
+            let t = fact.konst.as_ref()?;
+            if t.datum_type() != f32_dt {
+                return None;
+            }
+            Some(t.try_as_plain_ram().ok()?.as_slice::<f32>().ok()?.to_vec())
+        };
+        let mut epi = Vec::new();
+        for o in &ops[1..ops.len() - 1] {
+            let e = match o {
+                ProtoFusedSpec::BinPerCol(v, BinOp::Add, _) => konst(*v).filter(|b| b.len() == n).map(|b| PwEpi::AddPerCol(b.iter().map(|v| v.to_bits()).collect())),
+                ProtoFusedSpec::BinScalar(v, BinOp::Max) => konst(*v).filter(|s| s.len() == 1).map(|s| PwEpi::Max(s[0].to_bits())),
+                ProtoFusedSpec::BinScalar(v, BinOp::Min) => konst(*v).filter(|s| s.len() == 1).map(|s| PwEpi::Min(s[0].to_bits())),
+                ProtoFusedSpec::AddUnicast(OutputStoreSpec::View { m_axis: Some(ma), n_axis: Some(na), .. }, v, _) => {
+                    let fact = node.inputs.get(*v).and_then(|o| model.outlet_fact(*o).ok());
+                    match fact.and_then(|f| (f.datum_type == f32_dt).then_some(f.shape.as_concrete()?.to_vec())) {
+                        Some(s) if *ma != *na
+                            && s.get(*ma) == Some(&m)
+                            && s.get(*na) == Some(&n)
+                            && s.iter().enumerate().all(|(i, &d)| i == *ma || i == *na || d == 1) =>
+                        {
+                            Some(PwEpi::AddUnicast { slot: *v, m_axis: *ma, n_axis: *na })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            match e {
+                Some(e) => epi.push(e),
+                None => break,
+            }
+        }
+        if epi.len() != ops.len() - 2 {
+            continue;
+        }
+        // The activation's pack: its input holds K rows of the m values, natural layout.
+        let pack_outlet = node.inputs[*act];
+        let pack = &model.nodes[pack_outlet.node];
+        if pack.op.name() != "OptMatMulPack" || pack.inputs.len() != 1 || pack.outputs[0].successors.len() != 1 {
+            continue;
+        }
+        let info = pack.op.info()?.join(" ");
+        let axis = |key: &str| info.split(key).nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok());
+        let (Some(kax), Some(mnax)) = (axis("k axis: "), axis("mn axis: ")) else { continue };
+        let src = pack.inputs[0];
+        let src_fact = model.outlet_fact(src)?;
+        let Some(s) = src_fact.shape.as_concrete() else { continue };
+        if src_fact.datum_type != f32_dt
+            || kax >= mnax
+            || s.get(kax) != Some(&k)
+            || s.get(mnax) != Some(&m)
+            || s.iter().enumerate().any(|(i, &d)| i != kax && i != mnax && d != 1)
+        {
+            continue;
+        }
+        let mut weights = Vec::with_capacity(n * k);
+        let mut row = vec![0.0f32; k];
+        let mut ok = true;
+        for j in 0..n {
+            if w.extract_at_mn_f32(j, &mut row).is_err() {
+                ok = false;
+                break;
+            }
+            weights.extend(row.iter().map(|v| v.to_bits()));
+        }
+        if !ok {
+            continue;
+        }
+        let act = *act;
+        let fast = FastPointwise { output: c_shape.to_vec(), act, k, m, n, weights, epi };
+        model.nodes[id].op = Box::new(fast);
+        model.add_edge(src, InletId::new(id, act))?;
+        swapped += 1;
+    }
+    if swapped > 0 {
+        // The packs now feed nothing; drop them from the graph.
+        model.compact()?;
+    }
+    Ok(swapped)
+}
+
+/// One of the ops tract fuses after the matmul, applied in order to every accumulator.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+enum PwEpi {
+    /// `bias[n] + acc` (bits).
+    AddPerCol(Vec<u32>),
+    /// `vmaxps(value, acc)`: `value` if `value > acc`, else `acc`.
+    Max(u32),
+    /// `vminps(value, acc)`: `value` if `value < acc`, else `acc`.
+    Min(u32),
+    /// `acc + c[m, n]`, `c` the op's input `slot`, read at `m_axis` and `n_axis`.
+    AddUnicast { slot: usize, m_axis: usize, n_axis: usize },
+}
+
+/// A 1x1 convolution as tract's matmul computes it (see [`POINTWISE_KERNELS`]), reading the
+/// activation `x[k][m]` straight from its natural layout instead of a packed copy. Each output
+/// `(n, m)` starts at +0.0 and takes one fused multiply-add `x[k][m] * w[n][k]` per k in order,
+/// then the fused ops in order. Twelve vectors of eight m values share each weight broadcast.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastPointwise {
+    output: Vec<usize>,
+    /// The input slot of the activation; the other inputs are the matmul's own.
+    act: usize,
+    k: usize,
+    m: usize,
+    n: usize,
+    /// `w[n][k]`, as bits.
+    weights: Vec<u32>,
+    epi: Vec<PwEpi>,
+}
+
+#[inline(always)]
+fn vmax_like(value: f32, acc: f32) -> f32 {
+    if value > acc { value } else { acc }
+}
+
+#[inline(always)]
+fn vmin_like(value: f32, acc: f32) -> f32 {
+    if value < acc { value } else { acc }
+}
+
+impl FastPointwise {
+    fn w(&self) -> &[f32] {
+        // SAFETY: u32 and f32 have the same size and alignment, and every bit pattern is an f32.
+        unsafe { std::slice::from_raw_parts(self.weights.as_ptr() as *const f32, self.weights.len()) }
+    }
+
+    /// The fused ops on one output value of channel `j` at `i`.
+    #[inline(always)]
+    fn epi_scalar(&self, mut acc: f32, j: usize, i: usize, uni: &[&[f32]]) -> f32 {
+        let mut u = 0;
+        for e in &self.epi {
+            acc = match e {
+                PwEpi::AddPerCol(b) => f32::from_bits(b[j]) + acc,
+                PwEpi::Max(s) => vmax_like(f32::from_bits(*s), acc),
+                PwEpi::Min(s) => vmin_like(f32::from_bits(*s), acc),
+                PwEpi::AddUnicast { .. } => {
+                    u += 1;
+                    acc + uni[u - 1][j * self.m + i]
+                }
+            };
+        }
+        acc
+    }
+
+    /// Outputs `m0..m1` of every channel, one value at a time.
+    fn run_scalar(&self, x: &[f32], out: &mut [f32], uni: &[&[f32]], m0: usize, m1: usize) {
+        let w = self.w();
+        for j in 0..self.n {
+            for i in m0..m1 {
+                let mut acc = 0.0f32;
+                for kk in 0..self.k {
+                    acc = x[kk * self.m + i].mul_add(w[j * self.k + kk], acc);
+                }
+                out[j * self.m + i] = self.epi_scalar(acc, j, i, uni);
+            }
+        }
+    }
+
+    /// `V` vectors of eight outputs of channel `j` from `m0`.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx,fma")]
+    #[inline]
+    unsafe fn tile<const V: usize>(&self, x: *const f32, w: *const f32, out: *mut f32, uni: &[&[f32]], j: usize, m0: usize) {
+        use std::arch::x86_64::*;
+        unsafe {
+            let mut acc = [_mm256_setzero_ps(); V];
+            let mut xp = x.add(m0);
+            let mut kk = 0;
+            // Four k steps per pass, still in k order for every accumulator.
+            while kk + 4 <= self.k {
+                for u in 0..4 {
+                    let wb = _mm256_broadcast_ss(&*w.add(kk + u));
+                    let xr = xp.add(u * self.m);
+                    for v in 0..V {
+                        acc[v] = _mm256_fmadd_ps(_mm256_loadu_ps(xr.add(8 * v)), wb, acc[v]);
+                    }
+                }
+                xp = xp.add(4 * self.m);
+                kk += 4;
+            }
+            while kk < self.k {
+                let wb = _mm256_broadcast_ss(&*w.add(kk));
+                for v in 0..V {
+                    acc[v] = _mm256_fmadd_ps(_mm256_loadu_ps(xp.add(8 * v)), wb, acc[v]);
+                }
+                xp = xp.add(self.m);
+                kk += 1;
+            }
+            let mut u = 0;
+            for e in &self.epi {
+                match e {
+                    PwEpi::AddPerCol(b) => {
+                        let bv = _mm256_set1_ps(f32::from_bits(*b.get_unchecked(j)));
+                        for a in acc.iter_mut() {
+                            *a = _mm256_add_ps(bv, *a);
+                        }
+                    }
+                    PwEpi::Max(s) => {
+                        let sv = _mm256_set1_ps(f32::from_bits(*s));
+                        for a in acc.iter_mut() {
+                            *a = _mm256_max_ps(sv, *a);
+                        }
+                    }
+                    PwEpi::Min(s) => {
+                        let sv = _mm256_set1_ps(f32::from_bits(*s));
+                        for a in acc.iter_mut() {
+                            *a = _mm256_min_ps(sv, *a);
+                        }
+                    }
+                    PwEpi::AddUnicast { .. } => {
+                        let c = uni.get_unchecked(u).as_ptr().add(j * self.m + m0);
+                        u += 1;
+                        for (v, a) in acc.iter_mut().enumerate() {
+                            *a = _mm256_add_ps(*a, _mm256_loadu_ps(c.add(8 * v)));
+                        }
+                    }
+                }
+            }
+            let o = out.add(j * self.m + m0);
+            for (v, a) in acc.iter().enumerate() {
+                _mm256_storeu_ps(o.add(8 * v), *a);
+            }
+        }
+    }
+
+    /// Every output: blocks of 96 m values, channel by channel (the block's activations stay
+    /// in cache), then the vectors left over, then the last m values one at a time.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx,fma")]
+    unsafe fn run_avx(&self, x: &[f32], out: &mut [f32], uni: &[&[f32]]) {
+        unsafe {
+            let (xp, w, op) = (x.as_ptr(), self.w().as_ptr(), out.as_mut_ptr());
+            let mut m0 = 0;
+            while m0 + 96 <= self.m {
+                for j in 0..self.n {
+                    self.tile::<12>(xp, w.add(j * self.k), op, uni, j, m0);
+                }
+                m0 += 96;
+            }
+            let left = (self.m - m0) / 8;
+            if left > 0 {
+                for j in 0..self.n {
+                    let wj = w.add(j * self.k);
+                    match left {
+                        1 => self.tile::<1>(xp, wj, op, uni, j, m0),
+                        2 => self.tile::<2>(xp, wj, op, uni, j, m0),
+                        3 => self.tile::<3>(xp, wj, op, uni, j, m0),
+                        4 => self.tile::<4>(xp, wj, op, uni, j, m0),
+                        5 => self.tile::<5>(xp, wj, op, uni, j, m0),
+                        6 => self.tile::<6>(xp, wj, op, uni, j, m0),
+                        7 => self.tile::<7>(xp, wj, op, uni, j, m0),
+                        8 => self.tile::<8>(xp, wj, op, uni, j, m0),
+                        9 => self.tile::<9>(xp, wj, op, uni, j, m0),
+                        10 => self.tile::<10>(xp, wj, op, uni, j, m0),
+                        _ => self.tile::<11>(xp, wj, op, uni, j, m0),
+                    }
+                }
+                m0 += 8 * left;
+            }
+            if m0 < self.m {
+                self.run_scalar(x, out, uni, m0, self.m);
+            }
+        }
+    }
+}
+
+impl Op for FastPointwise {
+    fn name(&self) -> StaticName {
+        "FastPointwise".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastPointwise {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let contiguous = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape()) && t.len() == t.shape().iter().product::<usize>();
+        let act_owned;
+        let act: &Tensor = if contiguous(&inputs[self.act]) {
+            &inputs[self.act]
+        } else {
+            act_owned = inputs[self.act].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &act_owned
+        };
+        let xv = act.try_as_plain_ram()?;
+        let x = xv.as_slice::<f32>()?;
+        ensure!(x.len() == self.k * self.m, "FastPointwise input size changed");
+        // Each added matrix as [n][m]: borrowed when the tensor already is, else gathered.
+        let mut gathered: Vec<Vec<f32>> = Vec::new();
+        let mut direct: Vec<Option<usize>> = Vec::new();
+        for e in &self.epi {
+            if let PwEpi::AddUnicast { slot, m_axis, n_axis } = e {
+                let t = &inputs[*slot];
+                let view = t.to_plain_array_view::<f32>()?;
+                ensure!(view.shape()[*m_axis] == self.m && view.shape()[*n_axis] == self.n && view.len() == self.m * self.n, "FastPointwise added matrix changed");
+                let st = view.strides();
+                if contiguous(t) && st[*m_axis] == 1 && st[*n_axis] == self.m as isize {
+                    direct.push(Some(*slot));
+                } else {
+                    let mut g = vec![0.0f32; self.m * self.n];
+                    for (ix, v) in view.indexed_iter() {
+                        g[ix[*n_axis] * self.m + ix[*m_axis]] = *v;
+                    }
+                    direct.push(None);
+                    gathered.push(g);
+                }
+            }
+        }
+        let views: Vec<_> = direct.iter().filter_map(|d| d.map(|s| inputs[s].try_as_plain_ram())).collect::<TractResult<_>>()?;
+        let mut uni: Vec<&[f32]> = Vec::with_capacity(direct.len());
+        let (mut vi, mut gi) = (0, 0);
+        for d in &direct {
+            if d.is_some() {
+                uni.push(views[vi].as_slice::<f32>()?);
+                vi += 1;
+            } else {
+                uni.push(&gathered[gi]);
+                gi += 1;
+            }
+        }
+        // SAFETY: f32 has no invalid bit patterns, and every output is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?;
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: the swap checked AVX and FMA; every read and write is inside x, the
+            // weights, the added matrices and the output (sizes checked above).
+            unsafe {
+                self.run_avx(x, o, &uni)
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            self.run_scalar(x, o, &uni, 0, self.m);
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastPointwise {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
+
 /// The core `Resize` equivalent to an ONNX Resize node, when it is a plain linear one.
 fn linear_resize(node: &pb::NodeProto) -> Option<Resize> {
     let attr = |name: &str| node.attribute.iter().find(|a| a.name == name);
@@ -1647,6 +2047,74 @@ mod tests {
             let (a, b) = (bits(&a[0]), bits(&b[0]));
             let first = a.iter().zip(&b).position(|(a, b)| a != b);
             assert!(first.is_none(), "case {case}: first conv differs at {first:?}");
+        }
+    }
+
+    /// Every 1x1-convolution matmul tract runs on one of the kernels FastPointwise mirrors, run
+    /// by tract and by FastPointwise on the same inputs, matches to the bit. Natively (AVX-512)
+    /// only the layers tract gives its AVX2+FMA 40x2 kernel are swapped; under valgrind (AVX2+FMA)
+    /// all the spatial ones.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fast_pointwise_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let names: Vec<String> = model
+            .nodes
+            .iter()
+            .filter(|n| n.op_as::<OptMatMul>().is_some_and(|op| op.mmm.len() == 1 && POINTWISE_KERNELS.contains(&op.mmm[0].name())))
+            .map(|n| n.name.clone())
+            .collect();
+        let outlets: Vec<OutletId> = model.nodes.iter().filter(|n| names.contains(&n.name)).map(|n| OutletId::new(n.id, 0)).collect();
+        if !(std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("fma")) {
+            assert_eq!(swap_in_fast_pointwise(&mut model.clone()).unwrap(), 0);
+            return;
+        }
+        assert!(!outlets.is_empty());
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        let swapped = swap_in_fast_pointwise(&mut fast).unwrap();
+        eprintln!("pointwise swaps: {swapped} of {}", outlets.len());
+        assert_eq!(swapped, outlets.len());
+        let packs = |m: &TypedModel| m.nodes.iter().filter(|n| n.op.name() == "OptMatMulPack").count();
+        assert_eq!(packs(&fast) + swapped, packs(&model), "every swapped matmul's pack is gone");
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let n = 3 * 144 * 256;
+        for case in 0..5 {
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match case {
+                        0 => 0.0,
+                        1 => (seed % 1000) as f32 / 999.0,
+                        2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                        3 => (seed as i32) as f32 / 2.0e5,
+                        _ => f32::from_bits((seed as u32 & 0x807f_ffff) | 0x3c00_0000 | ((seed >> 40) as u32 & 0x0f80_0000)),
+                    }
+                })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(a.shape(), b.shape());
+                let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                let (a, b) = (bits(a), bits(b));
+                let first = a.iter().zip(&b).position(|(a, b)| a != b);
+                assert!(first.is_none(), "case {case}: pointwise {i} ({}) differs at {first:?}", names[i]);
+            }
         }
     }
 }
