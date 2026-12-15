@@ -1345,6 +1345,51 @@ impl EvalOp for FastResize {
         let mut out_view = out.try_as_plain_ram_mut()?;
         let dst = out_view.as_slice_mut::<f32>()?;
         let mut row = vec![0f32; w_in];
+        let avx = has_avx();
+        #[cfg(target_arch = "x86_64")]
+        if let (true, Some(ht), Some(wt)) = (avx && w_in >= 9, &self.h, &self.w) {
+            if let (true, Some(weights)) = (ht.pairs().is_some(), wt.doubling) {
+                // The decoder's case: two taps per output row, exact 2x along W. One AVX pass
+                // per row, with each row's taps and the W edges looked up once per eval.
+                let rows: Vec<RowTaps> = (0..h_out)
+                    .map(|y| {
+                        let ((i0, w0), (i1, w1)) = ht.pair(y);
+                        assert!(i0 < h_in && i1 < h_in);
+                        (i0 * w_in, w0, i1 * w_in, w1)
+                    })
+                    .collect();
+                let edge = |x: usize| {
+                    let ((i0, w0), (i1, w1)) = wt.pair(x);
+                    assert!(i0 < w_in && i1 < w_in);
+                    (i0, w0, i1, w1)
+                };
+                assert!(w_out == 2 * w_in && src.len() % (h_in * w_in) == 0 && dst.len() == src.len() / (h_in * w_in) * h_out * w_out);
+                // SAFETY: AVX checked above; the asserts bound every row offset and edge index,
+                // and the buffers hold `planes` whole planes in and out.
+                unsafe {
+                    resize_2x_avx(
+                        src.as_ptr(),
+                        dst.as_mut_ptr(),
+                        src.len() / (h_in * w_in),
+                        h_in * w_in,
+                        w_in,
+                        &rows,
+                        weights.map(f32::from_bits),
+                        [edge(0), edge(w_out - 1)],
+                        row.as_mut_ptr(),
+                    )
+                };
+                drop(out_view);
+                return Ok(tvec!(out.into_tvalue()));
+            }
+        }
+        // The two edge outputs of an exact 2x W pass, looked up once rather than per row.
+        let edges: Vec<(usize, (usize, f32), (usize, f32))> = match &self.w {
+            Some(taps) if taps.doubling.is_some() => {
+                [0, w_out - 1].iter().map(|&x| { let (a, b) = taps.pair(x); (x, a, b) }).collect()
+            }
+            _ => Vec::new(),
+        };
         for (plane, out_plane) in src.chunks_exact(h_in * w_in).zip(dst.chunks_exact_mut(h_out * w_out)) {
             for (y, out_row) in out_plane.chunks_exact_mut(w_out).enumerate() {
                 let line: &[f32] = match &self.h {
@@ -1354,9 +1399,7 @@ impl EvalOp for FastResize {
                             // The same two additions as the loop below, in one pass.
                             Some(((i0, w0), (i1, w1))) => {
                                 let (a, b) = (&plane[i0 * w_in..][..w_in], &plane[i1 * w_in..][..w_in]);
-                                for ((d, a), b) in row.iter_mut().zip(a).zip(b) {
-                                    *d = (0.0 + w0 * a) + w1 * b;
-                                }
+                                blend_rows(a, b, w0, w1, &mut row, avx);
                             }
                             None => {
                                 row.fill(0.0);
@@ -1375,16 +1418,12 @@ impl EvalOp for FastResize {
                     Some(taps) if taps.doubling.is_some() => {
                         // Exact 2x: outputs 1..2n-1 come in pairs, both reading inputs k and k+1
                         // with fixed weights, so the loop runs over neighbouring input pairs.
-                        let [o0, o1, e0, e1] = taps.doubling.unwrap().map(f32::from_bits);
+                        let weights = taps.doubling.unwrap().map(f32::from_bits);
                         let last = w_out - 1;
-                        for x in [0, last] {
-                            let ((i0, w0), (i1, w1)) = taps.pair(x);
+                        for &(x, (i0, w0), (i1, w1)) in &edges {
                             out_row[x] = (0.0 + w0 * line[i0]) + w1 * line[i1];
                         }
-                        for (o, t) in out_row[1..last].chunks_exact_mut(2).zip(line.windows(2)) {
-                            o[0] = (0.0 + o0 * t[0]) + o1 * t[1];
-                            o[1] = (0.0 + e0 * t[0]) + e1 * t[1];
-                        }
+                        double_row(line, weights, &mut out_row[1..last], avx);
                     }
                     Some(taps) if taps.pairs().is_some() => {
                         for (d, ((i0, w0), (i1, w1))) in out_row.iter_mut().zip(taps.pairs().unwrap()) {
@@ -1405,6 +1444,162 @@ impl EvalOp for FastResize {
         }
         drop(out_view);
         Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+/// `d = (0.0 + w0 * a) + w1 * b` for each element, the H pass of [`FastResize`]: separate multiply
+/// and add in that order, eight lanes at a time when AVX is there.
+fn blend_rows(a: &[f32], b: &[f32], w0: f32, w1: f32, d: &mut [f32], avx: bool) {
+    let n = d.len();
+    assert!(a.len() == n && b.len() == n);
+    #[cfg(target_arch = "x86_64")]
+    if avx && n >= 8 {
+        // SAFETY: AVX checked by the caller; every access is within the n-long slices.
+        unsafe { blend_rows_avx(a.as_ptr(), b.as_ptr(), w0, w1, d.as_mut_ptr(), n) };
+        return;
+    }
+    let _ = avx;
+    for ((d, a), b) in d.iter_mut().zip(a).zip(b) {
+        *d = (0.0 + w0 * a) + w1 * b;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn blend_rows_avx(a: *const f32, b: *const f32, w0: f32, w1: f32, d: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let (zero, v0, v1) = (_mm256_setzero_ps(), _mm256_set1_ps(w0), _mm256_set1_ps(w1));
+    let at = |i: usize| {
+        let x = _mm256_add_ps(zero, _mm256_mul_ps(v0, _mm256_loadu_ps(a.add(i))));
+        _mm256_storeu_ps(d.add(i), _mm256_add_ps(x, _mm256_mul_ps(v1, _mm256_loadu_ps(b.add(i)))));
+    };
+    let mut i = 0;
+    while i + 8 <= n {
+        at(i);
+        i += 8;
+    }
+    if i < n {
+        // One overlapping vector for the tail: it rewrites the same values.
+        at(n - 8);
+    }
+}
+
+/// The interior of an exact 2x W pass of [`FastResize`]: for each neighbouring input pair
+/// `t = line[k], line[k + 1]`, `out[2k] = (0.0 + o0 * t0) + o1 * t1` and
+/// `out[2k + 1] = (0.0 + e0 * t0) + e1 * t1`, with `weights = [o0, o1, e0, e1]`.
+fn double_row(line: &[f32], weights: [f32; 4], out: &mut [f32], avx: bool) {
+    let n = line.len() - 1;
+    assert!(out.len() == 2 * n);
+    #[cfg(target_arch = "x86_64")]
+    if avx && n >= 8 {
+        // SAFETY: AVX checked by the caller; reads line[..n + 1] and writes out[..2n].
+        unsafe { double_row_avx(line.as_ptr(), weights, out.as_mut_ptr(), n) };
+        return;
+    }
+    let _ = avx;
+    let [o0, o1, e0, e1] = weights;
+    for (o, t) in out.chunks_exact_mut(2).zip(line.windows(2)) {
+        o[0] = (0.0 + o0 * t[0]) + o1 * t[1];
+        o[1] = (0.0 + e0 * t[0]) + e1 * t[1];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn double_row_avx(line: *const f32, [o0, o1, e0, e1]: [f32; 4], out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let (vo0, vo1, ve0, ve1) = (_mm256_set1_ps(o0), _mm256_set1_ps(o1), _mm256_set1_ps(e0), _mm256_set1_ps(e1));
+    let at = |k: usize| {
+        let t0 = _mm256_loadu_ps(line.add(k));
+        let t1 = _mm256_loadu_ps(line.add(k + 1));
+        let odd = _mm256_add_ps(_mm256_add_ps(zero, _mm256_mul_ps(vo0, t0)), _mm256_mul_ps(vo1, t1));
+        let even = _mm256_add_ps(_mm256_add_ps(zero, _mm256_mul_ps(ve0, t0)), _mm256_mul_ps(ve1, t1));
+        // [o0 e0 o1 e1 | o4 e4 o5 e5] and [o2 e2 o3 e3 | o6 e6 o7 e7].
+        let lo = _mm256_unpacklo_ps(odd, even);
+        let hi = _mm256_unpackhi_ps(odd, even);
+        _mm256_storeu_ps(out.add(2 * k), _mm256_permute2f128_ps::<0x20>(lo, hi));
+        _mm256_storeu_ps(out.add(2 * k + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+    };
+    let mut k = 0;
+    while k + 8 <= n {
+        at(k);
+        k += 8;
+    }
+    if k < n {
+        // One overlapping block for the tail: it rewrites the same values.
+        at(n - 8);
+    }
+}
+
+/// Input offset and weight of both taps of one output row: `(i0 * w_in, w0, i1 * w_in, w1)`.
+type RowTaps = (usize, f32, usize, f32);
+
+/// [`FastResize`] for two taps per output row and an exact 2x W pass: per output row, the H
+/// blend `(0.0 + w0 * a) + w1 * b` into `row`, then the 2x W pass of [`double_row`] and the two
+/// edge outputs, each `(0.0 + w0 * line[i0]) + w1 * line[i1]`. The same operations as the
+/// general eval, eight lanes at a time. Needs `w_in >= 9`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn resize_2x_avx(
+    src: *const f32,
+    dst: *mut f32,
+    planes: usize,
+    plane_in: usize,
+    w_in: usize,
+    rows: &[RowTaps],
+    [o0, o1, e0, e1]: [f32; 4],
+    edges: [(usize, f32, usize, f32); 2],
+    row: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    let zero = _mm256_setzero_ps();
+    let (vo0, vo1, ve0, ve1) = (_mm256_set1_ps(o0), _mm256_set1_ps(o1), _mm256_set1_ps(e0), _mm256_set1_ps(e1));
+    let w_out = 2 * w_in;
+    let n = w_in - 1;
+    let mut out = dst;
+    for p in 0..planes {
+        let plane = src.add(p * plane_in);
+        for &(a0, w0, a1, w1) in rows {
+            let (a, b) = (plane.add(a0), plane.add(a1));
+            let (v0, v1) = (_mm256_set1_ps(w0), _mm256_set1_ps(w1));
+            let blend = |i: usize| {
+                let x = _mm256_add_ps(zero, _mm256_mul_ps(v0, _mm256_loadu_ps(a.add(i))));
+                _mm256_storeu_ps(row.add(i), _mm256_add_ps(x, _mm256_mul_ps(v1, _mm256_loadu_ps(b.add(i)))));
+            };
+            let mut i = 0;
+            while i + 8 <= w_in {
+                blend(i);
+                i += 8;
+            }
+            if i < w_in {
+                blend(w_in - 8);
+            }
+            let inner = out.add(1);
+            let double = |k: usize| {
+                let t0 = _mm256_loadu_ps(row.add(k));
+                let t1 = _mm256_loadu_ps(row.add(k + 1));
+                let odd = _mm256_add_ps(_mm256_add_ps(zero, _mm256_mul_ps(vo0, t0)), _mm256_mul_ps(vo1, t1));
+                let even = _mm256_add_ps(_mm256_add_ps(zero, _mm256_mul_ps(ve0, t0)), _mm256_mul_ps(ve1, t1));
+                let lo = _mm256_unpacklo_ps(odd, even);
+                let hi = _mm256_unpackhi_ps(odd, even);
+                _mm256_storeu_ps(inner.add(2 * k), _mm256_permute2f128_ps::<0x20>(lo, hi));
+                _mm256_storeu_ps(inner.add(2 * k + 8), _mm256_permute2f128_ps::<0x31>(lo, hi));
+            };
+            let mut k = 0;
+            while k + 8 <= n {
+                double(k);
+                k += 8;
+            }
+            if k < n {
+                double(n - 8);
+            }
+            for (x, (i0, w0, i1, w1)) in [(0, edges[0]), (w_out - 1, edges[1])] {
+                *out.add(x) = (0.0 + w0 * *row.add(i0)) + w1 * *row.add(i1);
+            }
+            out = out.add(w_out);
+        }
     }
 }
 
@@ -1452,7 +1647,22 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        for &(c, hi, wi, ho, wo) in &[(5, 9, 16, 18, 32), (3, 18, 32, 36, 64), (2, 5, 9, 9, 17), (2, 4, 7, 4, 13), (1, 6, 8, 11, 8)] {
+        for &(c, hi, wi, ho, wo) in &[
+            (5, 9, 16, 18, 32),
+            (3, 18, 32, 36, 64),
+            (2, 5, 9, 9, 17),
+            (2, 4, 7, 4, 13),
+            (1, 6, 8, 11, 8),
+            (2, 8, 8, 16, 16),
+            (2, 9, 9, 18, 18),
+            (2, 13, 17, 26, 34),
+            (2, 16, 25, 32, 50),
+            (2, 32, 32, 64, 64),
+            (1, 36, 64, 72, 128),
+            (1, 33, 63, 66, 126),
+            (1, 7, 15, 14, 30),
+            (1, 5, 23, 11, 46),
+        ] {
             let mut seed = 0x9e3779b9u32;
             let values: Vec<f32> = (0..c * hi * wi)
                 .map(|k| {
