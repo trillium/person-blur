@@ -148,6 +148,18 @@ struct Sized {
     upload_row_bytes: u32,
     /// MAP_PENDING, MAPPED, MAP_FAILED or COPY_PENDING (written and unmapped, copy not yet encoded).
     upload_state: Arc<AtomicU8>,
+    /// Persistent staging buffer for the two-channel mask, mapped again after each render.
+    mask_buf: wgpu::Buffer,
+    mask_row_bytes: u32,
+    mask_state: Arc<AtomicU8>,
+}
+
+/// Scratch Vecs for the mask conversion, reused across frames.
+#[derive(Default)]
+struct MaskScratch {
+    m16: Vec<f16>,
+    g16: Vec<f16>,
+    packed: Vec<u16>,
 }
 
 const MAP_PENDING: u8 = 0;
@@ -170,6 +182,7 @@ pub struct GpuRenderer {
     sized: Option<Sized>,
     config: Config,
     last_gpu_ms: Option<f64>,
+    mask_scratch: MaskScratch,
 }
 
 struct Timing {
@@ -361,6 +374,7 @@ impl GpuRenderer {
             sized: None,
             config: config.clone(),
             last_gpu_ms: None,
+            mask_scratch: MaskScratch::default(),
         })
     }
 
@@ -398,6 +412,7 @@ impl GpuRenderer {
         let blur_size = (frame.0.div_ceil(divisor), frame.1.div_ceil(divisor));
         let seg_bytes = (seg.0 * seg.1 * 3 * 4) as u64;
         let out_row_bytes = (frame.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mask_row_bytes = (mask.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
@@ -441,6 +456,14 @@ impl GpuRenderer {
             }),
             upload_row_bytes: out_row_bytes,
             upload_state: Arc::new(AtomicU8::new(MAPPED)),
+            mask_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("mask upload"),
+                size: (mask_row_bytes * mask.1) as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }),
+            mask_row_bytes,
+            mask_state: Arc::new(AtomicU8::new(MAPPED)),
         };
         let q = &self.ctx.queue;
         q.write_buffer(
@@ -611,37 +634,87 @@ impl GpuRenderer {
         self.ctx.read_buffer_f32_into(&s.seg_read, out)
     }
 
-    fn upload_mask(&self, mask: &Mask, soft: &Mask) {
-        let s = self.sized.as_ref().expect("sized before mask upload");
+    /// Writes both masks into the mask staging buffer and encodes its copy into `enc`; the
+    /// caller maps the buffer again with [`GpuRenderer::remap_mask`] after submitting.
+    fn upload_mask(
+        &self,
+        s: &Sized,
+        mask: &Mask,
+        soft: &Mask,
+        scratch: &mut MaskScratch,
+        enc: &mut wgpu::CommandEncoder,
+    ) -> Result<()> {
+        ensure!((mask.width as u32, mask.height as u32) == s.mask, "mask size does not match the uploaded frame");
+        ensure!(soft.data.len() == mask.data.len(), "soft mask size does not match the mask");
+        if s.mask_state.load(Ordering::Acquire) == MAP_PENDING {
+            self.ctx.wait()?;
+        }
+        ensure!(s.mask_state.load(Ordering::Acquire) == MAPPED, "mask upload buffer could not be mapped");
         // Convert each mask a slice at a time (half uses the CPU's f16 conversion instructions
-        // when it has them, with the same rounding as f16::from_f32), then interleave.
+        // when it has them, with the same rounding as f16::from_f32), then interleave. The
+        // scratch Vecs keep their size across frames; every value is overwritten.
         let n = mask.data.len();
-        let mut m16 = vec![f16::ZERO; n];
-        let mut g16 = vec![f16::ZERO; n];
+        scratch.m16.resize(n, f16::ZERO);
+        scratch.g16.resize(n, f16::ZERO);
+        scratch.packed.resize(n * 2, 0);
+        let (m16, g16, packed) = (&mut scratch.m16, &mut scratch.g16, &mut scratch.packed);
         m16.convert_from_f32_slice(&mask.data);
         g16.convert_from_f32_slice(&soft.data);
-        let mut packed = vec![0u16; n * 2];
-        for ((pair, m), g) in packed.as_chunks_mut::<2>().0.iter_mut().zip(&m16).zip(&g16) {
+        for ((pair, m), g) in packed.as_chunks_mut::<2>().0.iter_mut().zip(m16.iter()).zip(g16.iter()) {
             *pair = [m.to_bits(), g.to_bits()];
         }
-        self.ctx.queue.write_texture(
+        let bytes: &[u8] = bytemuck::cast_slice(packed);
+        {
+            let mut view =
+                s.mask_buf.get_mapped_range_mut(..).map_err(|e| anyhow!("mask buffer view failed: {e}"))?;
+            let row = mask.width * 4;
+            let padded = s.mask_row_bytes as usize;
+            if row == padded {
+                view.slice(..bytes.len()).copy_from_slice(bytes);
+            } else {
+                for (y, src) in bytes.chunks_exact(row).enumerate() {
+                    view.slice(y * padded..y * padded + row).copy_from_slice(src);
+                }
+            }
+        }
+        s.mask_buf.unmap();
+        s.mask_state.store(COPY_PENDING, Ordering::Release);
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &s.mask_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(s.mask_row_bytes),
+                    rows_per_image: None,
+                },
+            },
             wgpu::TexelCopyTextureInfo {
                 texture: &s.mask_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            bytemuck::cast_slice(&packed),
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(mask.width as u32 * 4), rows_per_image: None },
-            wgpu::Extent3d { width: mask.width as u32, height: mask.height as u32, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: s.mask.0, height: s.mask.1, depth_or_array_layers: 1 },
         );
+        Ok(())
+    }
+
+    fn remap_mask(s: &Sized) {
+        if s.mask_state.load(Ordering::Acquire) != COPY_PENDING {
+            return;
+        }
+        s.mask_state.store(MAP_PENDING, Ordering::Release);
+        let state = s.mask_state.clone();
+        s.mask_buf.map_async(wgpu::MapMode::Write, .., move |r| {
+            state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
+        });
     }
 
     /// Runs blur and composite on the uploaded frame. With `read_back` the result is copied
     /// to the CPU; otherwise the call waits for the GPU and the result stays in
     /// [`GpuRenderer::output_texture`].
     pub fn render(&mut self, mask: &Mask, soft: &Mask, read_back: bool) -> Result<Option<Frame>> {
-        self.upload_mask(mask, soft);
+        let mut scratch = std::mem::take(&mut self.mask_scratch);
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
@@ -679,6 +752,15 @@ impl GpuRenderer {
 
         let mut enc = device.create_command_encoder(&Default::default());
         let copied = Self::encode_upload(s, &mut enc);
+        let uploaded = self.upload_mask(s, mask, soft, &mut scratch, &mut enc);
+        if let Err(e) = uploaded {
+            // Submit what was encoded so the staging buffers can be mapped for the next frame.
+            self.ctx.queue.submit([enc.finish()]);
+            Self::remap_upload(s, copied);
+            Self::remap_mask(s);
+            self.mask_scratch = scratch;
+            return Err(e);
+        }
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("blur and composite"),
@@ -731,6 +813,8 @@ impl GpuRenderer {
         }
         self.ctx.queue.submit([enc.finish()]);
         Self::remap_upload(s, copied);
+        Self::remap_mask(s);
+        self.mask_scratch = scratch;
 
         self.last_gpu_ms = match &self.timing {
             Some(t) => {
