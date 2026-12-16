@@ -3,13 +3,18 @@
 //!     person-blur-demo --input clip.mp4 --output out.mp4 [--config blur.toml]
 //!         [--debug off|overlay|mask] [--backend gpu|cpu] [--model path.onnx]
 //!         [--frames N] [--snapshot FRAME=path.png ...]
+//!         [--background blur|color|image|transparent] [--background-color RRGGBB]
+//!         [--background-image picture.png]
+//!
+//! With `--background transparent` the output keeps the mask as alpha, so it must be a
+//! `.mov` (ProRes 4444) or `.webm` (VP9) file; snapshots are PNGs with alpha.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use anyhow::{bail, Context, Result};
 use person_blur::video::{Decoder, Encoder};
-use person_blur::{video, Backend, Blur, Config, DebugView};
+use person_blur::{video, Backend, BackgroundMode, Blur, Config, DebugView};
 
 struct Args {
     input: PathBuf,
@@ -24,6 +29,7 @@ fn parse() -> Result<Args> {
     let (mut input, mut output, mut config_path) = (None, None, None);
     let (mut debug, mut backend, mut model, mut frames) = (None, None, None, None);
     let mut snapshots = Vec::new();
+    let (mut background, mut background_color, mut background_image) = (None, None, None);
     while let Some(flag) = it.next() {
         let mut value = || it.next().with_context(|| format!("{flag} needs a value"));
         match flag.as_str() {
@@ -47,6 +53,17 @@ fn parse() -> Result<Args> {
                     other => bail!("unknown backend {other}"),
                 })
             }
+            "--background" => {
+                background = Some(match value()?.as_str() {
+                    "blur" => BackgroundMode::Blur,
+                    "color" => BackgroundMode::Color,
+                    "image" => BackgroundMode::Image,
+                    "transparent" => BackgroundMode::Transparent,
+                    other => bail!("unknown background {other}"),
+                })
+            }
+            "--background-color" => background_color = Some(parse_hex(&value()?)?),
+            "--background-image" => background_image = Some(PathBuf::from(value()?)),
             "--snapshot" => {
                 let v = value()?;
                 let (n, path) = v.split_once('=').context("--snapshot takes FRAME=path.png")?;
@@ -68,6 +85,17 @@ fn parse() -> Result<Args> {
     if let Some(m) = model {
         config.model_path = m;
     }
+    if let Some(c) = background_color {
+        config.background.color = c;
+    }
+    if let Some(p) = background_image {
+        config.background.image = Some(p);
+        // A picture on its own means the image mode.
+        config.background.mode = BackgroundMode::Image;
+    }
+    if let Some(b) = background {
+        config.background.mode = b;
+    }
     Ok(Args {
         input: input.context("--input is required")?,
         output: output.context("--output is required")?,
@@ -75,6 +103,16 @@ fn parse() -> Result<Args> {
         frames,
         snapshots,
     })
+}
+
+/// `RRGGBB`, with or without a leading `#`.
+fn parse_hex(text: &str) -> Result<[u8; 3]> {
+    let hex = text.trim_start_matches('#');
+    if hex.len() != 6 {
+        bail!("--background-color takes RRGGBB, got {text}");
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).with_context(|| format!("--background-color {text}"));
+    Ok([byte(0)?, byte(2)?, byte(4)?])
 }
 
 fn main() -> Result<()> {
@@ -86,7 +124,11 @@ fn main() -> Result<()> {
     if let Some(g) = blur.gpu() {
         eprintln!("gpu adapter: {} ({:?})", g.adapter.name, g.adapter.backend);
     }
-    let mut encoder = Encoder::create(&args.output, info.width, info.height, info.fps)?;
+    let mut encoder = if args.config.background.mode == BackgroundMode::Transparent {
+        Encoder::create_with_alpha(&args.output, info.width, info.height, info.fps)?
+    } else {
+        Encoder::create(&args.output, info.width, info.height, info.fps)?
+    };
     let mut times = Vec::new();
     let mut n = 0;
     while args.frames.is_none_or(|limit| n < limit) {

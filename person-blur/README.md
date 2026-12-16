@@ -58,9 +58,16 @@ target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output overl
 target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output blur.mp4
 target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output mask.mp4 --debug mask
 target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output cpu.mp4 --backend cpu
+# The background replaced: a colour, a picture, or nothing (the mask as alpha)
+target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output green.mp4 --background color --background-color 00b140
+target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output office.mp4 --background-image office.jpg
+target/release/person-blur-demo --input assets/speaker-720p30.mp4 --output person.mov --background transparent
 ```
 
 `--config file.toml` loads a config, `--snapshot 90=frame.png` saves a frame, `--frames N` stops early.
+With `--background transparent` the output must be a `.mov` (ProRes 4444) or `.webm` (VP9 with
+alpha), and snapshots are PNGs with alpha. ffmpeg reads a WebM's alpha back only through libvpx
+(`ffmpeg -c:v libvpx-vp9 -i person.webm ...`).
 
 ## Measurement harness
 
@@ -357,7 +364,9 @@ let out: Frame = blur.process(&frame)?;             // RGBA in, RGBA out
 blur.process_resident(&frame)?;                     // GPU: result stays in blur.output_texture()
 ```
 
-`Blur::with_segmenter` takes any `Segmenter`, for example a fixed mask. On the GPU backend,
+`Blur::with_segmenter` takes any `Segmenter`, for example a fixed mask.
+`Blur::set_background_image` hands over the picture of `background.mode = "image"` as pixels, in
+place of a file named in the config. On the GPU backend,
 `Blur::gpu()` exposes the device and queue so a capture path can create textures on it, and
 `Blur::process_texture` takes a frame that is already on the GPU: its callback copies or renders
 the frame into the backend's `Rgba8Unorm` frame texture, so the frame never passes through memory.
@@ -386,7 +395,19 @@ person_step = 0.25         # sampling step on the person relative to the backgro
 [edge]
 softening = true           # multiply the mask by its blurred copy
 radius = 2                 # mask blur radius, in mask pixels
+
+[background]
+mode = "blur"              # blur | color | image | transparent
+color = [0, 177, 64]       # 8-bit RGB of mode = "color"
+# image = "office.jpg"     # mode = "image": any still ffmpeg reads, scaled to cover the frame, centred
 ```
+
+`color`, `image` and `transparent` skip the blur passes: the composite puts the sharp frame over
+the colour or the picture with the same mask weight as the blur mode, edge softening included,
+or writes the frame's own colours with that weight as alpha (straight, not premultiplied). The
+picture is fitted to the frame once per frame size on the CPU (bilinear when enlarging, an average
+of up to 8x8 samples per pixel when shrinking), and both backends read the fitted copy texel for
+texel. The C API and the OBS filter still blur only.
 
 ### Pipeline per frame
 
@@ -409,7 +430,7 @@ radius = 2                 # mask blur radius, in mask pixels
 
 The CPU fallback produces the same frame as the wgpu backend within **2 levels of 255 per
 channel, and a mean difference of at most 0.1 level**. `tests/backend_parity.rs` checks this on
-four configurations; on an Apple M1 Ultra (Metal) the largest difference is 1 level and the mean
+eight configurations, four of them background replacements; on an Apple M1 Ultra (Metal) the largest difference is 1 level and the mean
 at most 0.07. On Mesa's lavapipe with floating-point filtering (see [Without a GPU](#without-a-gpu))
 the largest is 1 level and the mean at most 0.065.
 

@@ -8,7 +8,7 @@ use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
 use half::{f16, slice::HalfFloatSliceExt};
 
-use crate::config::{Config, DebugView, MAX_RADIUS};
+use crate::config::{BackgroundMode, Config, DebugView, MAX_RADIUS};
 use crate::frame::Frame;
 use crate::mask::{self, Mask};
 
@@ -35,11 +35,13 @@ struct BlurParams {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CompositeParams {
     tint: [f32; 4],
+    bg_color: [f32; 4],
     out_size: [u32; 2],
     softening: u32,
     debug: u32,
     epsilon: f32,
-    _pad: [f32; 3],
+    background: u32,
+    _pad: [f32; 2],
 }
 
 /// The device the backend runs on. A capture path creates its textures on this device and
@@ -133,6 +135,10 @@ struct Sized {
     acc_a: wgpu::Texture,
     acc_b: wgpu::Texture,
     out_tex: wgpu::Texture,
+    /// The fitted background picture in image mode, otherwise a 1x1 stand-in.
+    bg_tex: wgpu::Texture,
+    /// `bg_tex` holds the picture; false until the first upload after (re)creation.
+    bg_loaded: bool,
     seg_buf: wgpu::Buffer,
     seg_read: wgpu::Buffer,
     out_read: wgpu::Buffer,
@@ -287,6 +293,7 @@ impl GpuRenderer {
                 sampler_entry(3),
                 storage_texture_entry(4, wgpu::TextureFormat::Rgba8Unorm),
                 buffer_entry(5, wgpu::BufferBindingType::Uniform),
+                texture_entry(6),
             ],
         });
 
@@ -385,6 +392,10 @@ impl GpuRenderer {
         use wgpu::TextureUsages as U;
         let divisor = self.config.blur.scale.divisor();
         let blur_size = (frame.0.div_ceil(divisor), frame.1.div_ceil(divisor));
+        // The replacement modes never run the blur; their accumulators are 1x1 stand-ins.
+        let blurs = self.config.background.mode == BackgroundMode::Blur;
+        let acc_size = if blurs { blur_size } else { (1, 1) };
+        let bg_size = if self.config.background.mode == BackgroundMode::Image { frame } else { (1, 1) };
         let seg_bytes = (seg.0 * seg.1 * 3 * 4) as u64;
         let out_row_bytes = (frame.0 * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT) * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
@@ -401,14 +412,16 @@ impl GpuRenderer {
                 U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT,
             ),
             mask_tex: tex("mask", mask, wgpu::TextureFormat::Rg16Float, U::TEXTURE_BINDING | U::COPY_DST),
-            acc_a: tex("accum a", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
-            acc_b: tex("accum b", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
+            acc_a: tex("accum a", acc_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
+            acc_b: tex("accum b", acc_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
             out_tex: tex(
                 "output",
                 frame,
                 wgpu::TextureFormat::Rgba8Unorm,
                 U::STORAGE_BINDING | U::COPY_SRC | U::TEXTURE_BINDING,
             ),
+            bg_tex: tex("background", bg_size, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST),
+            bg_loaded: false,
             seg_buf: buffer("seg input", seg_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
             seg_read: buffer("seg read", seg_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             out_read: buffer(
@@ -439,11 +452,13 @@ impl GpuRenderer {
         q.write_buffer(&sized.blur_h, 0, bytemuck::bytes_of(&blur([1.0, 0.0])));
         q.write_buffer(&sized.blur_v, 0, bytemuck::bytes_of(&blur([0.0, 1.0])));
         let t = mask::DEBUG_TINT;
+        let c = self.config.background.color_f32();
         q.write_buffer(
             &sized.composite_params,
             0,
             bytemuck::bytes_of(&CompositeParams {
                 tint: [t[0], t[1], t[2], mask::DEBUG_TINT_STRENGTH],
+                bg_color: [c[0], c[1], c[2], 1.0],
                 out_size: [frame.0, frame.1],
                 softening: self.config.edge.softening as u32,
                 debug: match self.config.debug {
@@ -452,7 +467,13 @@ impl GpuRenderer {
                     DebugView::Mask => 2,
                 },
                 epsilon: mask::RENORM_EPSILON,
-                _pad: [0.0; 3],
+                background: match self.config.background.mode {
+                    BackgroundMode::Blur => 0,
+                    BackgroundMode::Color => 1,
+                    BackgroundMode::Image => 2,
+                    BackgroundMode::Transparent => 3,
+                },
+                _pad: [0.0; 2],
             }),
         );
         self.sized = Some(sized);
@@ -552,16 +573,49 @@ impl GpuRenderer {
         );
     }
 
+    /// Writes the fitted background picture into its texture.
+    fn upload_background(&mut self, image: &Frame) -> Result<()> {
+        let s = self.sized.as_mut().context("no frame uploaded")?;
+        ensure!(
+            (image.width, image.height) == s.frame && s.bg_tex.width() == image.width && s.bg_tex.height() == image.height,
+            "background picture is {}x{}, not fitted to the {}x{} frame",
+            image.width,
+            image.height,
+            s.frame.0,
+            s.frame.1
+        );
+        self.ctx.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &s.bg_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &image.rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(image.width * 4), rows_per_image: None },
+            wgpu::Extent3d { width: image.width, height: image.height, depth_or_array_layers: 1 },
+        );
+        s.bg_loaded = true;
+        Ok(())
+    }
+
     /// Runs blur and composite on the uploaded frame. With `read_back` the result is copied
     /// to the CPU; otherwise the call waits for the GPU and the result stays in
-    /// [`GpuRenderer::output_texture`].
-    pub fn render(&mut self, mask: &Mask, soft: &Mask, read_back: bool) -> Result<Option<Frame>> {
+    /// [`GpuRenderer::output_texture`]. `image` is the background picture of image mode,
+    /// fitted to the frame, and whether it changed since the last call.
+    pub fn render(&mut self, mask: &Mask, soft: &Mask, image: Option<(&Frame, bool)>, read_back: bool) -> Result<Option<Frame>> {
+        if let Some((image, changed)) = image {
+            if changed || !self.sized.as_ref().is_some_and(|s| s.bg_loaded) {
+                self.upload_background(image)?;
+            }
+        }
         self.upload_mask(mask, soft);
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
         let view = |t: &wgpu::Texture| t.create_view(&Default::default());
         let (frame_v, mask_v, a_v, b_v, out_v) =
             (view(&s.frame_tex), view(&s.mask_tex), view(&s.acc_a), view(&s.acc_b), view(&s.out_tex));
+        let bg_v = view(&s.bg_tex);
         let blur_bind = |src: &wgpu::TextureView, dst: &wgpu::TextureView, params: &wgpu::Buffer| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("blur"),
@@ -589,6 +643,7 @@ impl GpuRenderer {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_v) },
                 wgpu::BindGroupEntry { binding: 5, resource: s.composite_params.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&bg_v) },
             ],
         });
 
@@ -602,18 +657,20 @@ impl GpuRenderer {
                     end_of_pass_write_index: Some(1),
                 }),
             });
-            let (bx, by) = groups(s.blur_size);
-            pass.set_pipeline(&self.blur_first);
-            pass.set_bind_group(0, &first, &[]);
-            pass.dispatch_workgroups(bx, by, 1);
-            pass.set_pipeline(&self.blur_accum);
-            pass.set_bind_group(0, &a_to_b, &[]);
-            pass.dispatch_workgroups(bx, by, 1);
-            for _ in 1..self.config.blur.passes {
-                pass.set_bind_group(0, &b_to_a, &[]);
+            if self.config.background.mode == BackgroundMode::Blur {
+                let (bx, by) = groups(s.blur_size);
+                pass.set_pipeline(&self.blur_first);
+                pass.set_bind_group(0, &first, &[]);
                 pass.dispatch_workgroups(bx, by, 1);
+                pass.set_pipeline(&self.blur_accum);
                 pass.set_bind_group(0, &a_to_b, &[]);
                 pass.dispatch_workgroups(bx, by, 1);
+                for _ in 1..self.config.blur.passes {
+                    pass.set_bind_group(0, &b_to_a, &[]);
+                    pass.dispatch_workgroups(bx, by, 1);
+                    pass.set_bind_group(0, &a_to_b, &[]);
+                    pass.dispatch_workgroups(bx, by, 1);
+                }
             }
             pass.set_pipeline(&self.composite);
             pass.set_bind_group(0, &composite, &[]);
