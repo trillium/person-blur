@@ -200,6 +200,17 @@ pub fn composite(sharp: [f32; 3], accum: [f32; 4], m: f32, m_soft: f32, softenin
     out
 }
 
+/// Final pixel of the colour and image modes: the sharp frame over `background`, weighted
+/// by the sharp weight `w` from [`sharp_weight`].
+#[inline]
+pub fn replace(sharp: [f32; 3], background: [f32; 3], w: f32) -> [f32; 3] {
+    let mut out = [0.0; 3];
+    for c in 0..3 {
+        out[c] = w * sharp[c] + (1.0 - w) * background[c];
+    }
+    out
+}
+
 /// Tint used by the overlay debug view, and how strongly a full-person pixel takes it.
 pub const DEBUG_TINT: [f32; 3] = [0.1, 0.95, 0.35];
 pub const DEBUG_TINT_STRENGTH: f32 = 0.5;

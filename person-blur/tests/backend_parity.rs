@@ -10,7 +10,7 @@ mod common;
 
 use common::{test_card, EllipseSegmenter};
 use person_blur::config::{BlurScale, Kernel};
-use person_blur::{Backend, Blur, Config, DebugView, Frame};
+use person_blur::{Backend, BackgroundMode, Blur, Config, DebugView, Frame};
 
 /// Largest per-channel difference allowed between the backends, in 8-bit levels.
 const MAX_DIFF: u8 = 2;
@@ -19,6 +19,9 @@ const MEAN_DIFF: f64 = 0.1;
 
 fn run(config: &Config, frames: usize) -> Frame {
     let mut blur = Blur::with_segmenter(config.clone(), Box::new(EllipseSegmenter)).expect("backend starts");
+    if config.background.mode == BackgroundMode::Image {
+        blur.set_background_image(picture());
+    }
     let card = test_card();
     let mut out = None;
     for _ in 0..frames {
@@ -38,10 +41,55 @@ fn compare(name: &str, mut config: Config) {
     eprintln!("{name}: max {max}, mean {mean:.4}");
     assert!(max <= MAX_DIFF, "{name}: max difference {max} > {MAX_DIFF}");
     assert!(mean <= MEAN_DIFF, "{name}: mean difference {mean:.4} > {MEAN_DIFF}");
-    // The card is not left untouched: the background really was blurred on both backends.
+    // The card is not left untouched: the background really was blurred (or replaced) on
+    // both backends.
     let card = test_card();
     let changed = card.rgba.iter().zip(&cpu.rgba).filter(|(a, b)| a.abs_diff(**b) > 8).count();
     assert!(changed > card.rgba.len() / 10, "{name}: blur changed only {changed} values");
+}
+
+/// A 500x500 picture of diagonal bands, square so that it is cropped to cover the card.
+fn picture() -> Frame {
+    let mut rgba = Vec::new();
+    for y in 0..500u32 {
+        for x in 0..500u32 {
+            let band = ((x + y) / 25 % 3) as usize;
+            let mut px = [30u8, 60, 90, 255];
+            px[band] = 230;
+            rgba.extend_from_slice(&px);
+        }
+    }
+    Frame::new(500, 500, rgba).unwrap()
+}
+
+fn with_background(mode: BackgroundMode) -> Config {
+    let mut c = Config::default();
+    c.background.mode = mode;
+    c.background.color = [40, 90, 200];
+    c
+}
+
+#[test]
+fn gpu_matches_cpu_on_a_colour_background() {
+    compare("colour", with_background(BackgroundMode::Color));
+}
+
+#[test]
+fn gpu_matches_cpu_on_a_picture_background() {
+    compare("picture", with_background(BackgroundMode::Image));
+}
+
+#[test]
+fn gpu_matches_cpu_with_a_transparent_background() {
+    compare("transparent", with_background(BackgroundMode::Transparent));
+}
+
+#[test]
+fn gpu_matches_cpu_on_a_colour_background_without_edge_softening_in_the_overlay() {
+    let mut c = with_background(BackgroundMode::Color);
+    c.edge.softening = false;
+    c.debug = DebugView::Overlay;
+    compare("colour-nosoft-overlay", c);
 }
 
 #[test]

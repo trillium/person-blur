@@ -113,6 +113,7 @@ pub struct Config {
     pub segmentation: SegmentationConfig,
     pub blur: BlurConfig,
     pub edge: EdgeConfig,
+    pub background: BackgroundConfig,
 }
 
 impl Default for Config {
@@ -124,7 +125,49 @@ impl Default for Config {
             segmentation: SegmentationConfig::default(),
             blur: BlurConfig::default(),
             edge: EdgeConfig::default(),
+            background: BackgroundConfig::default(),
         }
+    }
+}
+
+/// What takes the background's place behind the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BackgroundMode {
+    /// The mask-aware blur of the frame's own background.
+    Blur,
+    /// A solid colour, `background.color`.
+    Color,
+    /// A still image, `background.image`, scaled to cover the frame and centred.
+    Image,
+    /// The person alone: the frame's colours with the person mask as alpha (straight, not
+    /// premultiplied). Keep it in a PNG or in a video format that holds alpha.
+    Transparent,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BackgroundConfig {
+    pub mode: BackgroundMode,
+    /// The colour of `mode = "color"`, as 8-bit `[r, g, b]`.
+    pub color: [u8; 3],
+    /// The picture of `mode = "image"`, any still image ffmpeg reads. A program can hand over
+    /// the pixels instead with [`crate::Blur::set_background_image`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<PathBuf>,
+}
+
+impl Default for BackgroundConfig {
+    fn default() -> Self {
+        // A chroma-key green, so a colour background can also be keyed out downstream.
+        Self { mode: BackgroundMode::Blur, color: [0, 177, 64], image: None }
+    }
+}
+
+impl BackgroundConfig {
+    /// The colour as floats in [0, 1].
+    pub fn color_f32(&self) -> [f32; 3] {
+        self.color.map(|c| c as f32 / 255.0)
     }
 }
 
@@ -269,5 +312,21 @@ mod tests {
         let bad = "[blur]\nscale = \"eighth\"\n";
         assert!(Config::from_toml(bad).is_err());
         assert_eq!(Config::from_toml("").unwrap(), Config::default());
+    }
+
+    #[test]
+    fn background_modes_read_from_a_config_file() {
+        assert_eq!(Config::default().background.mode, BackgroundMode::Blur);
+        let c = Config::from_toml("[background]\nmode = \"color\"\ncolor = [10, 20, 30]\n").unwrap();
+        assert_eq!((c.background.mode, c.background.color), (BackgroundMode::Color, [10, 20, 30]));
+        assert_eq!(c.background.color_f32(), [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0]);
+        let c = Config::from_toml("[background]\nmode = \"image\"\nimage = \"office.jpg\"\n").unwrap();
+        assert_eq!(c.background.image, Some(PathBuf::from("office.jpg")));
+        assert_eq!(Config::from_toml("background.mode = \"transparent\"\n").unwrap().background.mode, BackgroundMode::Transparent);
+        assert!(Config::from_toml("[background]\nmode = \"green\"\n").is_err());
+        assert!(Config::from_toml("[background]\ncolor = [300, 0, 0]\n").is_err());
+        // A config written back out reads the same.
+        let text = toml::to_string(&c).unwrap();
+        assert_eq!(Config::from_toml(&text).unwrap(), c);
     }
 }
