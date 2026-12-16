@@ -976,13 +976,7 @@ impl TypedOp for FastDepthWise {
 /// tract picks that kernel (AVX2 and FMA, no AVX-512), and only when the conv's patch, rebuilt
 /// from the ONNX attributes, prints the same as tract's.
 fn swap_in_fast_spatial(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
-    #[cfg(target_arch = "x86_64")]
-    let host_ok = std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && !std::arch::is_x86_feature_detected!("avx512f");
-    #[cfg(not(target_arch = "x86_64"))]
-    let host_ok = false;
-    if !host_ok {
+    if !spatial_host_ok() {
         return Ok(0);
     }
     use tract_onnx::tract_core::ops::cnn::{PaddingSpec, PatchSpec};
@@ -1060,6 +1054,54 @@ fn swap_in_fast_spatial(proto: &pb::ModelProto, model: &mut TypedModel) -> Resul
     Ok(swapped)
 }
 
+/// Whether tract's `DirectSpatialConv` runs a `conv_w4` kernel whose arithmetic
+/// [`FastSpatialConv`] reproduces: x86 with AVX2 and FMA but no AVX-512, or arm64's NEON one.
+fn spatial_host_ok() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && !std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// How many leading points of a run tract's `conv_w4` computes with fused multiply-adds.
+fn conv_w4_fma_end(len: usize, in_stride: isize, out_stride: isize) -> usize {
+    let mut fma_end = 0;
+    if cfg!(target_arch = "aarch64") {
+        // arm64simd conv_w4: 16 points while 16 + spare fit, then 4 while 4 + spare fit; strides
+        // above 1 read into the next point, so need one spare.
+        if out_stride == 1 && (1..=4).contains(&in_stride) {
+            let spare = (in_stride > 1) as usize;
+            while fma_end + 16 + spare <= len {
+                fma_end += 16;
+            }
+            while fma_end + 4 + spare <= len {
+                fma_end += 4;
+            }
+        }
+    } else if out_stride == 1 && (1..=3).contains(&in_stride) {
+        // tract's x86 conv_w4 loop bounds: 16 points while 8 + block more fit, then 8 while
+        // block fit (block 9 at stride 2, which reads one element further).
+        let block = if in_stride == 2 { 9 } else { 8 };
+        while fma_end + 8 + block <= len {
+            fma_end += 16;
+        }
+        while fma_end + block <= len {
+            fma_end += 8;
+        }
+    }
+    fma_end
+}
+
 /// One run of output points along a line, as tract's `DirectSpatialConv` walks them: where its
 /// first input centre and first output point are, its length and steps, and how many leading
 /// points tract's vector kernel computes with fused multiply-adds (the rest are scalar).
@@ -1122,18 +1164,7 @@ impl FastSpatialConv {
             zone_split.push(off.iter().map(|&o| (o & 1) * half as isize + (o >> 1)).collect());
             zone_off.push(off);
             let mut push = |center: isize, out: isize, len: usize, in_stride: isize, out_stride: isize| {
-                // tract's conv_w4 loop bounds: 16 points while 8 + block more fit, then 8 while
-                // block fit (block 9 at stride 2, which reads one element further).
-                let mut fma_end = 0;
-                if out_stride == 1 && (1..=3).contains(&in_stride) {
-                    let block = if in_stride == 2 { 9 } else { 8 };
-                    while fma_end + 8 + block <= len {
-                        fma_end += 16;
-                    }
-                    while fma_end + block <= len {
-                        fma_end += 8;
-                    }
-                }
+                let fma_end = conv_w4_fma_end(len, in_stride, out_stride);
                 let fast = out_stride == 1 && in_stride == 2 && center % 2 == 0 && len - fma_end <= 8;
                 runs.push(SpatialRun { zone: z, center, out, len, in_stride, out_stride, fma_end, fast });
             };
@@ -1262,6 +1293,98 @@ impl FastSpatialConv {
     }
 }
 
+impl FastSpatialConv {
+    /// The arm64 form of `run_fast`: the first `fma_end` points as tract's NEON `conv_w4` does
+    /// them, a fused multiply-add chain from the bias tap by tap (16 then 4 points a pass), and
+    /// the rest of the run as its scalar loop, `sum + k * x` per tap, four lanes at a time.
+    /// `by_tap` holds the four channels' weights side by side, `by_tap[4 * t + g]`.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn run_fast_neon(&self, r: &SpatialRun, split: *const f32, taps: &[f32], by_tap: &[f32], b: &[f32], out: *mut f32) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let off = &self.zone_split[r.zone];
+            let n = off.len();
+            let base = split.offset(r.center >> 1);
+            let out = out.offset(r.out);
+            let po = self.plane_o;
+            let kt = by_tap.as_ptr();
+            let bias = [vdupq_n_f32(b[0]), vdupq_n_f32(b[1]), vdupq_n_f32(b[2]), vdupq_n_f32(b[3])];
+            let mut i = 0usize;
+            while i + 16 <= r.fma_end {
+                let mut acc = [bias; 4];
+                for t in 0..n {
+                    let p = base.offset(*off.get_unchecked(t) + i as isize);
+                    let k = vld1q_f32(kt.add(4 * t));
+                    for (v, row) in acc.iter_mut().enumerate() {
+                        let x = vld1q_f32(p.add(4 * v));
+                        row[0] = vfmaq_laneq_f32::<0>(row[0], x, k);
+                        row[1] = vfmaq_laneq_f32::<1>(row[1], x, k);
+                        row[2] = vfmaq_laneq_f32::<2>(row[2], x, k);
+                        row[3] = vfmaq_laneq_f32::<3>(row[3], x, k);
+                    }
+                }
+                for (v, row) in acc.iter().enumerate() {
+                    for (g, a) in row.iter().enumerate() {
+                        vst1q_f32(out.add(g * po + i + 4 * v), *a);
+                    }
+                }
+                i += 16;
+            }
+            while i + 4 <= r.fma_end {
+                let mut row = bias;
+                for t in 0..n {
+                    let x = vld1q_f32(base.offset(*off.get_unchecked(t) + i as isize));
+                    let k = vld1q_f32(kt.add(4 * t));
+                    row[0] = vfmaq_laneq_f32::<0>(row[0], x, k);
+                    row[1] = vfmaq_laneq_f32::<1>(row[1], x, k);
+                    row[2] = vfmaq_laneq_f32::<2>(row[2], x, k);
+                    row[3] = vfmaq_laneq_f32::<3>(row[3], x, k);
+                }
+                for (g, a) in row.iter().enumerate() {
+                    vst1q_f32(out.add(g * po + i), *a);
+                }
+                i += 4;
+            }
+            while i < r.len {
+                let rem = (r.len - i).min(4);
+                let mut row = bias;
+                for t in 0..n {
+                    let p = base.offset(*off.get_unchecked(t) + i as isize);
+                    let mut lanes = [0f32; 4];
+                    for (l, v) in lanes.iter_mut().enumerate().take(rem) {
+                        *v = *p.add(l);
+                    }
+                    let x = vld1q_f32(lanes.as_ptr());
+                    for (g, a) in row.iter_mut().enumerate() {
+                        *a = vaddq_f32(*a, vmulq_f32(vdupq_n_f32(*taps.get_unchecked(g * n + t)), x));
+                    }
+                }
+                for (g, a) in row.iter().enumerate() {
+                    let mut lanes = [0f32; 4];
+                    vst1q_f32(lanes.as_mut_ptr(), *a);
+                    for (l, v) in lanes.iter().enumerate().take(rem) {
+                        *out.add(g * po + i + l) = *v;
+                    }
+                }
+                i += rem;
+            }
+        }
+    }
+}
+
+/// Splits `8 * n8` values into the even ones and the odd ones, 4 of each per step.
+#[cfg(target_arch = "aarch64")]
+unsafe fn deinterleave_neon(src: *const f32, even: *mut f32, odd: *mut f32, n8: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        for j in 0..n8 {
+            let v = vld2q_f32(src.add(8 * j));
+            vst1q_f32(even.add(4 * j), v.0);
+            vst1q_f32(odd.add(4 * j), v.1);
+        }
+    }
+}
+
 impl Op for FastSpatialConv {
     fn name(&self) -> StaticName {
         "FastSpatialConv".into()
@@ -1296,13 +1419,23 @@ impl EvalOp for FastSpatialConv {
             let mut sv = split_t.try_as_plain_ram_mut()?;
             let split = sv.as_slice_mut::<f32>()?;
             let (even, odd) = split.split_at_mut(self.half);
-            let n16 = in_len / 16;
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the swap checked AVX2; n16 * 16 elements in, n16 * 8 out of each half.
-            unsafe {
-                deinterleave_avx2(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n16)
+            let done = {
+                let n16 = in_len / 16;
+                // SAFETY: the swap checked AVX2; n16 * 16 elements in, n16 * 8 out of each half.
+                unsafe { deinterleave_avx2(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n16) };
+                n16 * 16
             };
-            for j in n16 * 16..in_len {
+            #[cfg(target_arch = "aarch64")]
+            let done = {
+                let n8 = in_len / 8;
+                // SAFETY: n8 * 8 elements in, n8 * 4 out of each half.
+                unsafe { deinterleave_neon(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n8) };
+                n8 * 8
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let done = 0;
+            for j in done..in_len {
                 if j % 2 == 0 { even[j / 2] = x[j] } else { odd[j / 2] = x[j] }
             }
             // The odd half is one shorter when the input length is odd; pad it so nothing in
@@ -1317,6 +1450,8 @@ impl EvalOp for FastSpatialConv {
             let mut ov = out.try_as_plain_ram_mut()?;
             let o = ov.as_slice_mut::<f32>()?;
             let mut taps: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
+            #[cfg(target_arch = "aarch64")]
+            let mut by_tap: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
             for g0 in (0..self.oc).step_by(4) {
                 taps.clear();
                 for kix in &self.zone_kix {
@@ -1329,9 +1464,24 @@ impl EvalOp for FastSpatialConv {
                     }
                     taps.push(t);
                 }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    by_tap.clear();
+                    for t in &taps {
+                        let n = t.len() / 4;
+                        by_tap.push((0..n).flat_map(|i| (0..4).map(move |g| t[g * n + i])).collect());
+                    }
+                }
                 let bias = &b[g0..g0 + 4];
                 let group_out = &mut o[g0 * self.plane_o..(g0 + 4) * self.plane_o];
                 for r in &self.runs {
+                    #[cfg(target_arch = "aarch64")]
+                    if r.fast {
+                        // SAFETY: the reads of this run stay in the input (checked at build), so
+                        // in the split halves, and its writes are this group's points of the run.
+                        unsafe { self.run_fast_neon(r, split.as_ptr(), &taps[r.zone], &by_tap[r.zone], bias, group_out.as_mut_ptr()) };
+                        continue;
+                    }
                     #[cfg(target_arch = "x86_64")]
                     if r.fast {
                         // SAFETY: the swap checked AVX2 and FMA; the reads of this run stay in
@@ -1810,8 +1960,6 @@ mod tests {
         }
     }
 
-    // is_x86_feature_detected! does not exist on other targets, and the swap it tests is x86-only.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fast_spatial_matches_tract_to_the_bit() {
         let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
@@ -1830,9 +1978,7 @@ mod tests {
         model.select_output_outlets(&outlets).unwrap();
         let mut fast = model.clone();
         let swapped = swap_in_fast_spatial(&sized, &mut fast).unwrap();
-        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
-            || std::arch::is_x86_feature_detected!("avx512f")
-        {
+        if !spatial_host_ok() {
             assert_eq!(swapped, 0);
             return;
         }
