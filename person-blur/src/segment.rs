@@ -1244,11 +1244,11 @@ impl TypedOp for FastDepthWise {
 }
 
 /// Swaps tract's `DirectSpatialConv` (the dense first conv) for [`FastSpatialConv`], which gives
-/// every output the same arithmetic as tract's AVX2+FMA `conv_w4` kernel: the points tract's
-/// vector loop reaches are a fused multiply-add chain from the bias, tap by tap, and the rest of
-/// each run (and every strided run) a separate multiply then add per tap. Only on a host where
-/// tract picks that kernel (AVX2 and FMA, no AVX-512), and only when the conv's patch, rebuilt
-/// from the ONNX attributes, prints the same as tract's.
+/// every output the same arithmetic as tract's `conv_w4` kernel: the points tract's vector loop
+/// reaches ([`conv_w4_fma_end`]) are a fused multiply-add chain from the bias, tap by tap, and the
+/// rest of each run (and every strided run) a separate multiply then add per tap. Only on a host
+/// where tract picks a kernel with that arithmetic ([`spatial_host_ok`]), and only when the conv's
+/// patch, rebuilt from the ONNX attributes, prints the same as tract's.
 fn swap_in_fast_spatial(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
     if !spatial_host_ok() {
         return Ok(0);
@@ -1394,8 +1394,9 @@ struct SpatialRun {
 
 /// tract's `DirectSpatialConv`, same zones, runs, tap order and arithmetic per output point (see
 /// [`swap_in_fast_spatial`]). Stride-2 runs read a copy of the input split into even and odd
-/// elements, so eight points of a tap are one load, and three blocks of eight share each tap;
-/// the scalar ends of those runs are done eight lanes at a time with separate multiply and add.
+/// elements, so neighbouring points of a tap are one load: in blocks of eight on x86
+/// (`run_fast`), sixteen then four on arm64 (`run_fast_neon`). The scalar ends of those runs are
+/// done a vector at a time with separate multiply and add.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct FastSpatialConv {
     output: Vec<usize>,
@@ -1513,6 +1514,7 @@ impl FastSpatialConv {
     }
 
     /// One run for a group of four output channels, exactly as tract computes it, scalar.
+    #[cfg(not(target_arch = "aarch64"))]
     fn run_exact(&self, r: &SpatialRun, x: &[f32], taps: &[f32], b: &[f32], out: &mut [f32]) {
         let off = &self.zone_off[r.zone];
         let n = off.len();
@@ -1529,9 +1531,9 @@ impl FastSpatialConv {
         }
     }
 
-    /// [`FastSpatialConv::run_exact`] with the four channels as the four lanes of one vector:
-    /// per point and tap the same fused multiply-add (first `fma_end` points) or separate
-    /// multiply then add per lane.
+    /// One run for a group of four output channels, exactly as tract computes it, with the four
+    /// channels as the lanes of one vector: per point and tap a fused multiply-add (first
+    /// `fma_end` points) or a separate multiply then add.
     #[cfg(target_arch = "aarch64")]
     fn run_exact_neon(&self, r: &SpatialRun, x: &[f32], by_tap: &[f32], b: &[f32], out: &mut [f32]) {
         use std::arch::aarch64::*;
@@ -1815,8 +1817,8 @@ impl EvalOp for FastSpatialConv {
                 *cache = Some((k.to_vec(), groups));
             }
             let groups = &cache.as_ref().unwrap().1;
+            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
             for (g0, (taps, by_tap)) in (0..self.oc).step_by(4).zip(groups) {
-                let _ = by_tap;
                 let bias = &b[g0..g0 + 4];
                 let group_out = &mut o[g0 * self.plane_o..(g0 + 4) * self.plane_o];
                 for r in &self.runs {
@@ -1836,11 +1838,8 @@ impl EvalOp for FastSpatialConv {
                         continue;
                     }
                     #[cfg(target_arch = "aarch64")]
-                    {
-                        self.run_exact_neon(r, x, &by_tap[r.zone], bias, group_out);
-                        continue;
-                    }
-                    #[allow(unreachable_code)]
+                    self.run_exact_neon(r, x, &by_tap[r.zone], bias, group_out);
+                    #[cfg(not(target_arch = "aarch64"))]
                     self.run_exact(r, x, &taps[r.zone], bias, group_out);
                 }
             }
@@ -2313,6 +2312,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn suffix_bin_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::binary::BinMiniOp;
+        let specials = [-0.0f32, 0.0, f32::MIN_POSITIVE / 4.0, f32::INFINITY, 1e30, -1e30];
+        let gen = |shape: &[usize], step: f32| -> Tensor {
+            let v: Vec<f32> = (0..shape.iter().product())
+                .map(|i: usize| if i % 9 == 0 { specials[i / 9 % specials.len()] } else { i as f32 * step - 1.7 })
+                .collect();
+            tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), v).unwrap().into_tensor()
+        };
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let sa = [3usize, 7, 11];
+        for sb in [[1usize, 1, 11], [1, 7, 11], [1, 1, 1]] {
+            let (a, b) = (gen(&sa, 0.013), gen(&sb, 0.37));
+            let eval = |op: &dyn BinMiniOp| op.eval(a.clone().into_tvalue(), b.clone().into_tvalue(), f32::datum_type()).unwrap();
+            for (kind, expect) in [
+                (BinKind::Add, eval(&tract_onnx::tract_core::ops::math::Add)),
+                (BinKind::Mul, eval(&tract_onnx::tract_core::ops::math::Mul)),
+            ] {
+                let op = SuffixBin { kind, a: sa.to_vec(), b: sb.to_vec() };
+                for shared in [false, true] {
+                    let input = a.clone().into_tvalue();
+                    let keep = shared.then(|| input.clone());
+                    let got = op.eval(&EvalContext::out_of_plan(), tvec!(input, b.clone().into_tvalue())).unwrap().remove(0);
+                    assert_eq!(bits(&got), bits(&expect), "{kind:?} {sb:?} shared {shared}");
+                    assert!(keep.is_none_or(|k| bits(&k) == bits(&a)), "a shared input was written to");
+                }
+            }
+        }
+    }
+
     /// Every depthwise convolution of the shipped model, run by tract and by FastDepthWise on the
     /// same inputs, matches to the bit; the inputs include zeros, -0.0 and large values. The swap
     /// is x86-only (see swap_in_fast_depthwise).

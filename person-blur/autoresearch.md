@@ -195,3 +195,32 @@ Ideas not tried, and why:
 - Fusing the ReLU and HardSwish that follow 7 depthwise convs into `FastDepthWise`: about 0.5%.
 - Changes that are not bit-identical need the owner's call: moving the decoder's Resize past a
   1x1 conv, or tract's conv knobs.
+
+### 2026-12-15, M1 Ultra (Metal), $19 budget
+
+From 82bcf2d: 45.18 to 31.21 instructions_m per frame (31% fewer) in 39 experiments: the baseline,
+9 kept, 24 discarded, 5 crashed (4 of those were tests that fail on purpose to print where the time
+goes). Stopped at $16.95, after five Claude processes in a row had no idea left. Most gains are
+arm64 code: the x86 swaps from the runs before did not run there. Masks and output frames hash the same as main's
+over the clip, on both backends at mask 256, 192 and 128.
+
+- Kept, 45.18 to 42.41: frame upload through a staging buffer kept mapped between frames, in place of
+  `queue.write_texture`. Kept, 42.41 to 42.17: the mask the same way, with scratch kept across frames.
+- Kept, 42.17 to 35.06: `FastResize` channel last. Two-tap outputs are computed a whole channel run
+  at a time, which vectorizes.
+- Kept, 35.06 to 34.27: `SuffixBin`. An f32 Add or Mul whose second input repeats over the leading
+  axes is one flat pass, in place when it owns the first input. Also runs on x86.
+- Kept, 34.27 to 33.71: `FastSpatialConv` on arm64, with the fused multiply-add bounds of tract's
+  NEON `conv_w4`.
+- Kept, 33.71 to 32.05: `FastDepthWiseHwc`, tract's NEON `depthwise_c` sums in blocks of 16, 8 and 4
+  channels, four positions per weight load. The first version, 4 channels by 8 positions, read 34.21.
+- Kept, 32.05 to 31.86: bind groups made once per size, buffer reads through one kept flag, the
+  smoothed mask copied into last frame's buffer, and the masks converted and interleaved straight into
+  the mapped buffer. Each alone is under the margin.
+- Kept, 31.86 to 31.51 and 31.51 to 31.21: `FastSpatialConv` keeps its arranged weights across frames,
+  and its edge columns and run tails go a vector at a time.
+- Discarded: `FastMatMul`, which read the input in place and skipped tract's packing, 36.98 and 34.87
+  against 32.05. The packed kernel wins on arm64. Wider `FastDepthWiseHwc` blocks, 31.94 at best,
+  under the margin.
+- Discarded, within noise: one input tensor kept across frames, the plain topological plan order,
+  clamping the model output in place, a one-copy output readback.

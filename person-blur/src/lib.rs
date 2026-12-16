@@ -212,7 +212,7 @@ impl Blur {
 
         let t = Instant::now();
         let updated = self.smoother.update(self.latest.as_ref().expect("segmented above"));
-        // Reuse last frame's mask buffer when the size matches, in place of a fresh clone.
+        // Last frame's mask buffer takes the new values while the size stays the same.
         let smoothed = match self.smoothed.take() {
             Some(mut m) if m.data.len() == updated.data.len() => {
                 m.width = updated.width;

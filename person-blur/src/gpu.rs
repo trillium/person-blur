@@ -89,7 +89,7 @@ impl GpuContext {
     }
 
     /// Maps `buffer` for reading, waits for it, hands the mapped bytes to `read`, then unmaps.
-    /// `flag` is a state cell reused across reads in place of a channel per read.
+    /// `flag` carries the callback's result; one read at a time may use it.
     fn read_mapped<R>(&self, buffer: &wgpu::Buffer, flag: &Arc<AtomicU8>, read: impl FnOnce(&[u8]) -> R) -> Result<R> {
         flag.store(MAP_PENDING, Ordering::Release);
         let state = flag.clone();
@@ -156,8 +156,6 @@ struct Sized {
     seg: (u32, u32),
     frame_tex: wgpu::Texture,
     mask_tex: wgpu::Texture,
-    acc_a: wgpu::Texture,
-    acc_b: wgpu::Texture,
     out_tex: wgpu::Texture,
     seg_buf: wgpu::Buffer,
     seg_read: wgpu::Buffer,
@@ -516,8 +514,6 @@ impl GpuRenderer {
             seg,
             frame_tex,
             mask_tex,
-            acc_a,
-            acc_b,
             out_tex,
             seg_buf,
             seg_read: buffer("seg read", seg_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
@@ -922,5 +918,21 @@ impl GpuRenderer {
     /// The composited result of the last [`GpuRenderer::render`], still on the GPU.
     pub fn output_texture(&self) -> Option<&wgpu::Texture> {
         self.sized.as_ref().map(|s| &s.out_tex)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_pack_rounds_like_half() {
+        // Steps of 2^-13 put values halfway between neighbouring f16s; 1003 leaves a tail after the blocks of eight.
+        let m: Vec<f32> = (0..1003).map(|i| i as f32 / 8192.0 + 0.5).collect();
+        let g: Vec<f32> = (0..1003).map(|i| 1.0 - i as f32 / 1002.0).collect();
+        let mut out = vec![0u8; m.len() * 4];
+        pack_mask(&m, &g, &mut out);
+        let expect: Vec<u8> = m.iter().zip(&g).flat_map(|(a, b)| [f16::from_f32(*a), f16::from_f32(*b)]).flat_map(|v| v.to_bits().to_le_bytes()).collect();
+        assert_eq!(out, expect);
     }
 }
