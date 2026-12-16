@@ -6,6 +6,9 @@
 //! by the accumulated weight and blends with the sharp frame using the mask. The blur and
 //! composite run as wgpu compute shaders or on the CPU with the same maths.
 //!
+//! `background.mode` swaps the blur for a solid colour, a picture, or transparency (the mask
+//! as alpha); those modes skip the blur passes.
+//!
 //! ```no_run
 //! use person_blur::{Blur, Config, Frame};
 //! let mut blur = Blur::new(Config::default())?;
@@ -14,6 +17,7 @@
 //! # anyhow::Ok(())
 //! ```
 
+pub mod background;
 pub mod config;
 pub mod cpu;
 pub mod frame;
@@ -29,9 +33,11 @@ pub mod video;
 
 use std::time::Instant;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
-pub use config::{Backend, Config, DebugView};
+use background::BackgroundImage;
+
+pub use config::{Backend, BackgroundMode, Config, DebugView};
 pub use frame::Frame;
 pub use mask::Mask;
 pub use segment::{SelfieSegmenter, Segmenter};
@@ -87,6 +93,7 @@ pub struct Blur {
     frame_index: u64,
     renderer: Renderer,
     stats: FrameStats,
+    background: Option<BackgroundImage>,
 }
 
 impl Blur {
@@ -106,7 +113,16 @@ impl Blur {
             #[cfg(not(feature = "wgpu-backend"))]
             Backend::Gpu => bail!("this build has no wgpu backend; use backend = \"cpu\""),
         };
+        let background = match &config.background.image {
+            Some(path) if config.background.mode == BackgroundMode::Image => {
+                let image = video::read_image(path)
+                    .with_context(|| format!("reading background.image {}", path.display()))?;
+                Some(BackgroundImage::new(image))
+            }
+            _ => None,
+        };
         Ok(Blur {
+            background,
             smoother: mask::MaskSmoother::new(config.segmentation.temporal_alpha),
             config,
             segmenter,
@@ -122,6 +138,13 @@ impl Blur {
 
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Sets the picture that `background.mode = "image"` puts behind the person, in place of
+    /// `background.image`. Any size: it is scaled to cover each frame, centred. Its alpha is
+    /// ignored.
+    pub fn set_background_image(&mut self, image: Frame) {
+        self.background = Some(BackgroundImage::new(image));
     }
 
     /// Processes one frame and returns the result on the CPU.
@@ -236,10 +259,20 @@ impl Blur {
         stats.mask_ms = ms(t);
 
         let t = Instant::now();
+        let image = match (self.config.background.mode, &mut self.background) {
+            (BackgroundMode::Image, Some(bg)) => Some(bg.fitted(width, height)),
+            (BackgroundMode::Image, None) => {
+                if matches!(self.shown, Shown::Smoother) {
+                    self.shown = Shown::Stale(previous.expect("a rendered frame left a smoother state"));
+                }
+                bail!("background.mode = \"image\" needs background.image or Blur::set_background_image")
+            }
+            _ => None,
+        };
         let rendered = match &mut self.renderer {
-            Renderer::Cpu(c) => Ok(Some(c.render(memory.expect(CPU_INPUT), smoothed, &soft))),
+            Renderer::Cpu(c) => Ok(Some(c.render_with(memory.expect(CPU_INPUT), smoothed, &soft, image.map(|(f, _)| f)))),
             #[cfg(feature = "wgpu-backend")]
-            Renderer::Gpu(g) => g.render(smoothed, &soft, read_back).inspect(|_| stats.gpu_ms = g.last_gpu_ms()),
+            Renderer::Gpu(g) => g.render(smoothed, &soft, image, read_back).inspect(|_| stats.gpu_ms = g.last_gpu_ms()),
         };
         let out = match rendered {
             Ok(out) => out,
