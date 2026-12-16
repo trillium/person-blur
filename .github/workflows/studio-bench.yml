@@ -67,8 +67,9 @@ jobs:
           sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
             --variants variants.toml --only baseline,cpu --repeat 3 --out results
           # A branch is compared with where it left main, and main with its commit before.
-          base=$(git merge-base origin/main "$COMMIT")
-          [ "$base" != "$COMMIT" ] || base=$(git rev-parse "$COMMIT^")
+          # One-off branch, never to be merged: time the Dec 14 starting code (880361c) against
+          # today's main, so the M1 has a start-to-now figure.
+          base=880361c2bb48848eb10a9cfb170448f99a0ee4f6
           if git diff --quiet "$base" "$COMMIT" -- src Cargo.toml Cargo.lock assets variants.toml; then
             echo "Nothing that the bench builds or plays differs from $base, so there is no change to time." > results/change.md
           else
