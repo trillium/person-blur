@@ -59,8 +59,9 @@ jobs:
             sandbox-exec -f ../.github/studio-bench.sb -D USER_HOME="$USER_HOME" \
               -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" "$@"
           }
-          sandboxed cargo build --release --locked --bin person-blur-bench
+          # Before the build, whose own load would hide what else the Mac is doing.
           uptime | sed 's/.*load averages*: //' > "$RUNNER_TEMP/load"
+          sandboxed cargo build --release --locked --bin person-blur-bench
           sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
             --variants variants.toml --only baseline,cpu --repeat 3 --out results
 
@@ -75,7 +76,7 @@ jobs:
               "Commit \($commit) on \($chip), macOS \($os), GPU \(.gpu_adapter). " +
               "Each row is the mean of \([.runs[].repeat] | max + 1) runs of \(.frames) frames " +
               "(\(.width)x\(.height) at \(.fps) fps): `baseline` is the GPU backend, `cpu` the CPU backend. " +
-              "Load average before the first run: \($load)."' results.json
+              "Load average before the build: \($load)."' results.json
             echo
             cat results.md
           } > summary.md
