@@ -921,7 +921,8 @@ impl GpuRenderer {
     }
 }
 
-#[cfg(test)]
+// Only arm64 has `pack_mask`.
+#[cfg(all(test, target_arch = "aarch64"))]
 mod tests {
     use super::*;
 

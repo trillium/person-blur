@@ -137,6 +137,7 @@ impl SelfieSegmenter {
                 .into_optimized()?;
             swap_in_fast_resize(&proto, &mut model)?;
             swap_in_fast_depthwise(&proto, &mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_fast_depthwise_hwc(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
@@ -649,7 +650,8 @@ fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Res
 const MAX_DW_TAPS: usize = 64;
 
 /// The geometry of an ONNX depthwise Conv: kernel, strides, leading pads and trailing pads, or
-/// `None` for attributes the fast depthwise ops do not take.
+/// `None` for attributes [`FastDepthWiseHwc`] does not take.
+#[cfg(target_arch = "aarch64")]
 #[allow(clippy::type_complexity)]
 fn dw_geometry(onnx: &pb::NodeProto) -> Option<((usize, usize), (usize, usize), (usize, usize), (usize, usize))> {
     let attr = |name: &str| onnx.attribute.iter().find(|a| a.name == name);
@@ -667,10 +669,8 @@ fn dw_geometry(onnx: &pb::NodeProto) -> Option<((usize, usize), (usize, usize), 
 
 /// Swaps tract's channel-last f32 depthwise convolutions for [`FastDepthWiseHwc`] on arm64, where
 /// tract runs them through its NEON `depthwise_c` kernel. Returns how many it swapped.
+#[cfg(target_arch = "aarch64")]
 fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
-    if !cfg!(target_arch = "aarch64") {
-        return Ok(0);
-    }
     let graph = proto.graph.as_ref().context("model has no graph")?;
     let mut swapped = 0;
     for id in 0..model.nodes.len() {
@@ -717,6 +717,7 @@ fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) ->
 
 /// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-last (HWC or
 /// NHWC) input and output.
+#[cfg(target_arch = "aarch64")]
 fn depthwise_is_channel_last(info: &[String]) -> bool {
     let [geometry] = info else { return false };
     let last = |key: &str| geometry.split(key).nth(1).is_some_and(|rest| rest.starts_with("HWC ") || rest.starts_with("NHWC "));
@@ -727,6 +728,7 @@ fn depthwise_is_channel_last(info: &[String]) -> bool {
 /// each output starts at its channel's bias and takes one fused multiply-add per kernel tap that
 /// lands inside the input, taps in raster order (row, then column). Channels go in blocks of up
 /// to sixteen (four vectors); interior columns go four output positions per weight load.
+#[cfg(target_arch = "aarch64")]
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct FastDepthWiseHwc {
     output: Vec<usize>,
@@ -795,6 +797,7 @@ unsafe fn dw_hwc_block<const P: usize, const V: usize>(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl FastDepthWiseHwc {
     /// Kernel columns of output column `ox` that land inside the input.
     fn kx_range(&self, ox: usize) -> (usize, usize) {
@@ -804,7 +807,6 @@ impl FastDepthWiseHwc {
 
     /// One output row for the channel block at `cb`, `4 * V` wide: edge columns one at a time,
     /// interior columns four at a time.
-    #[cfg(target_arch = "aarch64")]
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn row_block<const V: usize>(&self, x: *const f32, k: *const f32, b: *const f32, out: *mut f32, iy0: isize, ky: (usize, usize), (lo, hi): (usize, usize)) {
@@ -826,7 +828,6 @@ impl FastDepthWiseHwc {
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
     fn run(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
         // Output columns whose kernel columns are all inside the input.
         let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
@@ -861,6 +862,7 @@ impl FastDepthWiseHwc {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl Op for FastDepthWiseHwc {
     fn name(&self) -> StaticName {
         "FastDepthWiseHwc".into()
@@ -869,6 +871,7 @@ impl Op for FastDepthWiseHwc {
     op_as_typed_op!();
 }
 
+#[cfg(target_arch = "aarch64")]
 impl EvalOp for FastDepthWiseHwc {
     op_out_of_plan!();
 
@@ -901,18 +904,13 @@ impl EvalOp for FastDepthWiseHwc {
         {
             let mut ov = out.try_as_plain_ram_mut()?;
             let o = ov.as_slice_mut::<f32>()?;
-            #[cfg(target_arch = "aarch64")]
             self.run(x, k, b, o);
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                let _ = (x, k, b, o);
-                bail!("FastDepthWiseHwc is arm64 only");
-            }
         }
         Ok(tvec!(out.into_tvalue()))
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 impl TypedOp for FastDepthWiseHwc {
     fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         Ok(tvec!(f32::fact(&self.output)))
