@@ -2,7 +2,8 @@
 //! downscaled copy for the segmentation model comes back to the CPU, and the mask goes up as
 //! a small two-channel texture that the shaders read with bilinear filtering.
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{mpsc, Arc};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -142,7 +143,17 @@ struct Sized {
     blur_v: wgpu::Buffer,
     composite_params: wgpu::Buffer,
     blur_size: (u32, u32),
+    /// Persistent staging buffer for the frame upload, kept mapped between frames.
+    upload_buf: wgpu::Buffer,
+    upload_row_bytes: u32,
+    /// MAP_PENDING, MAPPED, MAP_FAILED or COPY_PENDING (written and unmapped, copy not yet encoded).
+    upload_state: Arc<AtomicU8>,
 }
+
+const MAP_PENDING: u8 = 0;
+const MAPPED: u8 = 1;
+const MAP_FAILED: u8 = 2;
+const COPY_PENDING: u8 = 3;
 
 pub struct GpuRenderer {
     ctx: GpuContext,
@@ -422,6 +433,14 @@ impl GpuRenderer {
             blur_v: uniform(device, "blur v params", std::mem::size_of::<BlurParams>()),
             composite_params: uniform(device, "composite params", std::mem::size_of::<CompositeParams>()),
             blur_size,
+            upload_buf: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("frame upload"),
+                size: (out_row_bytes * frame.1) as u64,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }),
+            upload_row_bytes: out_row_bytes,
+            upload_state: Arc::new(AtomicU8::new(MAPPED)),
         };
         let q = &self.ctx.queue;
         q.write_buffer(
@@ -459,20 +478,79 @@ impl GpuRenderer {
     }
 
     /// Uploads a CPU frame into the backend's frame texture.
-    pub fn upload(&mut self, frame: &Frame, mask_size: (u32, u32), seg_size: (u32, u32)) {
+    /// The frame goes through a staging buffer that stays alive across frames: it is written
+    /// while mapped, and the copy into the frame texture is encoded into the next command
+    /// buffer (see [`GpuRenderer::encode_upload`]), after which the buffer is mapped again.
+    pub fn upload(&mut self, frame: &Frame, mask_size: (u32, u32), seg_size: (u32, u32)) -> Result<()> {
         self.ensure_sized((frame.width, frame.height), mask_size, seg_size);
         let s = self.sized.as_ref().expect("sized above");
-        self.ctx.queue.write_texture(
+        if s.upload_state.load(Ordering::Acquire) == COPY_PENDING {
+            // A frame uploaded and never used: flush its copy so the buffer can be mapped.
+            let mut enc = self.ctx.device.create_command_encoder(&Default::default());
+            let copied = Self::encode_upload(s, &mut enc);
+            self.ctx.queue.submit([enc.finish()]);
+            Self::remap_upload(s, copied);
+        }
+        if s.upload_state.load(Ordering::Acquire) == MAP_PENDING {
+            self.ctx.wait()?;
+        }
+        ensure!(s.upload_state.load(Ordering::Acquire) == MAPPED, "frame upload buffer could not be mapped");
+        {
+            let mut view = s
+                .upload_buf
+                .get_mapped_range_mut(..)
+                .map_err(|e| anyhow!("upload buffer view failed: {e}"))?;
+            let row = (frame.width * 4) as usize;
+            let padded = s.upload_row_bytes as usize;
+            if row == padded {
+                view.slice(..frame.rgba.len()).copy_from_slice(&frame.rgba);
+            } else {
+                for (y, src) in frame.rgba.chunks_exact(row).enumerate() {
+                    view.slice(y * padded..y * padded + row).copy_from_slice(src);
+                }
+            }
+        }
+        s.upload_buf.unmap();
+        s.upload_state.store(COPY_PENDING, Ordering::Release);
+        Ok(())
+    }
+
+    /// Encodes the pending frame copy, if any. Returns whether it did; the caller then calls
+    /// [`GpuRenderer::remap_upload`] after submitting.
+    fn encode_upload(s: &Sized, enc: &mut wgpu::CommandEncoder) -> bool {
+        if s.upload_state.load(Ordering::Acquire) != COPY_PENDING {
+            return false;
+        }
+        enc.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &s.upload_buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(s.upload_row_bytes),
+                    rows_per_image: None,
+                },
+            },
             wgpu::TexelCopyTextureInfo {
                 texture: &s.frame_tex,
                 mip_level: 0,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },
-            &frame.rgba,
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(frame.width * 4), rows_per_image: None },
-            wgpu::Extent3d { width: frame.width, height: frame.height, depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: s.frame.0, height: s.frame.1, depth_or_array_layers: 1 },
         );
+        true
+    }
+
+    /// Asks for the upload buffer to be mapped again once the submitted copy is done.
+    fn remap_upload(s: &Sized, copied: bool) {
+        if !copied {
+            return;
+        }
+        s.upload_state.store(MAP_PENDING, Ordering::Release);
+        let state = s.upload_state.clone();
+        s.upload_buf.map_async(wgpu::MapMode::Write, .., move |r| {
+            state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
+        });
     }
 
     /// Sizes the frame texture and hands it to `fill`, which copies or renders the frame
@@ -485,7 +563,12 @@ impl GpuRenderer {
         fill: impl FnOnce(&GpuContext, &wgpu::Texture),
     ) {
         self.ensure_sized(frame, mask_size, seg_size);
-        fill(&self.ctx, &self.sized.as_ref().expect("sized above").frame_tex);
+        let s = self.sized.as_ref().expect("sized above");
+        if s.upload_state.load(Ordering::Acquire) == COPY_PENDING {
+            // The filled frame replaces an uploaded one whose copy was never encoded.
+            Self::remap_upload(s, true);
+        }
+        fill(&self.ctx, &s.frame_tex);
     }
 
     /// Downscales the current frame texture on the GPU and reads back the small planar RGB
@@ -513,6 +596,7 @@ impl GpuRenderer {
             ],
         });
         let mut enc = device.create_command_encoder(&Default::default());
+        let copied = Self::encode_upload(s, &mut enc);
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.downscale);
@@ -522,6 +606,7 @@ impl GpuRenderer {
         }
         enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
         self.ctx.queue.submit([enc.finish()]);
+        Self::remap_upload(s, copied);
         ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
         self.ctx.read_buffer_f32_into(&s.seg_read, out)
     }
@@ -593,6 +678,7 @@ impl GpuRenderer {
         });
 
         let mut enc = device.create_command_encoder(&Default::default());
+        let copied = Self::encode_upload(s, &mut enc);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("blur and composite"),
@@ -644,6 +730,7 @@ impl GpuRenderer {
             );
         }
         self.ctx.queue.submit([enc.finish()]);
+        Self::remap_upload(s, copied);
 
         self.last_gpu_ms = match &self.timing {
             Some(t) => {

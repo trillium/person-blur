@@ -192,7 +192,7 @@ impl Blur {
         #[cfg(feature = "wgpu-backend")]
         if let Renderer::Gpu(g) = &mut self.renderer {
             match input {
-                Input::Memory(frame) => g.upload(frame, size, size),
+                Input::Memory(frame) => g.upload(frame, size, size)?,
                 Input::Texture { fill, .. } => g.fill_frame((width, height), size, size, fill),
             }
         }
