@@ -139,6 +139,7 @@ impl SelfieSegmenter {
             swap_in_fast_depthwise(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_suffix_bin(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -340,6 +341,119 @@ fn swap_in_owned_bin(model: &mut TypedModel) -> Result<usize> {
         swapped += 1;
     }
     Ok(swapped)
+}
+
+/// Swaps tract's generic f32 `Add` and `Mul` nodes whose second input repeats along the leading
+/// axes of the first (shape `[1, .., 1, a's trailing axes]`, as a per-channel scale on a
+/// channel-last tensor) for [`SuffixBin`]. Returns how many it swapped.
+fn swap_in_suffix_bin(model: &mut TypedModel) -> Result<usize> {
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let kind = match model.nodes[id].op.name().as_ref() {
+            "Add" => BinKind::Add,
+            "Mul" => BinKind::Mul,
+            _ => continue,
+        };
+        let node = &model.nodes[id];
+        if node.inputs.len() != 2 {
+            continue;
+        }
+        let a = model.outlet_fact(node.inputs[0])?;
+        let b = model.outlet_fact(node.inputs[1])?;
+        let out = &node.outputs[0].fact;
+        let f32_dt = f32::datum_type();
+        if a.datum_type != f32_dt || b.datum_type != f32_dt || out.datum_type != f32_dt {
+            continue;
+        }
+        let (Some(sa), Some(sb), Some(so)) = (a.shape.as_concrete(), b.shape.as_concrete(), out.shape.as_concrete())
+        else {
+            continue;
+        };
+        if sa != so || sb.len() != sa.len() {
+            continue;
+        }
+        let lead = sb.iter().take_while(|&&d| d == 1).count();
+        if lead == 0 || sb[lead..] != sa[lead..] || sb.iter().product::<usize>() == 0 {
+            continue;
+        }
+        let op = SuffixBin { kind, a: sa.to_vec(), b: sb.to_vec() };
+        model.nodes[id].op = Box::new(op);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// `a op b` for f32 `a` and a `b` of shape `[1, .., 1, a's trailing axes]`: each output is the one
+/// IEEE operation `a[i] op b[i % b.len()]`, the value tract's broadcasting eval gives. Written into
+/// `a` when this op owns it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct SuffixBin {
+    kind: BinKind,
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+impl Op for SuffixBin {
+    fn name(&self) -> StaticName {
+        "SuffixBin".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for SuffixBin {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (a, b) = args_2!(inputs);
+        let natural = |t: &Tensor, s: &[usize]| {
+            t.datum_type() == f32::datum_type() && t.shape() == s && t.len() == s.iter().product::<usize>() && t.strides() == &*Tensor::natural_strides(s)
+        };
+        if !natural(&a, &self.a) || !natural(&b, &self.b) {
+            use tract_onnx::tract_core::ops::binary::BinMiniOp;
+            let c = match self.kind {
+                BinKind::Add => tract_onnx::tract_core::ops::math::Add.eval(a, b, f32::datum_type())?,
+                BinKind::Mul => tract_onnx::tract_core::ops::math::Mul.eval(a, b, f32::datum_type())?,
+            };
+            return Ok(tvec!(c.into_tvalue()));
+        }
+        let k = self.kind;
+        let bv = b.try_as_plain_ram()?;
+        let bs = bv.as_slice::<f32>()?;
+        let period = bs.len();
+        if a.is_exclusive() {
+            let mut a = a.into_tensor();
+            {
+                let mut av = a.try_as_plain_ram_mut()?;
+                for chunk in av.as_slice_mut::<f32>()?.chunks_exact_mut(period) {
+                    for (d, y) in chunk.iter_mut().zip(bs) {
+                        *d = k.apply(*d, *y);
+                    }
+                }
+            }
+            return Ok(tvec!(a.into_tvalue()));
+        }
+        // SAFETY: f32 has no invalid bit patterns, and every value is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.a)? };
+        {
+            let av = a.try_as_plain_ram()?;
+            let mut ov = out.try_as_plain_ram_mut()?;
+            for (o, x) in ov.as_slice_mut::<f32>()?.chunks_exact_mut(period).zip(av.as_slice::<f32>()?.chunks_exact(period)) {
+                for ((o, x), y) in o.iter_mut().zip(x).zip(bs) {
+                    *o = k.apply(*x, *y);
+                }
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for SuffixBin {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.a)))
+    }
+
+    as_op!();
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
