@@ -106,8 +106,14 @@ self-hosted Mac Studio (`runs-on: studio`) for every pull request from a branch 
 and on demand from the Actions page. It plays the clip three times to `baseline` (GPU, Metal) and
 `cpu` from `variants.toml` and posts the tables to the job summary, an artifact (`studio-bench`,
 with `results.json` and the stills) and one comment on the pull request, which later runs update.
-Other work on that Mac moves the times (see [Noise](#noise)), so the summary gives the load average
-before the build.
+Other work on that Mac moves the times in those tables (see [Noise](#noise)), so the summary gives the
+load average before the build.
+
+Above the tables it says whether the change made the library faster or slower, which that load does not
+decide: the job times the commit in turn with the code it changes
+([Measuring on a busy machine](#measuring-on-a-busy-machine)). A branch is compared with the commit of
+`main` it started from, and `main` with its commit before. A change to nothing that the bench builds or
+plays is not timed. The verdict is a report, not a check: the job passes whatever it says.
 
 The job runs on the Mac itself, so it never runs for a fork, and it builds and times inside
 [`.github/studio-bench.sb`](../.github/studio-bench.sb), a sandbox that allows writes only in the

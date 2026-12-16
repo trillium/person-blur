@@ -1,6 +1,7 @@
 # Times person-blur on a real M1 (a self-hosted Mac Studio): the GPU (Metal) and the CPU backend.
-# The timings go to the job summary, an artifact and, on a pull request, one comment that each
-# later run updates.
+# Then it times the commit in turn with the code it changes, which tells whether it is faster or slower
+# however busy the Mac is (person-blur/README.md, "Measuring on a busy machine"). The timings go to the
+# job summary, an artifact and, on a pull request, one comment that each later run updates.
 name: Studio bench
 
 on:
@@ -26,7 +27,7 @@ jobs:
     # refuses those jobs too.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: studio
-    timeout-minutes: 30
+    timeout-minutes: 45 # about 8 for a change the pairs agree on at once, 30 when they never do
     env:
       COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
@@ -50,6 +51,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.COMMIT }}
+          fetch-depth: 0 # the code to compare with
           persist-credentials: false
 
       - name: Build and time
@@ -64,12 +66,23 @@ jobs:
           sandboxed cargo build --release --locked --bin person-blur-bench
           sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
             --variants variants.toml --only baseline,cpu --repeat 3 --out results
+          # A branch is compared with where it left main, and main with its commit before.
+          base=$(git merge-base origin/main "$COMMIT")
+          [ "$base" != "$COMMIT" ] || base=$(git rev-parse "$COMMIT^")
+          if git diff --quiet "$base" "$COMMIT" -- src Cargo.toml Cargo.lock assets variants.toml; then
+            echo "Nothing that the bench builds or plays differs from $base, so there is no change to time." > results/change.md
+          else
+            sandboxed node scripts/bench-ab.mjs --base "$base" --head "$COMMIT" --out results
+            { echo "Timed in turn with $base:"; echo; cat results/ab.md; } > results/change.md
+          fi
 
       - name: Post the timings to the job summary
         working-directory: person-blur/results
         run: |
           {
             echo "### person-blur on the M1 Studio"
+            echo
+            cat change.md
             echo
             jq -r --arg commit "$COMMIT" --arg chip "$(/usr/sbin/sysctl -n machdep.cpu.brand_string)" \
               --arg os "$(sw_vers -productVersion)" --arg load "$(cat "$RUNNER_TEMP/load")" '
