@@ -137,6 +137,7 @@ impl SelfieSegmenter {
                 .into_optimized()?;
             swap_in_fast_resize(&proto, &mut model)?;
             swap_in_fast_depthwise(&proto, &mut model)?;
+            swap_in_fast_depthwise_hwc(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
             swap_in_suffix_bin(&mut model)?;
@@ -646,6 +647,279 @@ fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Res
 }
 
 const MAX_DW_TAPS: usize = 64;
+
+/// The geometry of an ONNX depthwise Conv: kernel, strides, leading pads and trailing pads, or
+/// `None` for attributes the fast depthwise ops do not take.
+#[allow(clippy::type_complexity)]
+fn dw_geometry(onnx: &pb::NodeProto) -> Option<((usize, usize), (usize, usize), (usize, usize), (usize, usize))> {
+    let attr = |name: &str| onnx.attribute.iter().find(|a| a.name == name);
+    let ints = |name: &str| attr(name).map(|a| a.ints.clone());
+    if attr("auto_pad").is_some_and(|a| !a.s.is_empty() && a.s != b"NOTSET") || ints("dilations").is_some_and(|d| d.iter().any(|&v| v != 1)) {
+        return None;
+    }
+    let (k, strides, pads) = (ints("kernel_shape")?, ints("strides").unwrap_or(vec![1, 1]), ints("pads").unwrap_or(vec![0; 4]));
+    if k.len() != 2 || strides.len() != 2 || pads.len() != 4 || k.iter().chain(&strides).any(|&v| v < 1) || pads.iter().any(|&v| v < 0) {
+        return None;
+    }
+    let u = |v: i64| v as usize;
+    Some(((u(k[0]), u(k[1])), (u(strides[0]), u(strides[1])), (u(pads[0]), u(pads[1])), (u(pads[2]), u(pads[3]))))
+}
+
+/// Swaps tract's channel-last f32 depthwise convolutions for [`FastDepthWiseHwc`] on arm64, where
+/// tract runs them through its NEON `depthwise_c` kernel. Returns how many it swapped.
+fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
+    if !cfg!(target_arch = "aarch64") {
+        return Ok(0);
+    }
+    let graph = proto.graph.as_ref().context("model has no graph")?;
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        if model.nodes[id].op.name() != "DepthWiseConv" || model.nodes[id].inputs.len() != 3 {
+            continue;
+        }
+        let Some(onnx) = graph.node.iter().find(|n| n.op_type == "Conv" && n.name == model.nodes[id].name) else {
+            continue;
+        };
+        let Some(((kh, kw), (sh, sw), (pt, pl), (pb, pr))) = dw_geometry(onnx) else { continue };
+        let node = &model.nodes[id];
+        let input = model.outlet_fact(node.inputs[0])?;
+        let kernel = model.outlet_fact(node.inputs[1])?;
+        let bias = model.outlet_fact(node.inputs[2])?;
+        let output = &node.outputs[0].fact;
+        let f32_dt = f32::datum_type();
+        if [input.datum_type, kernel.datum_type, bias.datum_type, output.datum_type].iter().any(|dt| *dt != f32_dt) {
+            continue;
+        }
+        let (Some(i), Some(o)) = (input.shape.as_concrete(), output.shape.as_concrete()) else { continue };
+        let r = i.len();
+        if r < 3 || o.len() != r || i[..r - 3].iter().any(|&d| d != 1) || o[..r - 3].iter().any(|&d| d != 1) {
+            continue;
+        }
+        let (ih, iw, c) = (i[r - 3], i[r - 2], i[r - 1]);
+        let (oh, ow) = (o[r - 3], o[r - 2]);
+        if !depthwise_is_channel_last(&node.op.info()?)
+            || o[r - 1] != c
+            || c % 4 != 0
+            || kernel.shape.as_concrete() != Some(&[1, kh * kw, c][..])
+            || bias.shape.as_concrete().map(|s| s.iter().product::<usize>()) != Some(c)
+            || ih + pt + pb < kh
+            || iw + pl + pr < kw
+            || (oh, ow) != ((ih + pt + pb - kh) / sh + 1, (iw + pl + pr - kw) / sw + 1)
+        {
+            continue;
+        }
+        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow };
+        model.nodes[id].op = Box::new(op);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-last (HWC or
+/// NHWC) input and output.
+fn depthwise_is_channel_last(info: &[String]) -> bool {
+    let [geometry] = info else { return false };
+    let last = |key: &str| geometry.split(key).nth(1).is_some_and(|rest| rest.starts_with("HWC ") || rest.starts_with("NHWC "));
+    last("input_shape: ") && last("output_shape: ")
+}
+
+/// A channel-last depthwise convolution doing the sums of tract's arm64 `depthwise_c` kernel:
+/// each output starts at its channel's bias and takes one fused multiply-add per kernel tap that
+/// lands inside the input, taps in raster order (row, then column). Channels go in blocks of up
+/// to sixteen (four vectors); interior columns go four output positions per weight load.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastDepthWiseHwc {
+    output: Vec<usize>,
+    c: usize,
+    ih: usize,
+    iw: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+    oh: usize,
+    ow: usize,
+}
+
+/// `P` output positions by `4 * V` channels: positions `ix0 + p * sw` (input column of kernel
+/// column 0) of input row `iy0`, taps `ky` x `kx`. `x`, `k` and `b` point at the block's first
+/// channel, `out` at the first position's.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_hwc_block<const P: usize, const V: usize>(
+    op: &FastDepthWiseHwc,
+    x: *const f32,
+    k: *const f32,
+    b: *const f32,
+    out: *mut f32,
+    iy0: isize,
+    ix0: isize,
+    ky: (usize, usize),
+    kx: (usize, usize),
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let c = op.c as isize;
+        let step = op.sw as isize * c;
+        let mut bias = [vdupq_n_f32(0.0); V];
+        for (v, bv) in bias.iter_mut().enumerate() {
+            *bv = vld1q_f32(b.add(4 * v));
+        }
+        let mut acc = [bias; P];
+        for ky in ky.0..ky.1 {
+            let row = x.offset((iy0 + ky as isize) * op.iw as isize * c);
+            let krow = k.add(ky * op.kw * op.c);
+            for kx in kx.0..kx.1 {
+                let kp = krow.add(kx * op.c);
+                let mut kv = [vdupq_n_f32(0.0); V];
+                for (v, w) in kv.iter_mut().enumerate() {
+                    *w = vld1q_f32(kp.add(4 * v));
+                }
+                let p0 = row.offset((ix0 + kx as isize) * c);
+                for (p, a) in acc.iter_mut().enumerate() {
+                    let xp = p0.offset(p as isize * step);
+                    for v in 0..V {
+                        a[v] = vfmaq_f32(a[v], vld1q_f32(xp.add(4 * v)), kv[v]);
+                    }
+                }
+            }
+        }
+        for (p, a) in acc.iter().enumerate() {
+            for (v, a) in a.iter().enumerate() {
+                vst1q_f32(out.add(p * op.c + 4 * v), *a);
+            }
+        }
+    }
+}
+
+impl FastDepthWiseHwc {
+    /// Kernel columns of output column `ox` that land inside the input.
+    fn kx_range(&self, ox: usize) -> (usize, usize) {
+        let ix0 = (ox * self.sw) as isize - self.pl as isize;
+        ((-ix0).max(0) as usize, (self.iw as isize - ix0).clamp(0, self.kw as isize) as usize)
+    }
+
+    /// One output row for the channel block at `cb`, `4 * V` wide: edge columns one at a time,
+    /// interior columns four at a time.
+    #[cfg(target_arch = "aarch64")]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn row_block<const V: usize>(&self, x: *const f32, k: *const f32, b: *const f32, out: *mut f32, iy0: isize, ky: (usize, usize), (lo, hi): (usize, usize)) {
+        unsafe {
+            let c = self.c;
+            let ix = |ox: usize| (ox * self.sw) as isize - self.pl as isize;
+            for ox in (0..lo).chain(hi..self.ow) {
+                dw_hwc_block::<1, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, self.kx_range(ox));
+            }
+            let mut ox = lo;
+            while ox + 4 <= hi {
+                dw_hwc_block::<4, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, (0, self.kw));
+                ox += 4;
+            }
+            while ox < hi {
+                dw_hwc_block::<1, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, (0, self.kw));
+                ox += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn run(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
+        // Output columns whose kernel columns are all inside the input.
+        let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
+        let lo = (0..self.ow).find(|&ox| full(ox)).unwrap_or(self.ow);
+        let hi = (lo..self.ow).find(|&ox| !full(ox)).unwrap_or(self.ow);
+        let (c, ow) = (self.c, self.ow);
+        for oy in 0..self.oh {
+            let iy0 = (oy * self.sh) as isize - self.pt as isize;
+            let ky = ((-iy0).max(0) as usize, (self.ih as isize - iy0).clamp(0, self.kh as isize) as usize);
+            let mut cb = 0;
+            // SAFETY: every read is of a tap inside the input (ky and kx ranges), at channels
+            // below c; every write is of an output of row oy.
+            unsafe {
+                let ptrs = |cb: usize| (x.as_ptr().add(cb), k.as_ptr().add(cb), b.as_ptr().add(cb));
+                let ob = out.as_mut_ptr().add(oy * ow * c);
+                while cb + 16 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<4>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                    cb += 16;
+                }
+                if cb + 8 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<2>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                    cb += 8;
+                }
+                if cb + 4 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<1>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                }
+            }
+        }
+    }
+}
+
+impl Op for FastDepthWiseHwc {
+    fn name(&self) -> StaticName {
+        "FastDepthWiseHwc".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for FastDepthWiseHwc {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let contiguous = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape()) && t.len() == t.shape().iter().product::<usize>();
+        let input_owned;
+        let input: &Tensor = if contiguous(&inputs[0]) {
+            &inputs[0]
+        } else {
+            input_owned = inputs[0].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &input_owned
+        };
+        let kernel_owned;
+        let kernel: &Tensor = if contiguous(&inputs[1]) {
+            &inputs[1]
+        } else {
+            kernel_owned = inputs[1].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &kernel_owned
+        };
+        let xv = input.try_as_plain_ram()?;
+        let kv = kernel.try_as_plain_ram()?;
+        let bv = inputs[2].try_as_plain_ram()?;
+        let (x, k, b) = (xv.as_slice::<f32>()?, kv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        ensure!(
+            x.len() == self.ih * self.iw * self.c && k.len() == self.kh * self.kw * self.c && b.len() == self.c,
+            "FastDepthWiseHwc input sizes changed"
+        );
+        // SAFETY: f32 has no invalid bit patterns, and every output is written by run.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?;
+            #[cfg(target_arch = "aarch64")]
+            self.run(x, k, b, o);
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = (x, k, b, o);
+                bail!("FastDepthWiseHwc is arm64 only");
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for FastDepthWiseHwc {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
 
 /// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-first (CHW or
 /// NCHW) input and output.
@@ -1827,6 +2101,59 @@ mod tests {
             let got = fast.eval(&EvalContext::out_of_plan(), tvec!(hwc.into())).unwrap();
             assert_eq!(got[0].shape(), expected[0].shape());
             assert_eq!(bits(&got[0]), bits(&expected[0]), "HWC {hi}x{wi}x{c} to {ho}x{wo}");
+        }
+    }
+
+    /// Every channel-last depthwise convolution of the shipped model, run by tract and by
+    /// FastDepthWiseHwc on the same inputs, matches to the bit. The swap is arm64-only.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fast_depthwise_hwc_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let outlets: Vec<OutletId> = model
+            .nodes
+            .iter()
+            .filter(|n| n.op.name() == "DepthWiseConv" && depthwise_is_channel_last(&n.op.info().unwrap()))
+            .map(|n| OutletId::new(n.id, 0))
+            .collect();
+        assert!(!outlets.is_empty());
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        assert_eq!(swap_in_fast_depthwise_hwc(&sized, &mut fast).unwrap(), outlets.len());
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let n = 3 * 144 * 256;
+        for case in 0..4 {
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match case {
+                        0 => 0.0,
+                        1 => (seed % 1000) as f32 / 999.0,
+                        2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                        _ => (seed as i32) as f32 / 2.0e5,
+                    }
+                })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(a.shape(), b.shape());
+                let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert!(bits(a) == bits(b), "case {case}, depthwise {i} differs");
+            }
         }
     }
 
