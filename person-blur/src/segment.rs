@@ -1413,7 +1413,33 @@ struct FastSpatialConv {
     zone_split: Vec<Vec<isize>>,
     half: usize,
     runs: Vec<SpatialRun>,
+    cache: TapCache,
 }
+
+/// Per group of four output channels: the weights by zone (channel-major) and by tap, kept with
+/// the kernel they were made from. Not part of the op's identity.
+#[derive(Default)]
+struct TapCache(std::sync::Mutex<Option<(Vec<f32>, Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)>)>>);
+
+impl Clone for TapCache {
+    fn clone(&self) -> Self {
+        TapCache::default()
+    }
+}
+impl std::fmt::Debug for TapCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TapCache")
+    }
+}
+impl std::hash::Hash for TapCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+impl PartialEq for TapCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TapCache {}
 
 impl FastSpatialConv {
     fn new(patch: &tract_onnx::tract_core::ops::cnn::Patch, output: Vec<usize>, ic: usize, oc: usize, (ih, iw): (usize, usize), kvol: usize) -> Option<FastSpatialConv> {
@@ -1483,7 +1509,7 @@ impl FastSpatialConv {
         if written.iter().any(|&w| w != 1) {
             return None;
         }
-        Some(FastSpatialConv { output, ic, oc, plane_i, plane_o, kvol, zone_kix, zone_off, zone_split, half, runs })
+        Some(FastSpatialConv { output, ic, oc, plane_i, plane_o, kvol, zone_kix, zone_off, zone_split, half, runs, cache: TapCache::default() })
     }
 
     /// One run for a group of four output channels, exactly as tract computes it, scalar.
@@ -1499,6 +1525,37 @@ impl FastSpatialConv {
                     sum = if i < r.fma_end { v.mul_add(k, sum) } else { sum + k * v };
                 }
                 out[g * self.plane_o + (r.out + i as isize * r.out_stride) as usize] = sum;
+            }
+        }
+    }
+
+    /// [`FastSpatialConv::run_exact`] with the four channels as the four lanes of one vector:
+    /// per point and tap the same fused multiply-add (first `fma_end` points) or separate
+    /// multiply then add per lane.
+    #[cfg(target_arch = "aarch64")]
+    fn run_exact_neon(&self, r: &SpatialRun, x: &[f32], by_tap: &[f32], b: &[f32], out: &mut [f32]) {
+        use std::arch::aarch64::*;
+        let off = &self.zone_off[r.zone];
+        for i in 0..r.len {
+            let base = r.center + i as isize * r.in_stride;
+            let fused = i < r.fma_end;
+            // SAFETY: by_tap holds 4 weights per tap; every input read was checked inside the
+            // input when the op was built; b has four values.
+            let sum = unsafe {
+                let mut sum = vld1q_f32(b.as_ptr());
+                for (t, &o) in off.iter().enumerate() {
+                    let v = vdupq_n_f32(*x.get_unchecked((base + o) as usize));
+                    let k = vld1q_f32(by_tap.as_ptr().add(4 * t));
+                    sum = if fused { vfmaq_f32(sum, v, k) } else { vaddq_f32(sum, vmulq_f32(k, v)) };
+                }
+                sum
+            };
+            let mut lanes = [0f32; 4];
+            // SAFETY: lanes holds four values.
+            unsafe { vst1q_f32(lanes.as_mut_ptr(), sum) };
+            let p = (r.out + i as isize * r.out_stride) as usize;
+            for (g, v) in lanes.iter().enumerate() {
+                out[g * self.plane_o + p] = *v;
             }
         }
     }
@@ -1723,29 +1780,37 @@ impl EvalOp for FastSpatialConv {
             let split = sv.as_slice::<f32>()?;
             let mut ov = out.try_as_plain_ram_mut()?;
             let o = ov.as_slice_mut::<f32>()?;
-            let mut taps: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
-            #[cfg(target_arch = "aarch64")]
-            let mut by_tap: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
-            for g0 in (0..self.oc).step_by(4) {
-                taps.clear();
-                for kix in &self.zone_kix {
-                    let mut t = Vec::with_capacity(4 * self.ic * kix.len());
-                    for g in g0..g0 + 4 {
-                        for c in 0..self.ic {
-                            let kb = (g * self.ic + c) * self.kvol;
-                            t.extend(kix.iter().map(|&ix| k[kb + ix]));
+            // The weights are a constant of the model: arrange them once, on the first frame,
+            // and reuse them if the same weights arrive again.
+            let mut cache = self.cache.0.lock().unwrap();
+            if cache.as_ref().is_none_or(|(src, _)| src[..] != *k) {
+                let mut groups = Vec::new();
+                for g0 in (0..self.oc).step_by(4) {
+                    let mut taps: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
+                    for kix in &self.zone_kix {
+                        let mut t = Vec::with_capacity(4 * self.ic * kix.len());
+                        for g in g0..g0 + 4 {
+                            for c in 0..self.ic {
+                                let kb = (g * self.ic + c) * self.kvol;
+                                t.extend(kix.iter().map(|&ix| k[kb + ix]));
+                            }
                         }
+                        taps.push(t);
                     }
-                    taps.push(t);
+                    let by_tap: Vec<Vec<f32>> = taps
+                        .iter()
+                        .map(|t| {
+                            let n = t.len() / 4;
+                            (0..n).flat_map(|i| (0..4).map(move |g| t[g * n + i])).collect()
+                        })
+                        .collect();
+                    groups.push((taps, by_tap));
                 }
-                #[cfg(target_arch = "aarch64")]
-                {
-                    by_tap.clear();
-                    for t in &taps {
-                        let n = t.len() / 4;
-                        by_tap.push((0..n).flat_map(|i| (0..4).map(move |g| t[g * n + i])).collect());
-                    }
-                }
+                *cache = Some((k.to_vec(), groups));
+            }
+            let groups = &cache.as_ref().unwrap().1;
+            for (g0, (taps, by_tap)) in (0..self.oc).step_by(4).zip(groups) {
+                let _ = by_tap;
                 let bias = &b[g0..g0 + 4];
                 let group_out = &mut o[g0 * self.plane_o..(g0 + 4) * self.plane_o];
                 for r in &self.runs {
@@ -1764,6 +1829,12 @@ impl EvalOp for FastSpatialConv {
                         unsafe { self.run_fast(r, split.as_ptr(), &taps[r.zone], bias, group_out.as_mut_ptr()) };
                         continue;
                     }
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        self.run_exact_neon(r, x, &by_tap[r.zone], bias, group_out);
+                        continue;
+                    }
+                    #[allow(unreachable_code)]
                     self.run_exact(r, x, &taps[r.zone], bias, group_out);
                 }
             }
