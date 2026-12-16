@@ -245,7 +245,7 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
   pauses load can only slow a frame.
 - A run's reading is the time that its fastest twentieth of frames stay within (`fastest` in
   `results.json`). Under load most frames wait for a processor, and for how long is up to the other
-  programs, but the fastest did not wait: beside the busy loops the median frame went from 4.6 to
+  programs, but the fastest waited least: beside the busy loops the median frame went from 4.6 to
   19.4 ms and the fastest twentieth from 4.5 to 6.0 ms. A variant that runs the model on every third
   frame is read by its stretches of three frames, so the model's cost stays in.
 - It runs the two builds in pairs, one right after the other, the order alternating, and looks only at
@@ -298,8 +298,8 @@ count, and timing confirms its whole branch against `main`.
    this machine, in turn.
 4. Time without idle gaps. Where the program waits between pieces of work, load keeps the clock up and
    speeds it up, and the fastest reading is then the most loaded one.
-5. Time many short pieces of work in each run and read the fastest few of them, which did not wait for a
-   processor, with their clock. Compare two runs only at the same clock.
+5. Time many short pieces of work in each run and read the fastest few of them, which waited least for
+   a processor, with their clock. Compare two runs only at the same clock.
 6. Compare within back-to-back pairs and take the median of the changes. Do not pick the fastest run.
 7. When the pairs do not agree, say so and decide nothing: not a keep, and not a reject.
 8. Nothing that runs an experiment may wait for, or fail on, processor load or the time of day. Limit a

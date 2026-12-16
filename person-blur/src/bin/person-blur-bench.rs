@@ -348,9 +348,10 @@ struct Fastest {
 }
 
 /// Under load most frames wait for a processor, and how long is up to the other programs; the fastest
-/// did not, so they say what the code costs. They can do so only for frames without pauses: between
-/// paced frames load raises the clock, and the fastest frames would be the most loaded ones. Their
-/// own clock is what makes two runs comparable: the whole run's also moves with the frames that waited.
+/// waited least, so they say most of what the code costs. They can do so only for frames without
+/// pauses: between paced frames load raises the clock, and the fastest frames would be the most loaded
+/// ones. Their own clock is what makes two runs comparable: the whole run's also moves with the frames
+/// that waited.
 ///
 /// With the model on every `cycle`th frame, the frames without it would be the fastest and hide what
 /// the model costs, so every stretch of `cycle` frames in a row is read as one, by its mean. `None`
