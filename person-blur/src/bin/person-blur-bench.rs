@@ -7,8 +7,9 @@
 //! `--unpaced` plays the frames one right after the other. Pacing leaves the CPU idle between frames,
 //! so an idle Mac lowers its clock and a busy one does not, and the same code then takes less time per
 //! frame on the busy Mac: medians of 10.3 to 11.5 ms idle and 5.5 to 11.9 ms under load on an M1 Max.
-//! Without pauses the clock stays up either way, so a comparison of two builds' frame times is made
-//! unpaced (`scripts/bench-ab.mjs`). What a live camera costs (CPU %, watts) is read paced.
+//! Without pauses load can only slow a frame, so a comparison of two builds' frame times is made
+//! unpaced (`scripts/bench-ab.mjs`), from the frames that other programs slowed least
+//! ([`fastest_frames`]). What a live camera costs (CPU %, watts) is read paced.
 //!
 //! Per variant it records the process's CPU time as a percentage of one core, frame time
 //! p50 and p99 (upload to GPU completion, without reading the result back), GPU execution
@@ -223,9 +224,8 @@ struct RunResult {
     cpu_pct: f64,
     /// CPU time of the whole process per timed frame.
     cpu_ms_per_frame: f64,
-    /// Cycles over CPU time: the clock this run was given, averaged over its threads; macOS only. Two
-    /// runs' times compare only at the same clock.
-    clock_ghz: Option<f64>,
+    /// Only with `--unpaced`: see [`fastest_frames`].
+    fastest: Option<Fastest>,
     /// CPU energy billed to this process over the run divided by its length.
     cpu_w: Option<f64>,
     /// GPU execution time of blur and composite as a share of wall time.
@@ -331,6 +331,47 @@ fn compare(reference: &Reference, mask_diff_pct: f64, snapshots: &[(usize, Frame
     }
 }
 
+/// One timed frame: its time, and the process's CPU time and cycles since the frame before.
+#[derive(Clone, Copy)]
+struct Lap {
+    ms: f64,
+    cpu_ms: f64,
+    cycles: Option<u64>,
+}
+
+/// The frame time that the fastest twentieth of a run's frames stay within, and the clock of just
+/// those frames: cycles over CPU time, macOS only.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+struct Fastest {
+    frame_ms: f64,
+    clock_ghz: Option<f64>,
+}
+
+/// Under load most frames wait for a processor, and how long is up to the other programs; the fastest
+/// did not, so they say what the code costs. They can do so only for frames without pauses: between
+/// paced frames load raises the clock, and the fastest frames would be the most loaded ones. Their
+/// own clock is what makes two runs comparable: the whole run's also moves with the frames that waited.
+///
+/// With the model on every `cycle`th frame, the frames without it would be the fastest and hide what
+/// the model costs, so every stretch of `cycle` frames in a row is read as one, by its mean. `None`
+/// is a frame that was not timed, and leaves out the stretches over it.
+fn fastest_frames(laps: &[Option<Lap>], cycle: usize) -> Option<Fastest> {
+    let mut stretches: Vec<Lap> = laps
+        .windows(cycle)
+        .filter_map(|laps| laps.iter().copied().collect::<Option<Vec<Lap>>>())
+        .map(|laps| Lap {
+            ms: laps.iter().map(|l| l.ms).sum::<f64>() / cycle as f64,
+            cpu_ms: laps.iter().map(|l| l.cpu_ms).sum(),
+            cycles: laps.iter().map(|l| l.cycles).sum(),
+        })
+        .collect();
+    stretches.sort_by(|a, b| a.ms.total_cmp(&b.ms));
+    let fastest = &stretches[..stretches.len().div_ceil(20)];
+    let cycles: Option<u64> = fastest.iter().map(|l| l.cycles).sum();
+    let cpu_ms: f64 = fastest.iter().map(|l| l.cpu_ms).sum();
+    Some(Fastest { frame_ms: fastest.last()?.ms, clock_ghz: cycles.map(|c| c as f64 / 1e6 / cpu_ms) })
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
@@ -359,6 +400,7 @@ fn run_variant(
     let usage_warm = usage::read();
     let period = Duration::from_secs_f64(1.0 / fps);
     let mut times = Vec::with_capacity(frames.len());
+    let mut laps = Vec::with_capacity(if args.unpaced { frames.len() } else { 0 });
     let mut readings = quality::MaskReadings::default();
     let mut snapshots = Vec::new();
     let (mut seg_ms, mut seg_n, mut gpu_ms, mut gpu_n) = (0.0, 0usize, 0.0, 0usize);
@@ -370,6 +412,7 @@ fn run_variant(
         usage::valgrind::start_counting();
     }
     let start = Instant::now();
+    let mut lap_from = (cpu0, usage0);
     for (i, f) in frames.iter().enumerate() {
         if !args.unpaced {
             let deadline = start + period * i as u32;
@@ -382,6 +425,15 @@ fn run_variant(
         } else {
             blur.process_resident(f)?;
             times.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        if args.unpaced {
+            let now = (cpu_seconds(), usage::read());
+            laps.push((!snapshot).then(|| Lap {
+                ms: times[times.len() - 1],
+                cpu_ms: (now.0 - lap_from.0) * 1000.0,
+                cycles: now.1.zip(lap_from.1).and_then(|(b, a)| Some(b.cycles? - a.cycles?)),
+            }));
+            lap_from = now;
         }
         let stats = blur.last_stats();
         if !snapshot {
@@ -415,7 +467,9 @@ fn run_variant(
     let per_frame = |f: fn(&usage::Usage) -> Option<u64>| {
         usage1.zip(usage0).and_then(|(b, a)| Some((f(&b)? - f(&a)?) as f64 / 1e6 / frames.len() as f64))
     };
-    let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>() + times.capacity() * 8) as f64;
+    let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>()
+        + times.capacity() * 8
+        + laps.capacity() * std::mem::size_of::<Option<Lap>>()) as f64;
     let held_by_reference = reference.map_or(0, Reference::bytes) as f64;
     let growth = |from: Option<usage::Usage>, held: f64| {
         usage1.zip(from).map(|(b, a)| (b.footprint_bytes as f64 - a.footprint_bytes as f64 - held) / 1048576.0)
@@ -440,7 +494,7 @@ fn run_variant(
         paced: !args.unpaced,
         cpu_pct: cpu / wall * 100.0,
         cpu_ms_per_frame: cpu * 1000.0 / frames.len() as f64,
-        clock_ghz: usage1.zip(usage0).and_then(|(b, a)| Some((b.cycles? - a.cycles?) as f64 / 1e9 / cpu)),
+        fastest: fastest_frames(&laps, variant.config.segmentation.every_n_frames as usize),
         cpu_w: energy.map(|e| e / wall),
         gpu_pct: (gpu_n > 0).then(|| gpu_ms / 1000.0 / wall * 100.0),
         frame_p50_ms: percentile(&times, 0.5),
@@ -950,6 +1004,52 @@ mod tests {
     fn the_count_is_the_one_load_added_least_to() {
         let r = report([48.416, 48.392, 48.131].map(|count| run(8.0, count, 0.0, None)).to_vec());
         assert_eq!(value(&metric_lines(&r), "instructions_m_per_frame"), Some(48.13));
+    }
+
+    /// Frame ms, CPU ms and million cycles of 40 frames in a row, unpaced, on an M1 Max beside 20 busy
+    /// loops and a compile. Idle, the same build's frames took 4.6 ms at 3.2 GHz.
+    const OVERLOADED: [(f64, f64, f64); 40] = [
+        (10.621, 6.250, 16.094), (5.131, 4.507, 13.566), (41.345, 7.493, 18.327), (9.355, 5.339, 15.257),
+        (21.798, 6.177, 16.112), (16.489, 8.500, 19.728), (5.191, 4.542, 13.689), (54.657, 7.509, 18.450),
+        (13.047, 5.677, 15.964), (32.827, 8.580, 20.488), (8.564, 5.939, 15.628), (6.267, 5.258, 15.067),
+        (27.210, 8.186, 19.438), (17.804, 5.294, 15.400), (28.113, 8.661, 19.566), (8.770, 6.167, 16.191),
+        (21.882, 8.208, 19.119), (26.751, 7.014, 17.946), (7.784, 5.920, 15.959), (17.210, 8.489, 19.286),
+        (13.206, 5.833, 15.362), (47.062, 8.682, 20.284), (20.591, 7.985, 19.486), (11.081, 6.945, 17.169),
+        (34.478, 8.436, 19.657), (12.342, 7.670, 18.732), (36.208, 7.815, 19.292), (32.898, 9.979, 22.350),
+        (23.233, 8.085, 19.584), (6.373, 6.077, 16.141), (41.694, 8.985, 20.489), (24.209, 8.660, 20.134),
+        (25.689, 8.499, 20.599), (18.508, 7.693, 19.312), (32.120, 7.597, 18.590), (5.768, 5.140, 15.012),
+        (15.468, 4.886, 14.224), (37.256, 8.758, 20.240), (10.309, 7.936, 19.025), (7.396, 6.505, 16.593),
+    ];
+
+    fn lap((ms, cpu_ms, m_cycles): (f64, f64, f64)) -> Option<Lap> {
+        Some(Lap { ms, cpu_ms, cycles: Some((m_cycles * 1e6).round() as u64) })
+    }
+
+    /// Intent: a build's time must not depend on whether the computer is under load. The middle one of
+    /// these frames took 18.2 ms, and the clock over all of them was 2.50 GHz.
+    #[test]
+    fn frames_that_waited_for_a_processor_do_not_move_the_fastest() {
+        let fastest = fastest_frames(&OVERLOADED.map(lap), 1).unwrap();
+        assert_eq!(fastest.frame_ms, 5.191);
+        assert_eq!(format!("{:.2}", fastest.clock_ghz.unwrap()), "3.01");
+        let uncounted = OVERLOADED.map(|l| lap(l).map(|l| Lap { cycles: None, ..l }));
+        assert_eq!(fastest_frames(&uncounted, 1), Some(Fastest { frame_ms: 5.191, clock_ghz: None }));
+    }
+
+    /// Intent: the timing confirms what the count found, also for a variant that runs the model on every
+    /// third frame. On an M1 Max the model takes 3.2 ms of a 4.6 ms frame.
+    #[test]
+    fn what_the_model_costs_shows_when_it_skips_frames() {
+        let clip = |model_ms: f64| -> Vec<_> {
+            (0..60).map(|i| lap((if i % 3 == 0 { 1.4 + model_ms } else { 1.4 }, 1.0, 3.0))).collect()
+        };
+        assert_eq!(format!("{:.3}", fastest_frames(&clip(3.2), 3).unwrap().frame_ms), "2.467");
+        assert_eq!(format!("{:.3}", fastest_frames(&clip(2.9), 3).unwrap().frame_ms), "2.367");
+        // Two frames that ran the model were not timed. The frames around them are not a stretch of three.
+        let mut laps = clip(3.2);
+        (laps[30], laps[45]) = (None, None);
+        assert_eq!(format!("{:.3}", fastest_frames(&laps, 3).unwrap().frame_ms), "2.467");
+        assert_eq!(fastest_frames(&[], 1), None);
     }
 
     /// Intent: pi-autoresearch discards an objective of 0 as invalid, and a candidate equal to

@@ -241,23 +241,40 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - It plays the clip without pauses (`--unpaced`). At 30 frames a second an idle Mac lowers its clock
   between frames and a busy one does not, so load makes paced frames *faster*: the build above had a
   median frame of 10.3 to 11.5 ms idle, at about 1.55 GHz, and 8.4 to 11.8 ms beside the busy loops, at
-  about 2.5 GHz. Taking the fastest paced run would pick the most loaded one. Without pauses the clock
-  stays up either way (3.04 to 3.15 GHz in 300 runs on an M1 Ultra with other work on it).
+  about 2.5 GHz. Taking the fastest paced frames or runs would pick the most loaded ones. Without
+  pauses load can only slow a frame.
+- A run's reading is the time that its fastest twentieth of frames stay within (`fastest` in
+  `results.json`). Under load most frames wait for a processor, and for how long is up to the other
+  programs, but the fastest did not wait: beside the busy loops the median frame went from 4.6 to
+  19.4 ms and the fastest twentieth from 4.5 to 6.0 ms. A variant that runs the model on every third
+  frame is read by its stretches of three frames, so the model's cost stays in.
 - It runs the two builds in pairs, one right after the other, the order alternating, and looks only at
   the change within each pair. Load that outlasts a pair falls on both.
-- Each run records its clock (`clock_ghz`: cycles over CPU time), and a pair whose two clocks differ by
-  more than 2% is left out. Linux and virtual machines report no clock, so there every pair counts.
-- The result is the median change over at least 12 pairs, with the range that holds it at 99%
+- Each run records the clock of those fastest frames (cycles over CPU time), and a pair whose two clocks
+  differ by more than 2% is left out. Linux and virtual machines report no clock, so there every pair
+  counts.
+- The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
-  more pairs follow, up to 40, and after that it is `unsettled`, which decides nothing.
+  more pairs follow, up to 60, and after that it is `unsettled`, which decides nothing.
 
-Its rules are tested on recorded runs (`node --test scripts/bench-ab.test.mjs`).
+So load costs pairs rather than the answer. Each row is 4,000 comparisons drawn from 24 recorded rounds
+on an M1 Max with 10 processors, of pull request 19, which saves 7%, and of two builds of the code
+before it, with the pairs that half of the comparisons took:
 
-So load costs pairs rather than the answer. Over 2,000 draws from 60 recorded rounds of two builds with
-the same library code, the verdict was `same` 95%, `unsettled` 4.5% and `faster` 0.4% of the time; pull
-requests 16, 17 and 18, which save 4%, 2% and 2% of the frame time, read `faster` 99%, 93% and 94% of
-the time and never `slower`.
+| Load | Pull request 19 | The same code |
+|---|---|---|
+| none | `faster` 100%, in 14 pairs | `same` 100%, in 18 pairs |
+| three more copies of the harness | `faster` 100%, in 24 pairs | `same` 67%, `unsettled` 33%, in 52 pairs |
+| 20 busy loops, on for 1 to 6 seconds and off for 1 to 6 | `faster` 99.8%, in 18 pairs | `same` 44%, `unsettled` 56%, in 60 pairs |
+| 20 busy loops and a compile, all the time | `faster` 100%, in 18 pairs | `unsettled` 99%, `slower` 1%, in 60 pairs |
+
+A real gain is found under any of these loads. That a change makes *no* difference takes a machine that
+is not overloaded all the time: on one that is, the answer stays `unsettled`. The rounds are a test
+fixture, and the rules are tested on them (`node --test scripts/bench-ab.test.mjs`).
+
+The fastest frames say what every frame costs. A change that slows only some of them, such as one in
+ten, does not show there. The instruction count covers every frame.
 
 **What a result means for a change**
 
@@ -279,11 +296,13 @@ count, and timing confirms its whole branch against `main`.
 2. Near the margin, count the old and the new code in turn, and compare their lowest counts.
 3. Never compare a time, or a close count, with one stored from another run. Run both sides now, on
    this machine, in turn.
-4. Time without idle gaps, and record the clock. Do not assume load only slows a run: where the program
-   waits between pieces of work, load can speed it up.
-5. Compare within back-to-back pairs and take the median of the changes. Do not pick the fastest run.
-6. When the pairs do not agree, say so and decide nothing: not a keep, and not a reject.
-7. Nothing that runs an experiment may wait for, or fail on, processor load or the time of day. Limit a
+4. Time without idle gaps. Where the program waits between pieces of work, load keeps the clock up and
+   speeds it up, and the fastest reading is then the most loaded one.
+5. Time many short pieces of work in each run and read the fastest few of them, which did not wait for a
+   processor, with their clock. Compare two runs only at the same clock.
+6. Compare within back-to-back pairs and take the median of the changes. Do not pick the fastest run.
+7. When the pairs do not agree, say so and decide nothing: not a keep, and not a reject.
+8. Nothing that runs an experiment may wait for, or fail on, processor load or the time of day. Limit a
    command by the processor time it used, and keep "could not measure" apart from "the change failed".
 
 ## Library

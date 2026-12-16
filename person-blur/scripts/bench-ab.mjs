@@ -9,10 +9,11 @@
 // pair falls on both. The answer is the median over the pairs, given only once the pairs agree on it;
 // a comparison still open after MAX_PAIRS is "unsettled" and decides nothing.
 //
-// Load does not only slow a run. Between paced frames an idle Mac lowers its clock and a busy one does
-// not, so paced frames read faster under load and the fastest run is the most loaded one. So the
-// frames come without pauses (--unpaced), no run is picked for being fast, and a pair whose two runs
-// were given different clocks is left out.
+// Within a run it reads the fastest twentieth of the frames: under load most frames wait for a
+// processor, and how long says nothing of the code. That holds only without pauses (--unpaced). Between
+// paced frames an idle Mac lowers its clock and a busy one does not, so paced frames read faster under
+// load and the fastest are the most loaded ones. A pair whose fastest frames ran at different clocks is
+// left out, and no run is picked for being fast.
 //
 // Each commit runs in a checkout of its own, with its own variants.toml, model and clip, so a
 // changed setting is compared like changed code. Writes results/ab.json and results/ab.md.
@@ -24,12 +25,13 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 export const MIN_PAIRS = 12;
-export const MAX_PAIRS = 40;
+export const MAX_PAIRS = 60;
 /** Percent the frame time must move to count as faster or slower. */
 export const TIME_MARGIN_PCT = 1;
-/** Percent by which the clocks of a pair's two runs may differ. */
+/** Percent by which the clocks of the fastest frames of a pair's two runs may differ. */
 export const CLOCK_MARGIN_PCT = 2;
-const CONFIDENCE = 0.99;
+/** The pairs are looked at again and again as they come, which makes a chance answer likelier than once. */
+const CONFIDENCE = 0.998;
 
 const SIDES = ["base", "head"];
 const changePct = (from, to) => (to / from - 1) * 100;
@@ -41,8 +43,8 @@ function median(values) {
 }
 
 /**
- * The range that holds the true median with 99% confidence, from the order of the values alone (the
- * sign test), so one wild run cannot widen or move it. Undefined below 8 values, which cannot say.
+ * The range that holds the true median with that confidence, from the order of the values alone (the
+ * sign test), so one wild run cannot widen or move it. Undefined below 10 values, which cannot say.
  */
 function medianRange(values) {
   const sorted = ascending(values);
@@ -58,24 +60,27 @@ function medianRange(values) {
   return cut === 0 ? undefined : [sorted[cut - 1], sorted[n - cut]];
 }
 
-const sameClock = ({ base, head }) =>
-  base.clock_ghz == null || head.clock_ghz == null || Math.abs(changePct(base.clock_ghz, head.clock_ghz)) <= CLOCK_MARGIN_PCT;
+const sameClock = ({ base, head }) => {
+  const [from, to] = [base.fastest.clock_ghz, head.fastest.clock_ghz];
+  return from == null || to == null || Math.abs(changePct(from, to)) <= CLOCK_MARGIN_PCT;
+};
 
 /** What the pairs of one variant say. Each is `{ base, head }`, the bench's own runs. */
 export function compare(pairs) {
   const used = pairs.filter(sameClock);
-  const read = (from, side, name) => from.map((pair) => pair[side][name]);
+  const counts = (side) => pairs.map((pair) => pair[side].instructions_m_per_frame);
+  const times = (side) => used.map((pair) => pair[side].fastest.frame_ms);
   const result = { verdict: "unsettled", pairs: pairs.length, clock_differed: pairs.length - used.length, time: null, instructions: null };
-  if (pairs.length > 0 && SIDES.every((side) => read(pairs, side, "instructions_m_per_frame").every(Number.isFinite))) {
+  if (pairs.length > 0 && SIDES.every((side) => counts(side).every(Number.isFinite))) {
     // Other programs only ever add to a count, so each side's lowest is the closest to its own work.
-    const [base, head] = SIDES.map((side) => Math.min(...read(pairs, side, "instructions_m_per_frame")));
+    const [base, head] = SIDES.map((side) => Math.min(...counts(side)));
     result.instructions = { base, head, change_pct: changePct(base, head) };
   }
   if (used.length === 0) return result;
-  const changes = used.map(({ base, head }) => changePct(base.frame_p50_ms, head.frame_p50_ms));
+  const changes = used.map(({ base, head }) => changePct(base.fastest.frame_ms, head.fastest.frame_ms));
   const change = median(changes);
   const range = medianRange(changes);
-  result.time = { base: median(read(used, "base", "frame_p50_ms")), head: median(read(used, "head", "frame_p50_ms")), change_pct: change, range_pct: range ?? null };
+  result.time = { base: median(times("base")), head: median(times("head")), change_pct: change, range_pct: range ?? null };
   if (!range) return result;
   const [low, high] = range;
   if (high < 0 && change <= -TIME_MARGIN_PCT) result.verdict = "faster";
@@ -115,7 +120,7 @@ export function markdown(results) {
     const count = instructions ? `${signed(instructions.change_pct)}, ${instructions.base.toFixed(2)} → ${instructions.head.toFixed(2)} M` : "-";
     return `| ${variant} | ${VERDICTS[verdict]} | ${ms} | ${count} | ${pairs} |`;
   });
-  return ["| Variant | Verdict | Time per frame | Instructions per frame | Pairs |", "|---|---|---|---|---:|", ...rows, ""].join("\n");
+  return ["| Variant | Verdict | Time per frame (fastest 5%) | Instructions per frame | Pairs |", "|---|---|---|---|---:|", ...rows, ""].join("\n");
 }
 
 function main() {
@@ -158,8 +163,8 @@ function main() {
         );
         const [run] = JSON.parse(readFileSync(join(out, "results.json"), "utf8")).runs;
         console.error(
-          `${variant} pair ${pair + 1} ${side}: ${run.frame_p50_ms.toFixed(3)} ms at ${run.clock_ghz?.toFixed(2) ?? "-"} GHz, ` +
-            `${run.instructions_m_per_frame?.toFixed(2) ?? "-"} M instructions`,
+          `${variant} pair ${pair + 1} ${side}: ${run.fastest.frame_ms.toFixed(3)} ms at ${run.fastest.clock_ghz?.toFixed(2) ?? "-"} GHz ` +
+            `(median ${run.frame_p50_ms.toFixed(3)} ms), ${run.instructions_m_per_frame?.toFixed(2) ?? "-"} M instructions`,
         );
         return run;
       });

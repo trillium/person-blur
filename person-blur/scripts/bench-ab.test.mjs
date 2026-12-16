@@ -8,85 +8,74 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { MAX_PAIRS, MIN_PAIRS, compare, playInPairs } from "./bench-ab.mjs";
 
-// One line per run, as its header says.
-const rounds = [];
+/** `recorded[load][round][build]`, one line of the fixture each, as its header says. */
+const recorded = {};
 for (const line of readFileSync(new URL("fixtures/unpaced-rounds.tsv", import.meta.url), "utf8").split("\n")) {
   if (line === "" || line.startsWith("#")) continue;
-  const [round, build, instructions, cycles, cpuMs, p50] = line.split("\t");
-  (rounds[round] ??= {})[build] = {
-    frame_p50_ms: Number(p50),
+  const [load, round, build, frameMs, clock, instructions] = line.split("\t");
+  ((recorded[load] ??= [])[round - 1] ??= {})[build] = {
+    fastest: { frame_ms: Number(frameMs), clock_ghz: Number(clock) },
     instructions_m_per_frame: Number(instructions),
-    clock_ghz: Number(cycles) / Number(cpuMs),
   };
 }
-const session = { "after-8": [0, 60], "before-16": [60, 80] };
-/** The recorded pairs of two builds, from the session that has both. */
-function recorded(base, head) {
-  const [from, to] = base === "before-8" || head === "before-16" ? session["after-8"] : session["before-16"];
-  return rounds.slice(from, to).map((round) => ({ base: round[base], head: round[head] }));
-}
+const LOADS = ["idle", "overload", "bursts", "benches"];
+const pairsOf = (load, base, head) => recorded[load].map((round) => ({ base: round[base], head: round[head] }));
 /** What the tool says when its runs read as recorded, starting at pair `first`. */
 function replay(pairs, first = 0) {
   const played = playInPairs((side, n) => pairs[(first + n) % pairs.length][side]);
   return compare(played);
 }
+const eachStart = (pairs) => pairs.map((_, first) => replay(pairs, first).verdict);
 
-test("a build with less work is faster, wherever in the recording the comparison starts", () => {
-  for (const [base, head] of [["before-16", "after-16"], ["before-16", "after-18"]]) {
-    const pairs = recorded(base, head);
-    for (let first = 0; first < pairs.length; first++) assert.equal(replay(pairs, first).verdict, "faster", `${head} from pair ${first}`);
-    const reversed = pairs.map(({ base, head }) => ({ base: head, head: base }));
-    assert.equal(replay(reversed).verdict, "slower", `${head} undone`);
-  }
-});
+for (const load of LOADS) {
+  test(`${load}: a build with less work is faster, wherever in the recording the comparison starts`, () => {
+    for (const base of ["before", "before-again"]) {
+      assert.deepEqual(new Set(eachStart(pairsOf(load, base, "after"))), new Set(["faster"]), base);
+      assert.deepEqual(new Set(eachStart(pairsOf(load, "after", base))), new Set(["slower"]), `${base}, undone`);
+    }
+    assert.equal(compare(pairsOf(load, "before", "after")).instructions.change_pct.toFixed(0), "-7");
+  });
 
-test("the same library code is never faster or slower", () => {
-  const pairs = recorded("after-8", "before-16");
-  for (let first = 0; first < pairs.length; first++) {
-    assert.match(replay(pairs, first).verdict, /^(same|unsettled)$/, `from pair ${first}`);
-  }
-  assert.equal(compare(pairs).verdict, "same");
-});
+  test(`${load}: two builds of the same code are never faster or slower, and count the same`, () => {
+    const pairs = pairsOf(load, "before", "before-again");
+    for (const verdict of eachStart(pairs)) assert.match(verdict, /^(same|unsettled)$/);
+    // The loop keeps a change for 0.5% fewer instructions.
+    assert.ok(Math.abs(compare(pairs).instructions.change_pct) < 0.1);
+  });
+}
 
-test("a change that saves instructions but no time is not faster", () => {
-  // Pull request 8, the loop's first keep: it was kept on its count alone.
-  const result = compare(recorded("before-8", "after-8"));
-  assert.equal(result.verdict, "same");
-  assert.equal(result.instructions.change_pct.toFixed(1), "-1.4");
+test("two builds of the same code are the same speed on an idle machine", () => {
+  assert.deepEqual(new Set(eachStart(pairsOf("idle", "before", "before-again"))), new Set(["same"]));
 });
 
 test("a machine without counters, such as a Linux or macOS virtual machine, still times the pairs", () => {
-  const uncounted = (run) => ({ ...run, instructions_m_per_frame: null, clock_ghz: null });
-  const pairs = recorded("before-16", "after-18").map(({ base, head }) => ({ base: uncounted(base), head: uncounted(head) }));
-  const result = compare(pairs);
+  const uncounted = ({ fastest }) => ({ fastest: { ...fastest, clock_ghz: null }, instructions_m_per_frame: null });
+  const pairs = pairsOf("benches", "before", "after").map(({ base, head }) => ({ base: uncounted(base), head: uncounted(head) }));
+  const result = replay(pairs);
   assert.equal(result.verdict, "faster");
   assert.equal(result.instructions, null);
 });
 
-// Runs of one build on an M1 Max at 30 frames a second: median frame ms, and the clock its cycles and
-// CPU time gave. Idle the clock falls between frames; beside 20 busy loops it stays up.
-const IDLE = { frame_p50_ms: 11.04, clock_ghz: 1.55, instructions_m_per_frame: 48.02 };
-const LOADED = { frame_p50_ms: 8.75, clock_ghz: 2.5, instructions_m_per_frame: 48.17 };
+// Two runs of one build on the idle machine, of the rounds 1: the machine was at another clock in each.
+const [HIGH_CLOCK, LOW_CLOCK] = [recorded.idle[0].before, recorded.idle[0]["before-again"]];
 
-test("load that raises the clock of one side does not make it faster", () => {
-  const result = compare(Array.from({ length: MAX_PAIRS }, () => ({ base: IDLE, head: LOADED })));
+test("a higher clock on one side does not make it faster", () => {
+  const result = compare(Array.from({ length: MAX_PAIRS }, () => ({ base: LOW_CLOCK, head: HIGH_CLOCK })));
   assert.equal(result.verdict, "unsettled");
   assert.equal(result.clock_differed, MAX_PAIRS);
 });
 
-test("pairs that are half under load and half not still compare the code", () => {
-  // The order alternates, so a load that comes and goes puts each side on the faster clock as often.
+test("pairs whose clock changed half way still compare the code in the others", () => {
   const mixed = Array.from({ length: MAX_PAIRS }, (_, n) =>
-    n % 4 === 0 ? { base: IDLE, head: LOADED } : n % 4 === 1 ? { base: LOADED, head: IDLE } : { base: LOADED, head: LOADED },
+    n % 4 === 0 ? { base: LOW_CLOCK, head: HIGH_CLOCK } : n % 4 === 1 ? { base: HIGH_CLOCK, head: LOW_CLOCK } : { base: HIGH_CLOCK, head: HIGH_CLOCK },
   );
   assert.equal(compare(mixed).verdict, "same");
 });
 
 test("pairs that never agree end unsettled, after every pair was tried", () => {
-  // One build's fastest and slowest recorded runs, as if at one clock: its median frame took 4.97 ms in
-  // one and 5.65 in the other.
-  const times = recorded("before-8", "after-8").map(({ base }) => base.frame_p50_ms);
-  const [fast, slow] = [Math.min(...times), Math.max(...times)].map((frame_p50_ms) => ({ ...LOADED, frame_p50_ms }));
+  // One build's fastest and slowest runs of the overload, as if at one clock.
+  const times = recorded.overload.map((round) => round.before.fastest.frame_ms);
+  const [fast, slow] = [Math.min(...times), Math.max(...times)].map((frame_ms) => ({ ...HIGH_CLOCK, fastest: { ...HIGH_CLOCK.fastest, frame_ms } }));
   let n = 0;
   const played = playInPairs(() => (n++ % 3 === 0 ? slow : fast));
   assert.equal(compare(played).verdict, "unsettled");
@@ -97,7 +86,7 @@ test("the two sides take turns at going first, and equal runs end at the first l
   const order = [];
   playInPairs((side) => {
     order.push(side);
-    return LOADED;
+    return HIGH_CLOCK;
   });
   assert.equal(order.length, 2 * MIN_PAIRS);
   assert.deepEqual(order.slice(0, 4), ["base", "head", "head", "base"]);
