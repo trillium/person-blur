@@ -1681,11 +1681,17 @@ impl FastSpatialConv {
                 let mut row = bias;
                 for t in 0..n {
                     let p = base.offset(*off.get_unchecked(t) + i as isize);
-                    let mut lanes = [0f32; 4];
-                    for (l, v) in lanes.iter_mut().enumerate().take(rem) {
-                        *v = *p.add(l);
-                    }
-                    let x = vld1q_f32(lanes.as_ptr());
+                    // Lanes past `rem` are never stored; read them too when they stay inside the
+                    // split buffer, so the common case is one load.
+                    let x = if (p.offset_from(split) as usize) + 4 <= 2 * self.half {
+                        vld1q_f32(p)
+                    } else {
+                        let mut lanes = [0f32; 4];
+                        for (l, v) in lanes.iter_mut().enumerate().take(rem) {
+                            *v = *p.add(l);
+                        }
+                        vld1q_f32(lanes.as_ptr())
+                    };
                     for (g, a) in row.iter_mut().enumerate() {
                         *a = vaddq_f32(*a, vmulq_f32(vdupq_n_f32(*taps.get_unchecked(g * n + t)), x));
                     }
