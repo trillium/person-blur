@@ -211,7 +211,17 @@ impl Blur {
         }
 
         let t = Instant::now();
-        let smoothed = self.smoother.update(self.latest.as_ref().expect("segmented above")).clone();
+        let updated = self.smoother.update(self.latest.as_ref().expect("segmented above"));
+        // Reuse last frame's mask buffer when the size matches, in place of a fresh clone.
+        let smoothed = match self.smoothed.take() {
+            Some(mut m) if m.data.len() == updated.data.len() => {
+                m.width = updated.width;
+                m.height = updated.height;
+                m.data.copy_from_slice(&updated.data);
+                m
+            }
+            _ => updated.clone(),
+        };
         let soft = if self.config.edge.softening {
             mask::blur_mask(&smoothed, self.config.edge.radius)
         } else {

@@ -3,7 +3,7 @@
 //! a small two-channel texture that the shaders read with bilinear filtering.
 
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
@@ -88,39 +88,64 @@ impl GpuContext {
         Ok(())
     }
 
-    fn read_buffer(&self, buffer: &wgpu::Buffer) -> Result<Vec<u8>> {
-        let (tx, rx) = mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+    /// Maps `buffer` for reading, waits for it, hands the mapped bytes to `read`, then unmaps.
+    /// `flag` is a state cell reused across reads in place of a channel per read.
+    fn read_mapped<R>(&self, buffer: &wgpu::Buffer, flag: &Arc<AtomicU8>, read: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        flag.store(MAP_PENDING, Ordering::Release);
+        let state = flag.clone();
+        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+            state.store(if r.is_ok() { MAPPED } else { MAP_FAILED }, Ordering::Release);
         });
         self.wait()?;
-        rx.recv().context("map callback dropped")?.map_err(|e| anyhow!("buffer map failed: {e}"))?;
-        let data = buffer.slice(..).get_mapped_range().map_err(|e| anyhow!("buffer view failed: {e}"))?.to_vec();
-        buffer.unmap();
-        Ok(data)
-    }
-
-    /// Maps `buffer` and copies its first `out.len()` floats straight into `out` (every value
-    /// written), with one copy out of the mapping in place of a byte copy and then an f32 copy.
-    fn read_buffer_f32_into(&self, buffer: &wgpu::Buffer, out: &mut [f32]) -> Result<()> {
-        let (tx, rx) = mpsc::channel();
-        buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        self.wait()?;
-        rx.recv().context("map callback dropped")?.map_err(|e| anyhow!("buffer map failed: {e}"))?;
-        let copied = {
+        match flag.load(Ordering::Acquire) {
+            MAPPED => {}
+            MAP_PENDING => return Err(anyhow!("map callback dropped")),
+            _ => return Err(anyhow!("buffer map failed")),
+        }
+        let out = {
             let view = buffer.slice(..).get_mapped_range().map_err(|e| anyhow!("buffer view failed: {e}"))?;
-            let n = out.len() * 4;
-            let fits = view.len() >= n;
-            if fits {
-                bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(&view[..n]);
-            }
-            fits
+            read(&view)
         };
         buffer.unmap();
-        ensure!(copied, "buffer holds fewer than {} floats", out.len());
-        Ok(())
+        Ok(out)
+    }
+}
+
+/// Converts `m` and `g` to f16 and writes them interleaved, `m[i]` then `g[i]`, into the
+/// first `m.len() * 4` bytes of `out`. FCVTN rounds to nearest even under the default FPCR,
+/// as `f16::from_f32` does.
+#[cfg(target_arch = "aarch64")]
+fn pack_mask(m: &[f32], g: &[f32], out: &mut [u8]) {
+    let n = m.len();
+    assert!(g.len() == n && out.len() >= n * 4, "mask pack sizes");
+    let blocks = n / 8;
+    let (mut mp, mut gp, mut op) = (m.as_ptr(), g.as_ptr(), out.as_mut_ptr());
+    for _ in 0..blocks {
+        // SAFETY: each block reads 8 floats of `m` and `g` and writes 32 bytes of `out`, all
+        // in bounds by the assert above; st1/ld1 allow unaligned addresses.
+        unsafe {
+            core::arch::asm!(
+                "ld1 {{v0.4s, v1.4s}}, [{m}], #32",
+                "ld1 {{v2.4s, v3.4s}}, [{g}], #32",
+                "fcvtn v4.4h, v0.4s",
+                "fcvtn2 v4.8h, v1.4s",
+                "fcvtn v5.4h, v2.4s",
+                "fcvtn2 v5.8h, v3.4s",
+                "zip1 v6.8h, v4.8h, v5.8h",
+                "zip2 v7.8h, v4.8h, v5.8h",
+                "st1 {{v6.8h, v7.8h}}, [{o}], #32",
+                m = inout(reg) mp,
+                g = inout(reg) gp,
+                o = inout(reg) op,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+    for i in blocks * 8..n {
+        let pair = [f16::from_f32(m[i]).to_bits(), f16::from_f32(g[i]).to_bits()];
+        out[i * 4..i * 4 + 4].copy_from_slice(bytemuck::bytes_of(&pair));
     }
 }
 
@@ -152,6 +177,16 @@ struct Sized {
     mask_buf: wgpu::Buffer,
     mask_row_bytes: u32,
     mask_state: Arc<AtomicU8>,
+    /// Bind groups over the textures above, made once per size.
+    binds: Binds,
+}
+
+struct Binds {
+    downscale: wgpu::BindGroup,
+    first: wgpu::BindGroup,
+    a_to_b: wgpu::BindGroup,
+    b_to_a: wgpu::BindGroup,
+    composite: wgpu::BindGroup,
 }
 
 /// Scratch Vecs for the mask conversion, reused across frames.
@@ -183,6 +218,7 @@ pub struct GpuRenderer {
     config: Config,
     last_gpu_ms: Option<f64>,
     mask_scratch: MaskScratch,
+    read_flag: Arc<AtomicU8>,
 }
 
 struct Timing {
@@ -375,6 +411,7 @@ impl GpuRenderer {
             config: config.clone(),
             last_gpu_ms: None,
             mask_scratch: MaskScratch::default(),
+            read_flag: Arc::new(AtomicU8::new(MAPPED)),
         })
     }
 
@@ -416,26 +453,73 @@ impl GpuRenderer {
         let buffer = |label: &str, size: u64, usage: wgpu::BufferUsages| {
             device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: false })
         };
+        let frame_tex =
+            tex("frame", frame, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT);
+        let mask_tex = tex("mask", mask, wgpu::TextureFormat::Rg16Float, U::TEXTURE_BINDING | U::COPY_DST);
+        let acc_a = tex("accum a", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING);
+        let acc_b = tex("accum b", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING);
+        let out_tex =
+            tex("output", frame, wgpu::TextureFormat::Rgba8Unorm, U::STORAGE_BINDING | U::COPY_SRC | U::TEXTURE_BINDING);
+        let seg_buf = buffer("seg input", seg_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let downscale_params = uniform(device, "downscale params", std::mem::size_of::<DownscaleParams>());
+        let blur_h = uniform(device, "blur h params", std::mem::size_of::<BlurParams>());
+        let blur_v = uniform(device, "blur v params", std::mem::size_of::<BlurParams>());
+        let composite_params = uniform(device, "composite params", std::mem::size_of::<CompositeParams>());
+
+        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
+        let (frame_v, mask_v, a_v, b_v, out_v) =
+            (view(&frame_tex), view(&mask_tex), view(&acc_a), view(&acc_b), view(&out_tex));
+        let blur_bind = |src: &wgpu::TextureView, dst: &wgpu::TextureView, params: &wgpu::Buffer| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("blur"),
+                layout: &self.blur_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst) },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.weights.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: params.as_entire_binding() },
+                ],
+            })
+        };
+        let binds = Binds {
+            downscale: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("downscale"),
+                layout: &self.downscale_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame_v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: seg_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: downscale_params.as_entire_binding() },
+                ],
+            }),
+            first: blur_bind(&frame_v, &a_v, &blur_h),
+            a_to_b: blur_bind(&a_v, &b_v, &blur_v),
+            b_to_a: blur_bind(&b_v, &a_v, &blur_h),
+            composite: device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("composite"),
+                layout: &self.composite_layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame_v) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&b_v) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask_v) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_v) },
+                    wgpu::BindGroupEntry { binding: 5, resource: composite_params.as_entire_binding() },
+                ],
+            }),
+        };
+
         let sized = Sized {
             frame,
             mask,
             seg,
-            frame_tex: tex(
-                "frame",
-                frame,
-                wgpu::TextureFormat::Rgba8Unorm,
-                U::TEXTURE_BINDING | U::COPY_DST | U::RENDER_ATTACHMENT,
-            ),
-            mask_tex: tex("mask", mask, wgpu::TextureFormat::Rg16Float, U::TEXTURE_BINDING | U::COPY_DST),
-            acc_a: tex("accum a", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
-            acc_b: tex("accum b", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING),
-            out_tex: tex(
-                "output",
-                frame,
-                wgpu::TextureFormat::Rgba8Unorm,
-                U::STORAGE_BINDING | U::COPY_SRC | U::TEXTURE_BINDING,
-            ),
-            seg_buf: buffer("seg input", seg_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC),
+            frame_tex,
+            mask_tex,
+            acc_a,
+            acc_b,
+            out_tex,
+            seg_buf,
             seg_read: buffer("seg read", seg_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             out_read: buffer(
                 "output read",
@@ -443,11 +527,12 @@ impl GpuRenderer {
                 wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             ),
             out_row_bytes,
-            downscale_params: uniform(device, "downscale params", std::mem::size_of::<DownscaleParams>()),
-            blur_h: uniform(device, "blur h params", std::mem::size_of::<BlurParams>()),
-            blur_v: uniform(device, "blur v params", std::mem::size_of::<BlurParams>()),
-            composite_params: uniform(device, "composite params", std::mem::size_of::<CompositeParams>()),
+            downscale_params,
+            blur_h,
+            blur_v,
+            composite_params,
             blur_size,
+            binds,
             upload_buf: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("frame upload"),
                 size: (out_row_bytes * frame.1) as u64,
@@ -608,22 +693,12 @@ impl GpuRenderer {
     pub fn segmentation_input_into(&mut self, out: &mut [f32]) -> Result<()> {
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
-        let view = s.frame_tex.create_view(&Default::default());
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("downscale"),
-            layout: &self.downscale_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                wgpu::BindGroupEntry { binding: 1, resource: s.seg_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: s.downscale_params.as_entire_binding() },
-            ],
-        });
         let mut enc = device.create_command_encoder(&Default::default());
         let copied = Self::encode_upload(s, &mut enc);
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             pass.set_pipeline(&self.downscale);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_bind_group(0, &s.binds.downscale, &[]);
             let (gx, gy) = groups(s.seg);
             pass.dispatch_workgroups(gx, gy, 1);
         }
@@ -631,7 +706,16 @@ impl GpuRenderer {
         self.ctx.queue.submit([enc.finish()]);
         Self::remap_upload(s, copied);
         ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
-        self.ctx.read_buffer_f32_into(&s.seg_read, out)
+        let n = out.len() * 4;
+        let copied = self.ctx.read_mapped(&s.seg_read, &self.read_flag, |view| {
+            let fits = view.len() >= n;
+            if fits {
+                bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(&view[..n]);
+            }
+            fits
+        })?;
+        ensure!(copied, "buffer holds fewer than {} floats", out.len());
+        Ok(())
     }
 
     /// Writes both masks into the mask staging buffer and encodes its copy into `enc`; the
@@ -650,6 +734,24 @@ impl GpuRenderer {
             self.ctx.wait()?;
         }
         ensure!(s.mask_state.load(Ordering::Acquire) == MAPPED, "mask upload buffer could not be mapped");
+        #[cfg(target_arch = "aarch64")]
+        if mask.width * 4 == s.mask_row_bytes as usize {
+            // Rows are not padded: convert and interleave straight into the mapped buffer.
+            {
+                let mut view =
+                    s.mask_buf.get_mapped_range_mut(..).map_err(|e| anyhow!("mask buffer view failed: {e}"))?;
+                let mut bytes = view.slice(..);
+                let len = bytes.len();
+                // SAFETY: the pointer covers `len` writable bytes of the mapping, which stays
+                // mapped while `view` lives; pack_mask only writes through it.
+                let out = unsafe { std::slice::from_raw_parts_mut(bytes.as_raw_element_ptr().as_ptr(), len) };
+                pack_mask(&mask.data, &soft.data, out);
+            }
+            s.mask_buf.unmap();
+            s.mask_state.store(COPY_PENDING, Ordering::Release);
+            Self::encode_mask_copy(s, enc);
+            return Ok(());
+        }
         // Convert each mask a slice at a time (half uses the CPU's f16 conversion instructions
         // when it has them, with the same rounding as f16::from_f32), then interleave. The
         // scratch Vecs keep their size across frames; every value is overwritten.
@@ -679,6 +781,11 @@ impl GpuRenderer {
         }
         s.mask_buf.unmap();
         s.mask_state.store(COPY_PENDING, Ordering::Release);
+        Self::encode_mask_copy(s, enc);
+        Ok(())
+    }
+
+    fn encode_mask_copy(s: &Sized, enc: &mut wgpu::CommandEncoder) {
         enc.copy_buffer_to_texture(
             wgpu::TexelCopyBufferInfo {
                 buffer: &s.mask_buf,
@@ -696,7 +803,6 @@ impl GpuRenderer {
             },
             wgpu::Extent3d { width: s.mask.0, height: s.mask.1, depth_or_array_layers: 1 },
         );
-        Ok(())
     }
 
     fn remap_mask(s: &Sized) {
@@ -717,38 +823,7 @@ impl GpuRenderer {
         let mut scratch = std::mem::take(&mut self.mask_scratch);
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
-        let view = |t: &wgpu::Texture| t.create_view(&Default::default());
-        let (frame_v, mask_v, a_v, b_v, out_v) =
-            (view(&s.frame_tex), view(&s.mask_tex), view(&s.acc_a), view(&s.acc_b), view(&s.out_tex));
-        let blur_bind = |src: &wgpu::TextureView, dst: &wgpu::TextureView, params: &wgpu::Buffer| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("blur"),
-                layout: &self.blur_layout,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&mask_v) },
-                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(dst) },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.weights.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: params.as_entire_binding() },
-                ],
-            })
-        };
-        let first = blur_bind(&frame_v, &a_v, &s.blur_h);
-        let a_to_b = blur_bind(&a_v, &b_v, &s.blur_v);
-        let b_to_a = blur_bind(&b_v, &a_v, &s.blur_h);
-        let composite = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("composite"),
-            layout: &self.composite_layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&frame_v) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&b_v) },
-                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&mask_v) },
-                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.sampler) },
-                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&out_v) },
-                wgpu::BindGroupEntry { binding: 5, resource: s.composite_params.as_entire_binding() },
-            ],
-        });
+        let Binds { first, a_to_b, b_to_a, composite, .. } = &s.binds;
 
         let mut enc = device.create_command_encoder(&Default::default());
         let copied = Self::encode_upload(s, &mut enc);
@@ -772,19 +847,19 @@ impl GpuRenderer {
             });
             let (bx, by) = groups(s.blur_size);
             pass.set_pipeline(&self.blur_first);
-            pass.set_bind_group(0, &first, &[]);
+            pass.set_bind_group(0, first, &[]);
             pass.dispatch_workgroups(bx, by, 1);
             pass.set_pipeline(&self.blur_accum);
-            pass.set_bind_group(0, &a_to_b, &[]);
+            pass.set_bind_group(0, a_to_b, &[]);
             pass.dispatch_workgroups(bx, by, 1);
             for _ in 1..self.config.blur.passes {
-                pass.set_bind_group(0, &b_to_a, &[]);
+                pass.set_bind_group(0, b_to_a, &[]);
                 pass.dispatch_workgroups(bx, by, 1);
-                pass.set_bind_group(0, &a_to_b, &[]);
+                pass.set_bind_group(0, a_to_b, &[]);
                 pass.dispatch_workgroups(bx, by, 1);
             }
             pass.set_pipeline(&self.composite);
-            pass.set_bind_group(0, &composite, &[]);
+            pass.set_bind_group(0, composite, &[]);
             let (fx, fy) = groups(s.frame);
             pass.dispatch_workgroups(fx, fy, 1);
         }
@@ -818,8 +893,10 @@ impl GpuRenderer {
 
         self.last_gpu_ms = match &self.timing {
             Some(t) => {
-                let bytes = self.ctx.read_buffer(&t.read)?;
-                let ts: &[u64] = bytemuck::cast_slice(&bytes);
+                let mut ts = [0u64; 2];
+                self.ctx.read_mapped(&t.read, &self.read_flag, |view| {
+                    bytemuck::bytes_of_mut(&mut ts).copy_from_slice(&view[..16]);
+                })?;
                 Some(ts[1].saturating_sub(ts[0]) as f64 * t.period_ns as f64 / 1e6)
             }
             None => {
@@ -830,12 +907,15 @@ impl GpuRenderer {
         if !read_back {
             return Ok(None);
         }
-        let bytes = self.ctx.read_buffer(&s.out_read)?;
         let row = (s.frame.0 * 4) as usize;
-        let mut rgba = Vec::with_capacity(row * s.frame.1 as usize);
-        for chunk in bytes.chunks_exact(s.out_row_bytes as usize) {
-            rgba.extend_from_slice(&chunk[..row]);
-        }
+        let padded = s.out_row_bytes as usize;
+        let rgba = self.ctx.read_mapped(&s.out_read, &self.read_flag, |bytes| {
+            let mut rgba = Vec::with_capacity(row * s.frame.1 as usize);
+            for chunk in bytes.chunks_exact(padded) {
+                rgba.extend_from_slice(&chunk[..row]);
+            }
+            rgba
+        })?;
         Ok(Some(Frame { width: s.frame.0, height: s.frame.1, rgba }))
     }
 
