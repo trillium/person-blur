@@ -256,7 +256,8 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
-  more pairs follow, up to 60, and after that it is `unsettled`, which decides nothing.
+  more pairs follow, up to 60 pairs or 20 minutes, and after that it is `unsettled`, which decides
+  nothing.
 
 So load costs pairs rather than the answer. Each row is 4,000 comparisons drawn from 24 recorded rounds
 on an M1 Max with 10 processors, of pull request 19, which saves 7%, and of two builds of the code
@@ -267,11 +268,14 @@ before it, with the pairs that half of the comparisons took:
 | none | `faster` 100%, in 14 pairs | `same` 100%, in 18 pairs |
 | three more copies of the harness | `faster` 100%, in 24 pairs | `same` 67%, `unsettled` 33%, in 52 pairs |
 | 20 busy loops, on for 1 to 6 seconds and off for 1 to 6 | `faster` 99.8%, in 18 pairs | `same` 44%, `unsettled` 56%, in 60 pairs |
-| 20 busy loops and a compile, all the time | `faster` 100%, in 18 pairs | `unsettled` 99%, `slower` 1%, in 60 pairs |
+| 20 busy loops and a compile, all the time | `faster` 99.5%, in 18 pairs | `unsettled` 98.5%, `slower` 1.5%, in 40 pairs, about what 20 minutes hold |
 
-A real gain is found under any of these loads. That a change makes *no* difference takes a machine that
-is not overloaded all the time: on one that is, the answer stays `unsettled`. The rounds are a test
-fixture, and the rules are tested on them (`node --test scripts/bench-ab.test.mjs`).
+A real gain of that size is found under any of these loads, but how large it is reads only roughly:
+timed live, it was 8.0% idle (7.6 to 9.3%, 12 pairs) and 10.0% under the last one (2.4 to 14.5%, 16
+pairs). Two answers take a machine that is not overloaded all the time, and stay `unsettled` on one that
+is: that a change makes *no* difference, and anything about the CPU backend, whose every frame needs all
+the processors.
+The rounds are a test fixture, and the rules are tested on them (`node --test scripts/bench-ab.test.mjs`).
 
 The fastest frames say what every frame costs. A change that slows only some of them, such as one in
 ten, does not show there. The instruction count covers every frame.

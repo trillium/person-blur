@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { MAX_PAIRS, MIN_PAIRS, compare, playInPairs } from "./bench-ab.mjs";
+import { MAX_MINUTES, MAX_PAIRS, MIN_PAIRS, compare, playInPairs } from "./bench-ab.mjs";
 
 /** `recorded[load][round][build]`, one line of the fixture each, as its header says. */
 const recorded = {};
@@ -80,6 +80,26 @@ test("pairs that never agree end unsettled, after every pair was tried", () => {
   const played = playInPairs(() => (n++ % 3 === 0 ? slow : fast));
   assert.equal(compare(played).verdict, "unsettled");
   assert.equal(played.length, MAX_PAIRS);
+});
+
+test("load that makes every run slow ends the comparison unsettled, and not the job that asked for it", () => {
+  // The CPU backend on the M1 Max under the overload: 45 seconds for a run that takes 5 idle.
+  let minutes = 0;
+  const played = playInPairs(
+    (side, n) => {
+      minutes += 45 / 60;
+      return pairsOf("overload", "before", "before-again")[n % 24][side];
+    },
+    () => minutes * 60_000,
+  );
+  assert.equal(compare(played).verdict, "unsettled");
+  assert.ok(minutes >= MAX_MINUTES && minutes < MAX_MINUTES + 1.5, `${minutes} minutes`);
+});
+
+test("fewer pairs than the least give no verdict, even when they all agree", () => {
+  const pairs = pairsOf("idle", "before", "after").slice(4, 4 + MIN_PAIRS - 1);
+  assert.ok(compare(pairs).time.range_pct[1] < 0);
+  assert.equal(compare(pairs).verdict, "unsettled");
 });
 
 test("the two sides take turns at going first, and equal runs end at the first look", () => {

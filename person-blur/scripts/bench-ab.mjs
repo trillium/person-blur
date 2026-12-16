@@ -7,7 +7,7 @@
 // It plays the clip to base and to head in pairs, one right after the other, the order alternating,
 // and looks only at the change within each pair: load that lasts longer than the few seconds of a
 // pair falls on both. The answer is the median over the pairs, given only once the pairs agree on it;
-// a comparison still open after MAX_PAIRS is "unsettled" and decides nothing.
+// a comparison still open after MAX_PAIRS or MAX_MINUTES is "unsettled" and decides nothing.
 //
 // Within a run it reads the fastest twentieth of the frames: under load most frames wait for a
 // processor, and how long says nothing of the code. That holds only without pauses (--unpaced). Between
@@ -26,6 +26,11 @@ import { parseArgs } from "node:util";
 
 export const MIN_PAIRS = 12;
 export const MAX_PAIRS = 60;
+/**
+ * Ends a comparison that load has made slow before it outlasts the job that asked: at twice as many busy
+ * threads as processors, one run of the CPU backend took 45 seconds for 5, and 40 pairs did not agree.
+ */
+export const MAX_MINUTES = 20;
 /** Percent the frame time must move to count as faster or slower. */
 export const TIME_MARGIN_PCT = 1;
 /** Percent by which the clocks of the fastest frames of a pair's two runs may differ. */
@@ -81,7 +86,7 @@ export function compare(pairs) {
   const change = median(changes);
   const range = medianRange(changes);
   result.time = { base: median(times("base")), head: median(times("head")), change_pct: change, range_pct: range ?? null };
-  if (!range) return result;
+  if (!range || pairs.length < MIN_PAIRS) return result;
   const [low, high] = range;
   if (high < 0 && change <= -TIME_MARGIN_PCT) result.verdict = "faster";
   else if (low > 0 && change >= TIME_MARGIN_PCT) result.verdict = "slower";
@@ -90,9 +95,10 @@ export function compare(pairs) {
 }
 
 /** Plays one variant until its pairs agree; `measure(side, pair)` plays the clip once and returns its run. */
-export function playInPairs(measure) {
+export function playInPairs(measure, now = Date.now) {
   const pairs = [];
-  while (pairs.length < MAX_PAIRS) {
+  const end = now() + MAX_MINUTES * 60_000;
+  while (pairs.length < MAX_PAIRS && now() < end) {
     const n = pairs.length;
     const runs = {};
     for (const side of n % 2 ? SIDES.toReversed() : SIDES) runs[side] = measure(side, n);

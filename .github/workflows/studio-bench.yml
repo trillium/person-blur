@@ -27,7 +27,7 @@ jobs:
     # refuses those jobs too.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: studio
-    timeout-minutes: 90 # about 10 on an idle Mac, 70 when it is overloaded and the pairs never agree
+    timeout-minutes: 90 # about 10 on an idle Mac, 60 when it is overloaded and the pairs never agree
     env:
       COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
     steps:
