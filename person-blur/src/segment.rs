@@ -1430,6 +1430,17 @@ impl EvalOp for FastResize {
                 };
                 match &self.w {
                     None => out_row.copy_from_slice(line),
+                    Some(taps) if inner > 1 && taps.pairs().is_some() => {
+                        // Channel last, two taps per output: each W position is a run of `inner`
+                        // values, all of them the same two additions as the generic loop below,
+                        // done over whole contiguous runs so they vectorize.
+                        for (out_px, ((i0, w0), (i1, w1))) in out_row.chunks_exact_mut(inner).zip(taps.pairs().unwrap()) {
+                            let (a, b) = (&line[i0 * inner..][..inner], &line[i1 * inner..][..inner]);
+                            for ((d, a), b) in out_px.iter_mut().zip(a).zip(b) {
+                                *d = (0.0 + w0 * a) + w1 * b;
+                            }
+                        }
+                    }
                     Some(taps) if inner > 1 => {
                         // Channel last: each W position is a run of `inner` values, every one
                         // the same sum over its taps as below.
