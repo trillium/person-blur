@@ -1,8 +1,8 @@
 //! Per-process resource counters.
 //!
-//! macOS: `proc_pid_rusage`, flavor `rusage_info_v6`. Instructions and cycles retired do not
-//! move with clock speed or with other programs sharing the machine, so they are the steadiest
-//! reading of how much work a frame costs.
+//! macOS: `proc_pid_rusage`, flavor `rusage_info_v6`. Instructions retired do not move with clock
+//! speed, and other programs sharing the machine add at most 1.0% to them, so they are the steadiest
+//! reading of how much work a frame costs. Cycles over CPU time is the clock the process was given.
 //!
 //! Linux: resident memory from `/proc/self/statm`. Most virtual machines give a process no
 //! hardware instruction counter (no PMU is passed through, and Ubuntu's `perf_event_paranoid` of
@@ -14,9 +14,9 @@
 /// A reading of this process's counters; they only grow, except the footprint.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Usage {
-    /// Instructions retired on every core (`ri_instructions`); macOS only.
+    /// Instructions retired on every core (`ri_instructions`); macOS on a real Mac only.
     pub instructions: Option<u64>,
-    /// CPU cycles on every core (`ri_cycles`); macOS only.
+    /// CPU cycles on every core (`ri_cycles`); macOS on a real Mac only.
     pub cycles: Option<u64>,
     /// Memory the process is charged for now, in bytes: the physical footprint on macOS
     /// (`ri_phys_footprint`), resident memory on Linux.
@@ -67,13 +67,15 @@ const _: () = assert!(std::mem::size_of::<RusageInfoV6>() == 464);
 
 #[cfg(target_os = "macos")]
 pub fn read() -> Option<Usage> {
+    // A macOS virtual machine has no such counters and reports 0.
+    let counter = |count: u64| (count > 0).then_some(count);
     const RUSAGE_INFO_V6: libc::c_int = 6;
     let mut info: RusageInfoV6 = unsafe { std::mem::zeroed() };
     // SAFETY: the kernel writes at most size_of::<RusageInfoV6>() bytes for flavor 6.
     let rc = unsafe { libc::proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V6, (&mut info as *mut RusageInfoV6).cast()) };
     (rc == 0).then(|| Usage {
-        instructions: Some(info.before[field::INSTRUCTIONS]),
-        cycles: Some(info.before[field::CYCLES]),
+        instructions: counter(info.before[field::INSTRUCTIONS]),
+        cycles: counter(info.before[field::CYCLES]),
         footprint_bytes: info.before[field::PHYS_FOOTPRINT],
         peak_bytes: peak_resident_bytes(),
         energy_j: Some(info.energy_nj as f64 / 1e9),

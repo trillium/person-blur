@@ -11,7 +11,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { checkRefusal, editableFiles, parseTargets, srcFingerprint, toolRefusal } from "./guard.ts";
-import { SESSION_SETUP, changedFiles, experimentRefusal, experimentSetInput, hasBaseline } from "./session.ts";
+import { EXPERIMENT_TIMEOUT_S, SESSION_SETUP, changedFiles, experimentRefusal, experimentSetInput, hasBaseline } from "./session.ts";
 
 export default function (pi: ExtensionAPI) {
   // Per pi process on purpose: the margin experiment_set sets is lost on the next process's reload.
@@ -45,7 +45,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("tool_call", (event, ctx) => {
+  pi.on("tool_call", async (event, ctx) => {
     const targets = readTargets(ctx.cwd);
     const editable = editableFiles(targets, process.env.PERSON_BLUR_TARGET);
     if (!editable) return { block: true, reason: `Unknown target ${process.env.PERSON_BLUR_TARGET}.` };
@@ -67,7 +67,13 @@ export default function (pi: ExtensionAPI) {
     });
     if (reason) return { block: true, reason };
     const unchecked = checkRefusal(checked, srcFingerprint(ctx.cwd));
-    return unchecked ? { block: true, reason: unchecked } : undefined;
+    if (unchecked) return { block: true, reason: unchecked };
+    // pi-autoresearch records any failure of the bench as a crash and reverts the change, so a machine
+    // with no memory to run it is turned away here, before the experiment starts.
+    const short = await memoryRefusal(ctx.cwd);
+    if (short) return { block: true, reason: short };
+    (event.input as Record<string, unknown>).timeout_seconds = EXPERIMENT_TIMEOUT_S;
+    return undefined;
   });
 
   pi.on("tool_result", (event) => {
@@ -81,6 +87,15 @@ export default function (pi: ExtensionAPI) {
       "a run is kept only when it is at least 0.5% better than the best kept run. quality_loss is listed " +
       "only so that margin applies. Next: change code in a file you may edit, then call experiment.";
     return { content: [...event.content, { type: "text" as const, text: note }] };
+  });
+}
+
+/** Why the machine has no room for an experiment, once the guard's own wait for memory is over. */
+export function memoryRefusal(cwd: string): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    execFile("bash", ["-c", "source scripts/resource-guard.sh && wait_for_memory"], { cwd }, (error, _stdout, stderr) =>
+      resolve(error ? `This machine cannot run the experiment now (${stderr.trim()}). Your change is still on disk: call experiment again.` : undefined),
+    );
   });
 }
 
