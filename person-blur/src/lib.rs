@@ -1,3 +1,4 @@
+// Quick-mode test: a comment only, so the code is the same as main and the verdict should be same speed.
 //! Person-aware background blur: keep the speaker sharp and blur everything else.
 //!
 //! Per frame: a small public segmentation model gives a soft person mask at low resolution;
