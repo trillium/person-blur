@@ -59,6 +59,21 @@ A project with an experiment tool of its own names it in its profile, and `run.s
 runs that tool instead, with the run's cap and deadline in `AUTORESEARCH_MAX_EXPERIMENTS`,
 `MAX_EXPERIMENTS` and `AUTORESEARCH_DEADLINE`.
 
+### Studio mode: the box thinks, another machine measures
+
+person-blur's tool can also leave the measuring to the project's own Mac, so that a box with no
+Apple GPU judges nothing (a change that read 71% fewer instructions on a box read 0% on the M1).
+One agent in the box picks and makes each change; `run.sh experiment studio run --description "..."`
+commits it as a try, pushes it to a try branch (`autoresearch/<run branch>-try`), asks GitHub Actions
+for Studio bench on `main` with the try and the last kept commit (a self-hosted Mac runs it:
+tests, the output floor, then both commits counted in turn), waits in stretches under 10 minutes
+(`studio wait` goes on) and reads the verdict from the run's annotation. `KEEP` pushes the run
+branch; `DISCARD` and `FAILED` return to the last kept commit. A run queued 20 minutes is cancelled and
+the session stops; one running 45 minutes is cancelled and not measured; a try that was not measured, or a run
+with no verdict, is never a discard and is asked for once more. There is no manager above the agent,
+no helper agent, and a pull request only for a winner, which a person reviews and merges. The agent's GitHub
+access does the dispatch, so the box holds no key for it.
+
 ## Plugging in a project
 
 Add `autoresearch-box.json` at the top of the repository. The fields are described at the top of

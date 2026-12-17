@@ -121,6 +121,21 @@ stay between jobs in `studio-bench-cache` beside the checkout, so a later run co
 The verdict and the M1's own instruction count per frame come as before. Quick mode, and a commit to
 compare with, can also be asked for from the Actions page.
 
+#### A try from the autoresearch loop
+
+`studio-bench.yml` takes one more input, `try`: a commit on an `autoresearch/` branch. A cloud box's loop
+dispatches the workflow on `main` with `quick`, `base` (the last kept commit) and `try`
+(`scripts/claude-experiment.ts`, `studio run`), so the code that judges is always `main`'s, never the try's.
+The job refuses a `try` that is not a 40-character commit of an `autoresearch/` branch with `base` among its
+ancestors, and one that differs from where it left `main` in a file outside `tuning/targets.json`. In the
+sandbox it then runs `cargo test --release` and the output floor (mask flicker at most 5.02, quality loss at
+most 0.011) on the try, and lets `scripts/bench-ab.mjs` count `base` and the try in turn. The verdict
+(`scripts/studio-verdict.mjs`) is `KEEP` when `base` divided by the try is at least 1.005, `DISCARD` when
+the gain is smaller or nothing the bench builds differs, `FAILED` when a check fails (and names it) and
+`NOT MEASURED` when a count is missing. It is published as a one-line JSON notice annotation of the job, as
+`result.json` in the artifact and in the job summary; the loop reads the annotation, which needs no
+storage host. Runs without a `try` are as before.
+
 The job runs on the Mac itself, so it never runs for a fork, and it builds and times inside
 [`.github/studio-bench.sb`](../.github/studio-bench.sb), a sandbox that allows writes only in the
 job's own folders and no access to the user's home folder or keychain.
@@ -500,6 +515,7 @@ commit:
   logs the experiment; `status` prints the baseline, the best kept reading and what is left. It
   refuses a tree with a change outside the run's target, code that has not passed `check`, a second
   measurement of unchanged code, and any experiment past `MAX_EXPERIMENTS` or the deadline.
+  `studio run` and `studio wait` are its Studio mode, which sends the try to Studio bench instead.
 - `scripts/claude-guard.ts`: a PreToolUse hook that refuses Edit and Write outside the target's files
   (`tuning/targets.json`, `PERSON_BLUR_TARGET`) and any Bash but the experiment tool.
 - `tuning/claude-settings.json`: the hook, permission rules that allow the file tools and the
@@ -519,6 +535,13 @@ Unattended, which is what the night job does:
 ```sh
 MAX_EXPERIMENTS=100 MAX_BUDGET_USD=20 scripts/autoresearch-claude.sh
 ```
+
+On a cloud box with no Apple GPU the loop runs in Studio mode: one agent, no helper agents and no manager, each
+try judged by Studio bench (see "A try from the autoresearch loop"), a pull request only for a winner and never
+a merge. `node scripts/claude-experiment.ts studio run --description "..."` asks and waits, `studio wait` goes on
+after a stretch of under 10 minutes. A run queued for 20 minutes is cancelled and stops the session; one running
+past 45 minutes is cancelled and read as not measured, as is a missing verdict, which is asked for once more and
+never a discard. When the default backend on a Mac is Core ML, aim tries at the GPU and mask code.
 
 `scripts/autoresearch-claude.sh` branches to `autoresearch/<stamp>`, then starts headless
 `claude -p --output-format stream-json` processes, one target each in the order of
@@ -545,7 +568,7 @@ measures, retries a change that fails its guard, and has no keep margin or per-f
 neither share this loop's log nor hold its floor. The skill here is one page and does only this loop.
 
 ```sh
-node --test scripts/claude-experiment.test.ts scripts/claude-progress.test.mjs
+node --test scripts/claude-experiment.test.ts scripts/claude-progress.test.mjs scripts/studio-verdict.test.mjs
 bash scripts/autoresearch-claude.test.sh       # the runner end to end, with a stand-in claude
 ```
 

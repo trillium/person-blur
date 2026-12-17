@@ -2,16 +2,31 @@
   "workdir": "person-blur",
   "bench": "scripts/autoresearch-bench.sh",
   "goal": "Lower instructions_m_per_frame without breaking the quality floor in .auto/prompt.md.",
-  "metric": { "name": "instructions_m_per_frame", "direction": "lower" },
-  "readings": { "cpu": "cpu_ms_per_frame", "memory": "peak_rss_mb", "wall": "wall_s" },
+  "metric": {
+    "name": "instructions_m_per_frame",
+    "direction": "lower"
+  },
+  "readings": {
+    "cpu": "cpu_ms_per_frame",
+    "memory": "peak_rss_mb",
+    "wall": "wall_s"
+  },
   "session": "autoresearch.md",
   "experiment": "node scripts/claude-experiment.ts",
   "instructions": ".claude/skills/person-blur-autoresearch/SKILL.md",
-  "apt": ["mesa-vulkan-drivers", "libvulkan1", "ffmpeg", "valgrind"],
-  "path": ["~/.cargo/bin"],
+  "apt": [
+    "mesa-vulkan-drivers",
+    "libvulkan1",
+    "ffmpeg",
+    "valgrind"
+  ],
+  "path": [
+    "~/.cargo/bin"
+  ],
   "setup": [
     "command -v cargo >/dev/null || curl --proto '=https' -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal",
     "cargo build --release --bin person-blur-bench -q"
   ],
-  "title_scope": "person-blur"
+  "title_scope": "person-blur",
+  "notes": "Studio mode: this box does not measure. Each try is a commit on the run branch that the Studio bench (GitHub Actions on the self-hosted Mac Studio) tests and counts; use `studio run` and `studio wait` of the experiment tool as .claude/skills/person-blur-autoresearch/SKILL.md says, not `run`. You are the only agent: start no helper agents. If the default backend on a Mac is Core ML (README, Core ML), aim tries at GPU and mask code, which tract-only changes cannot move."
 }
