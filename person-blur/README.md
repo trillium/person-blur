@@ -115,6 +115,12 @@ decide: the job times the commit in turn with the code it changes
 `main` it started from, and `main` with its commit before. A change to nothing that the bench builds or
 plays is not timed. The verdict is a report, not a check: the job passes whatever it says.
 
+A pull request from an `autoresearch/` branch gets quick mode, which an autoresearch run waits on: only
+the in-turn timing of the GPU backend, at 150 frames a run, with no report tables. Its builds and crates
+stay between jobs in `studio-bench-cache` beside the checkout, so a later run compiles only person-blur.
+The verdict and the M1's own instruction count per frame come as before. Quick mode, and a commit to
+compare with, can also be asked for from the Actions page.
+
 The job runs on the Mac itself, so it never runs for a fork, and it builds and times inside
 [`.github/studio-bench.sb`](../.github/studio-bench.sb), a sandbox that allows writes only in the
 job's own folders and no access to the user's home folder or keychain.

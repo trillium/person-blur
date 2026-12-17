@@ -4,11 +4,13 @@
 (version 1)
 (allow default)
 
-; Writes only in the job's own checkout and temporary folder, which the runner removes afterwards.
+; Writes only in the job's own checkout and temporary folder, which the runner removes afterwards,
+; and in quick mode's cache of builds and crates, which stays between jobs.
 (deny file-write*)
 (allow file-write*
   (subpath (param "WORKSPACE"))
   (subpath (param "TEMP"))
+  (subpath (param "CACHE"))
   (literal "/dev/null")
   (literal "/dev/dtracehelper"))
 
@@ -16,10 +18,12 @@
 (deny file-read* (subpath (param "USER_HOME")))
 (allow file-read-metadata
   (path-ancestors (param "WORKSPACE"))
-  (path-ancestors (param "TEMP")))
+  (path-ancestors (param "TEMP"))
+  (path-ancestors (param "CACHE")))
 (allow file-read*
   (subpath (param "WORKSPACE"))
-  (subpath (param "TEMP")))
+  (subpath (param "TEMP"))
+  (subpath (param "CACHE")))
 
 ; The keychain's services.
 (deny mach-lookup

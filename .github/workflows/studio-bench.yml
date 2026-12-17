@@ -2,10 +2,23 @@
 # Then it times the commit in turn with the code it changes, which tells whether it is faster or slower
 # however busy the Mac is (person-blur/README.md, "Measuring on a busy machine"). The timings go to the
 # job summary, an artifact and, on a pull request, one comment that each later run updates.
+#
+# Quick mode, for autoresearch branches (autoresearch/...) and on demand: only the in-turn timing of the
+# GPU backend, 150 frames a run, no report tables, and builds and crates kept between jobs, so a verdict
+# comes in minutes. Every other pull request gets the full bench.
 name: Studio bench
 
 on:
   workflow_dispatch:
+    inputs:
+      quick:
+        description: Quick mode (GPU backend only, no report tables)
+        type: boolean
+        default: false
+      base:
+        description: Commit to compare with (default where the branch left main)
+        type: string
+        default: ""
   pull_request:
 
 # The Mac takes one job at a time, so a newer push replaces the run it makes stale.
@@ -30,16 +43,23 @@ jobs:
     timeout-minutes: 90 # about 10 on an idle Mac, 60 when it is overloaded and the pairs never agree
     env:
       COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+      QUICK: ${{ (github.event_name == 'pull_request' && startsWith(github.head_ref, 'autoresearch/')) || inputs.quick == true }}
+      BASE: ${{ inputs.base }}
     steps:
       # Before any other step, so that git and gh also leave the user's home folder alone. Git's
       # empty credential.helper drops the keychain helper Apple's git turns on.
       - name: Keep the job in its work folder
         run: |
           mkdir -p "$RUNNER_TEMP/home"
+          # Kept between jobs, beside the checkout: quick mode's builds and crates. The Mac runs one
+          # job at a time, so no two jobs write it at once.
+          cache="$RUNNER_WORKSPACE/studio-bench-cache"
+          mkdir -p "$cache"
           {
             echo "USER_HOME=$HOME"
             echo "HOME=$RUNNER_TEMP/home"
-            echo "CARGO_HOME=$RUNNER_TEMP/cargo"
+            echo "CACHE=$cache"
+            if [ "$QUICK" = true ]; then echo "CARGO_HOME=$cache/cargo"; else echo "CARGO_HOME=$RUNNER_TEMP/cargo"; fi
             echo "TMPDIR=$RUNNER_TEMP"
             echo "GIT_CONFIG_COUNT=1"
             echo "GIT_CONFIG_KEY_0=credential.helper"
@@ -59,21 +79,33 @@ jobs:
         run: |
           sandboxed() {
             sandbox-exec -f ../.github/studio-bench.sb -D USER_HOME="$USER_HOME" \
-              -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" "$@"
+              -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" -D CACHE="$CACHE" "$@"
           }
           # Before the build, whose own load would hide what else the Mac is doing.
           uptime | sed 's/.*load averages*: //' > "$RUNNER_TEMP/load"
-          sandboxed cargo build --release --locked --bin person-blur-bench
-          sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
-            --variants variants.toml --only baseline,cpu --repeat 3 --out results
-          # A branch is compared with where it left main, and main with its commit before.
-          base=$(git merge-base origin/main "$COMMIT")
-          [ "$base" != "$COMMIT" ] || base=$(git rev-parse "$COMMIT^")
+          mkdir -p results
+          if [ "$QUICK" = true ]; then
+            ab=(--only baseline --frames 150 --work "$CACHE/ab")
+          else
+            ab=()
+            sandboxed cargo build --release --locked --bin person-blur-bench
+            sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
+              --variants variants.toml --only baseline,cpu --repeat 3 --out results
+          fi
+          # A branch is compared with where it left main, and main with its commit before, unless
+          # the run names a commit.
+          if [ -n "$BASE" ]; then
+            base=$(git rev-parse --verify "$BASE^{commit}")
+          else
+            base=$(git merge-base origin/main "$COMMIT")
+            [ "$base" != "$COMMIT" ] || base=$(git rev-parse "$COMMIT^")
+          fi
           if git diff --quiet "$base" "$COMMIT" -- src Cargo.toml Cargo.lock assets variants.toml; then
             echo "Nothing that the bench builds or plays differs from $base, so there is no change to time." > results/change.md
           else
-            sandboxed node scripts/bench-ab.mjs --base "$base" --head "$COMMIT" --out results
-            { echo "Timed in turn with $base:"; echo; cat results/ab.md; } > results/change.md
+            started=$SECONDS
+            sandboxed node scripts/bench-ab.mjs --base "$base" --head "$COMMIT" --out results "${ab[@]}"
+            { echo "Timed in turn with $base in $(( (SECONDS - started + 30) / 60 )) min:"; echo; cat results/ab.md; } > results/change.md
           fi
 
       - name: Post the timings to the job summary
@@ -84,6 +116,11 @@ jobs:
             echo
             cat change.md
             echo
+            if [ ! -f results.json ]; then
+              echo "Quick mode: the GPU backend only, 150 frames a run, no report tables." \
+                "Commit $COMMIT on $(/usr/sbin/sysctl -n machdep.cpu.brand_string), macOS $(sw_vers -productVersion)." \
+                "Load average before the build: $(cat "$RUNNER_TEMP/load")."
+            else
             jq -r --arg commit "$COMMIT" --arg chip "$(/usr/sbin/sysctl -n machdep.cpu.brand_string)" \
               --arg os "$(sw_vers -productVersion)" --arg load "$(cat "$RUNNER_TEMP/load")" '
               "Commit \($commit) on \($chip), macOS \($os), GPU \(.gpu_adapter). " +
@@ -92,6 +129,7 @@ jobs:
               "Load average before the build: \($load)."' results.json
             echo
             cat results.md
+            fi
           } > summary.md
           cat summary.md >> "$GITHUB_STEP_SUMMARY"
 
