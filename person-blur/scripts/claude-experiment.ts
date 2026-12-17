@@ -16,6 +16,19 @@
 //       bench could not measure: that one is refused, with the change left as it is.
 //   node scripts/claude-experiment.ts status
 //       The baseline, the best kept reading, the experiments logged and how many are left.
+//   node scripts/claude-experiment.ts studio run --description "what changed" [--hypothesis "why"]
+//   node scripts/claude-experiment.ts studio wait
+//       Studio mode, for a box that does not measure (PERSON_BLUR_STUDIO is set, which makes `run` refuse):
+//       the one agent commits its change as a try, pushes it to the run's try branch
+//       (autoresearch/<run branch>-try) and asks GitHub Actions for Studio bench (.github/workflows/studio-bench.yml,
+//       inputs quick, base = the last kept commit and try), which tests and counts it on the self-hosted Mac Studio.
+//       The workflow is dispatched on main, or on PERSON_BLUR_STUDIO_REF before main has the `try` input. The tool
+//       waits for the run in stretches under 10 minutes (`studio wait` goes on), reads the verdict from the run's
+//       notice annotation and keeps or discards: KEEP pushes the run branch, DISCARD and FAILED return to the last
+//       kept commit. A run still queued 20 minutes after it was dispatched is cancelled and the session stops; one
+//       running past 45 minutes is cancelled and read as NOT MEASURED. NOT MEASURED, a cancelled run and a missing
+//       verdict are never a discard: the try is asked for once more, then the session stops with the run branch
+//       back at the last kept commit. The first run sends the unchanged code, which must read DISCARD.
 //
 // Guardrails it holds by itself, whatever the model or the hook does:
 // - Only the files of this run's target (PERSON_BLUR_TARGET, tuning/targets.json; every target's
@@ -213,6 +226,9 @@ function revert(allowed: readonly string[]): void {
 }
 
 function run(description: string, hypothesis: string | undefined): void {
+  if (process.env.PERSON_BLUR_STUDIO) {
+    refuse("This box does not measure: the Studio does. Use `node scripts/claude-experiment.ts studio run --description \"...\"` instead.");
+  }
   mkdirSync(AUTO, { recursive: true });
   const logText = readLog();
   const max = maxExperiments();
@@ -361,6 +377,8 @@ function status(): void {
 
 const STUDIO_STATE = join(AUTO, "studio.json");
 const STUDIO_WORKFLOW = "studio-bench.yml";
+/** The branch the workflow is dispatched on, whose copy of it judges. Before a change to the workflow merges, its own branch. */
+const STUDIO_REF = process.env.PERSON_BLUR_STUDIO_REF || "main";
 /** A run still queued this long after its dispatch means the Studio's runner is down. */
 const QUEUE_LIMIT_MS = 20 * 60_000;
 /** A run still running this long is cancelled and not measured: its pairs never agreed or the Mac is overloaded. */
@@ -411,8 +429,8 @@ export function verdictOf(annotations: readonly { message?: string | null }[], w
 }
 
 /**
- * The first KEEP counted the unchanged code too, as its base: that is the baseline's reading, which the unchanged
- * first run could not give (it counts nothing). Returns the log with the baseline line filled in, or undefined
+ * The first counted verdict, KEEP or DISCARD, counted the unchanged code too, as its base: that is the baseline's
+ * reading, which the unchanged first run could not give (it counts nothing). Returns the log with the baseline line filled in, or undefined
  * when the base is not a baseline still without one.
  */
 export function withBaselineReading(logText: string, baseCommit: string, reading: number): string | undefined {
@@ -424,7 +442,7 @@ export function withBaselineReading(logText: string, baseCommit: string, reading
       const asi = entry.asi as Entry | undefined;
       if (entry.status !== "keep" || entry.metric !== 0 || entry.commit !== baseCommit.slice(0, 7) || !asi?.note) return line;
       filled = true;
-      return JSON.stringify({ ...entry, metric: reading, asi: { ...asi, note: `${asi.note} Its reading is the Studio's count of this commit as the base of the first KEEP.` } });
+      return JSON.stringify({ ...entry, metric: reading, asi: { ...asi, note: `${asi.note} Its reading is the Studio's count of this commit as the base of the first counted try.` } });
     } catch {
       return line;
     }
@@ -466,7 +484,7 @@ function dispatch(state: StudioTry): number {
   try {
     answer = gh([
       "api", "-X", "POST", `repos/${studioRepo()}/actions/workflows/${STUDIO_WORKFLOW}/dispatches`,
-      "-f", "ref=main", "-F", "return_run_details=true",
+      "-f", `ref=${STUDIO_REF}`, "-F", "return_run_details=true",
       "-f", "inputs[quick]=true", "-f", `inputs[base]=${state.base}`, "-f", `inputs[try]=${state.try}`,
     ]);
   } catch (error) {
@@ -502,14 +520,24 @@ function awaitRun(state: StudioTry): Reading {
       }
     } else if (now - Date.parse(run.created_at ?? "") > QUEUE_LIMIT_MS || now - state.dispatchedAt > QUEUE_LIMIT_MS) {
       gh(["api", "-X", "POST", `repos/${repo}/actions/runs/${state.run}/cancel`]);
-      state.stopped = `The Studio's run was still queued 20 minutes after it was dispatched and was cancelled: its runner is probably down. Nothing was measured. Stop now: end your turn with a report that says so.`;
-      writeState(state);
       logStudioEvent({ event: "queued-too-long", studio_run: state.run, try: state.try });
-      refuse(state.stopped);
+      stopSession(state, `The Studio's run was still queued 20 minutes after it was dispatched and was cancelled: its runner is probably down. Nothing was measured, and the run branch is back at ${state.base.slice(0, 7)}. Stop now: end your turn with a report that says so.`);
     }
     if (now >= until) return { kind: "pending" };
     sleep(Math.min(POLL_MS, until - now));
   }
+}
+
+/**
+ * Ends the session on a try that was not judged: the run branch goes back to the last kept commit, so that nothing
+ * unjudged is delivered as kept (the try stays on its try branch), and nothing is logged as a run.
+ */
+function stopSession(state: StudioTry, message: string): never {
+  if (git("rev-parse", "HEAD") !== state.base) git("reset", "--hard", state.base);
+  state.stopped = message;
+  writeState(state);
+  rmSync(CHECKED, { force: true });
+  refuse(message);
 }
 
 /** Puts the Studio's verdict into effect: the branch, the log and what the model reads next. */
@@ -524,19 +552,18 @@ function settle(state: StudioTry, verdict: StudioVerdict): void {
   let status: "keep" | "discard" | "crash";
   let message: string;
   let pushed = "";
+  // Every counted verdict counted the base too, which is the baseline's reading until a KEEP moves the base on.
+  const filled = state.baseline || verdict.base_m === undefined ? undefined : withBaselineReading(logText, state.base, verdict.base_m);
+  if (filled) writeFileSync(LOG, filled);
   if (state.baseline) {
     if (verdict.verdict !== "DISCARD") {
-      state.stopped = `The unchanged first run read ${verdict.verdict}${verdict.check ? ` (${verdict.check}: ${verdict.detail})` : ""} where DISCARD was expected, so the Studio is not judging this run's code the way the run needs. Stop now: end your turn with a report that says so.`;
-      writeState(state);
-      refuse(state.stopped);
+      stopSession(state, `The unchanged first run read ${verdict.verdict}${verdict.check ? ` (${verdict.check}: ${verdict.detail})` : ""} where DISCARD was expected, so the Studio is not judging this run's code the way the run needs. Stop now: end your turn with a report that says so.`);
     }
     status = "keep";
     asi.note = "The unchanged code, which the Studio reads as DISCARD: the dispatch works. It counts nothing, so this baseline has no reading.";
     message = `BASELINE #${runNumber}: the Studio read the unchanged code as DISCARD, so its bench works from here. Next: change code in a file you may edit.`;
   } else if (verdict.verdict === "KEEP") {
     status = "keep";
-    const filled = verdict.base_m === undefined ? undefined : withBaselineReading(logText, state.base, verdict.base_m);
-    if (filled) writeFileSync(LOG, filled);
     try {
       git("push", "origin", `HEAD:refs/heads/${state.branch}`);
       pushed = " Pushed to the run branch.";
@@ -598,17 +625,13 @@ function studioWait(): void {
     const why = reading.kind === "verdict" ? `the Studio could not count it (${reading.verdict.detail})` : reading.why;
     logStudioEvent({ event: "not-measured", studio_run: state.run, try: state.try, why });
     if (state.retries >= 1) {
-      state.stopped = `The Studio could not measure this try twice (${why}). It is not a discard: the commit ${state.try.slice(0, 7)} stays on this branch and the try branch. Stop now: end your turn with a report that says so.`;
-      writeState(state);
-      refuse(state.stopped);
+      stopSession(state, `The Studio could not measure this try twice (${why}). It is not a discard: the commit ${state.try.slice(0, 7)} stays on the try branch only, and the run branch is back at ${state.base.slice(0, 7)}. Stop now: end your turn with a report that says so.`);
     }
     state.retries += 1;
     try {
       state.run = dispatch(state);
     } catch (error) {
-      state.stopped = (error as Error).message;
-      writeState(state);
-      refuse(state.stopped);
+      stopSession(state, (error as Error).message);
     }
     state.dispatchedAt = Date.now();
     writeState(state);

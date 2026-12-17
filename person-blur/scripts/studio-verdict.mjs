@@ -7,7 +7,7 @@
 // Four verdicts, which the loop's box tool (scripts/claude-experiment.ts) reads back from the annotation:
 //   KEEP          base / try instructions per frame is at least KEEP_RATIO
 //   DISCARD       the gain is smaller, or nothing the bench builds differs from base
-//   FAILED        a check on the try failed (check.txt: "<check>: <detail>"); no timing was taken
+//   FAILED        a check on the try failed (failed.txt: "<check>: <detail>"); no timing was taken
 //   NOT MEASURED  the counts are missing, so nothing is known of the try
 // The tool trusts a verdict only when both commit ids in it are the ones it dispatched.
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -18,8 +18,8 @@ import { fileURLToPath } from "node:url";
 export const KEEP_RATIO = 1.005;
 
 /**
- * `files` holds what studio-try.sh left: `failed` (the text of failed.txt), `unchanged` (whether
- * nothing the bench builds differs) and `ab` (ab.json, parsed).
+ * `failed` is the text of failed.txt, `unchanged` whether nothing the bench builds differs (unchanged.txt
+ * is there) and `ab` ab.json, parsed: what studio-try.sh left in results/.
  */
 export function judge({ base, head, failed, unchanged, ab }) {
   const result = { verdict: "NOT MEASURED", base, try: head };

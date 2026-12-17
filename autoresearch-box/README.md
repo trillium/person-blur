@@ -70,7 +70,7 @@ tests, the output floor, then both commits counted in turn), waits in stretches 
 (`studio wait` goes on) and reads the verdict from the run's annotation. `KEEP` pushes the run
 branch; `DISCARD` and `FAILED` return to the last kept commit. A run queued 20 minutes is cancelled and
 the session stops; one running 45 minutes is cancelled and not measured; a try that was not measured, or a run
-with no verdict, is never a discard and is asked for once more. There is no manager above the agent,
+with no verdict, is never a discard and is asked for once more. The profile's experiment command sets `PERSON_BLUR_STUDIO=1`, which makes the tool's local `run` refuse. There is no manager above the agent,
 no helper agent, and a pull request only for a winner, which a person reviews and merges. The agent's GitHub
 access does the dispatch, so the box holds no key for it.
 

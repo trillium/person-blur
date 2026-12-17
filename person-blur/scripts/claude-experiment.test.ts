@@ -294,6 +294,8 @@ function studioScratch(scenario: object) {
     PATH: `${join(dir, "bin")}:${process.env.PATH}`,
     PERSON_BLUR_TARGET: "segment-input",
     PERSON_BLUR_REPO: "owner/name",
+    PERSON_BLUR_STUDIO: "1",
+    PERSON_BLUR_STUDIO_REF: "inf/the-branch",
     PERSON_BLUR_STUDIO_POLL_S: "0.01",
     PERSON_BLUR_STUDIO_STRETCH_S: "0.2",
     GH_DIR: ghDir,
@@ -333,7 +335,7 @@ test("Studio mode: the unchanged first run, then KEEP pushes, DISCARD and FAILED
     assert.equal(r.status, 0, r.stdout + r.stderr);
     assert.match(r.stdout, /^Asked the Studio to judge .* against .* \(run 101\)\./);
     assert.match(r.stdout, /BASELINE #1: the Studio read the unchanged code as DISCARD/);
-    assert.deepEqual(s.dispatches()[0], { quick: "true", base: start, try: start, ref: "main", details: true });
+    assert.deepEqual(s.dispatches()[0], { quick: "true", base: start, try: start, ref: "inf/the-branch", details: true });
     assert.equal(remoteRef("autoresearch/test-try"), start, "the try branch holds the unchanged commit");
 
     s.edit("faster");
@@ -341,7 +343,7 @@ test("Studio mode: the unchanged first run, then KEEP pushes, DISCARD and FAILED
     assert.match(r.stdout, /KEEP #2: 28\.44 M instructions per frame against 42\.37 M, 48\.98% fewer\. Committed as [0-9a-f]{7}\. Pushed to the run branch\./);
     const kept = s.git("rev-parse", "HEAD");
     assert.notEqual(kept, start);
-    assert.deepEqual(s.dispatches()[1], { quick: "true", base: start, try: kept, ref: "main", details: true });
+    assert.deepEqual(s.dispatches()[1], { quick: "true", base: start, try: kept, ref: "inf/the-branch", details: true });
     assert.equal(remoteRef("autoresearch/test"), kept, "a KEEP advances the run branch");
     assert.match(s.git("log", "-1", "--format=%s"), /^autoresearch #2: Reuse the input tensor$/);
 
@@ -365,7 +367,7 @@ test("Studio mode: the unchanged first run, then KEEP pushes, DISCARD and FAILED
       [3, "discard", 28.4],
       [4, "crash", 0],
     ]);
-    assert.match(runs[0].asi.note, /as the base of the first KEEP\.$/);
+    assert.match(runs[0].asi.note, /as the base of the first counted try\.$/);
     assert.equal(runs[0].metric, 42.37, "the first KEEP counted the unchanged code, which is the baseline's reading");
     assert.equal(runs[1].asi.hypothesis, "one allocation fewer");
     assert.equal(runs[1].asi.studio_run, 102);
@@ -416,6 +418,8 @@ test("Studio mode: a missing verdict, a cancelled run or NOT MEASURED is asked f
     assert.match(r.stdout, /could not measure this try twice \(the Studio could not count it \(the instruction counts are missing\)\)\. It is not a discard/);
     assert.equal(s.dispatches().length, 3);
     assert.equal(s.dispatches()[1].try, s.dispatches()[2].try);
+    assert.equal(s.git("rev-parse", "HEAD"), s.dispatches()[1].base, "the unjudged try is not left on the run branch");
+    assert.equal(execFileSync("git", ["--git-dir", s.remote, "rev-parse", "autoresearch/test-try"], { encoding: "utf8" }).trim(), s.dispatches()[1].try);
     assert.equal(s.log().filter((l) => typeof l.run === "number").length, 1, JSON.stringify(s.log()));
     assert.equal(s.tool("studio", "run", "--description", "Another").status, 3, "a stopped session starts nothing");
     assert.match(s.tool("status").stdout, /could not measure this try twice/);
@@ -446,6 +450,7 @@ test("Studio mode: a run queued past 20 minutes is cancelled and stops the sessi
     assert.equal(r.status, 3);
     assert.match(r.stdout, /still queued 20 minutes after it was dispatched and was cancelled: its runner is probably down/);
     assert.ok(readFileSync(join(queued.ghDir, "cancelled-102")).length === 0);
+    assert.equal(queued.git("rev-parse", "HEAD"), queued.dispatches()[0].try, "the run branch is back at the last kept commit");
     assert.equal(queued.dispatches().length, 2, "no second dispatch into a dead queue");
   } finally {
     queued.cleanup();
@@ -461,6 +466,7 @@ test("Studio mode: a run queued past 20 minutes is cancelled and stops the sessi
     assert.equal(r.status, 3);
     assert.match(r.stdout, /the run was cancelled after 45 minutes of running/);
     assert.match(r.stdout, /could not measure this try twice/);
+    assert.equal(slow.git("rev-parse", "HEAD"), slow.dispatches()[0].try);
     assert.equal(slow.log().filter((l) => l.status === "discard").length, 0);
   } finally {
     slow.cleanup();
@@ -473,7 +479,10 @@ test("Studio mode: a run queued past 20 minutes is cancelled and stops the sessi
     const r = young.tool("studio", "run", "--description", "Queued a while");
     assert.equal(r.status, 0);
     assert.match(r.stdout, /WAITING: Studio bench run 102 for try [0-9a-f]{7} has not finished\. Run `node scripts\/claude-experiment\.ts studio wait` again\./);
-    assert.equal(young.tool("run", "--description", "x").status, 3);
+    young.edit("measured on the box");
+    const local = young.tool("run", "--description", "x");
+    assert.equal(local.status, 3);
+    assert.match(local.stdout, /This box does not measure: the Studio does/);
     assert.equal(young.tool("studio", "run", "--description", "Second").status, 3, "one try at a time");
   } finally {
     young.cleanup();
@@ -536,4 +545,20 @@ test("the baseline's reading is filled in once, from the first KEEP, and never f
   assert.equal(JSON.parse(filled.split("\n")[1]).metric, 42.37);
   assert.equal(withBaselineReading(log, "a358671c181b9ee74a09093fbeaefa75ae65f653", 28.44), undefined);
   assert.equal(withBaselineReading(filled, "90b251d6643ecf7adfe935d2917e02889bc029be", 40), undefined);
+  const twice = withBaselineReading(`${JSON.stringify(baseline)}\n${JSON.stringify(baseline)}\n`, "90b251d6643ecf7adfe935d2917e02889bc029be", 42.37) ?? "";
+  assert.deepEqual(twice.split("\n").filter(Boolean).map((l) => JSON.parse(l).metric), [42.37, 0], "only the first baseline line is filled");
+});
+
+test("Studio mode: a session whose tries all read DISCARD still reports the baseline's count", () => {
+  const s = studioScratch({ runs: [done({ verdict: "DISCARD" }), done({ verdict: "DISCARD", base_m: 42.37, try_m: 42.3, ratio: 1.0017 })] });
+  try {
+    s.tool("studio", "run", "--description", "Baseline");
+    s.edit("one");
+    s.tool("studio", "run", "--description", "Tiny");
+    const runs = s.log().filter((l) => typeof l.run === "number");
+    assert.deepEqual(runs.map((l) => [l.status, l.metric]), [["keep", 42.37], ["discard", 42.3]]);
+    assert.equal(summarizeLog(readFileSync(join(s.dir, ".auto/log.jsonl"), "utf8")).baseline, 42.37);
+  } finally {
+    s.cleanup();
+  }
 });

@@ -61,7 +61,8 @@ Read `.auto/prompt.md` in the project's folder, and the brief. Edit files in tha
 clone `run.sh project` named, never in this repository. Then:
 
 1. Run the baseline first, before you change anything:
-   `bash autoresearch-box/run.sh experiment run --description "baseline"`.
+   `bash autoresearch-box/run.sh experiment run --description "baseline"`. (In Studio mode, below,
+   `run` refuses: the baseline is `experiment studio run --description "baseline"`.)
 2. Change one thing, for one reason, in a file you may change.
 3. `bash autoresearch-box/run.sh experiment run --description "what changed" --hypothesis "why it should help"`.
    The tool keeps and commits the change only when it measures better by the margin and passes
@@ -75,7 +76,7 @@ instructions for its commands and arguments, but run each one as
 `bash autoresearch-box/run.sh experiment <arguments>`, so it gets the run's cap and deadline.
 
 **Studio mode.** When the profile's notes say the box does not measure, a try is judged by GitHub
-Actions on the project's own Mac, not on this box. Run the project's `studio run` and `studio wait`
+Actions on the project's own Mac, not on this box, and the tool's `run` refuses. Run the project's `studio run` and `studio wait`
 commands, each as `bash autoresearch-box/run.sh experiment studio run --description "..."`, and
 `studio wait` while the answer is `WAITING` (each waits under 10 minutes: give the command a 600000 ms
 timeout). The first run sends the unchanged code and must read DISCARD; it proves the dispatch before any

@@ -8,7 +8,8 @@
 # Leaves in results/ what scripts/studio-verdict.mjs turns into the verdict: failed.txt ("<check>: <detail>")
 # when a check on the try failed, unchanged.txt when nothing the bench builds differs from BASE, and
 # otherwise ab.json from scripts/bench-ab.mjs (the try and BASE counted in turn). A failed check is
-# a result, so the script ends 0; it ends 2 only when the ids are not commits, which has no verdict.
+# a result, so the script ends 0, an id that is not a commit included; it ends 2 only when an id is not
+# 40 hex characters, which has no verdict.
 # Needs from the workflow: CACHE, USER_HOME, RUNNER_TEMP, GITHUB_WORKSPACE.
 set -uo pipefail
 cd "$(dirname "$0")/.."
