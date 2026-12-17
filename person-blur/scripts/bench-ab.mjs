@@ -2,7 +2,7 @@
 // Times one commit against another on this machine, in turn, so that load cannot decide the answer
 // (README, "Measuring on a busy machine"):
 //
-//   node scripts/bench-ab.mjs --base main --head HEAD --out results [--only baseline,cpu]
+//   node scripts/bench-ab.mjs --base main --head HEAD --out results [--only baseline,cpu] [--work folder]
 //
 // It plays the clip to base and to head in pairs, one right after the other, the order alternating,
 // and looks only at the change within each pair: load that lasts longer than the few seconds of a
@@ -17,6 +17,9 @@
 //
 // Each commit runs in a checkout of its own, with its own variants.toml, model and clip, so a
 // changed setting is compared like changed code. Writes results/ab.json and results/ab.md.
+//
+// With --work the two checkouts live in that folder and stay after the run, each with its target/, so the
+// next comparison there compiles only person-blur and not its dependencies (the Studio bench's quick mode).
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -138,10 +141,11 @@ function main() {
       only: { type: "string", default: "baseline,cpu" },
       variants: { type: "string", default: "variants.toml" },
       frames: { type: "string", default: "300" },
+      work: { type: "string" },
     },
   });
   if (!args.base || !args.out) {
-    console.error("usage: bench-ab.mjs --base <commit> --out <folder> [--head <commit>] [--only a,b] [--variants file.toml] [--frames N]");
+    console.error("usage: bench-ab.mjs --base <commit> --out <folder> [--head <commit>] [--only a,b] [--variants file.toml] [--frames N] [--work folder]");
     process.exit(2);
   }
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -149,7 +153,8 @@ function main() {
   const commits = { base: commitOf(args.base), head: commitOf(args.head) };
   // The two folders' names are of one length: the length of a program's path moves its stack, and one
   // build has read 22% slower for the folder it ran from.
-  const work = mkdtempSync(join(tmpdir(), "bench-ab-"));
+  const work = args.work ? resolve(args.work) : mkdtempSync(join(tmpdir(), "bench-ab-"));
+  mkdirSync(work, { recursive: true });
   try {
     for (const side of SIDES) {
       console.error(`building ${side} ${commits[side]}`);
@@ -182,7 +187,8 @@ function main() {
     writeFileSync(join(out, "ab.md"), markdown(results));
     console.log(markdown(results));
   } finally {
-    rmSync(work, { recursive: true, force: true });
+    // A kept folder keeps its builds; only the last run's output goes.
+    rmSync(args.work ? join(work, "out") : work, { recursive: true, force: true });
   }
 }
 
