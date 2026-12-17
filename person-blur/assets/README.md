@@ -6,6 +6,7 @@ bench and the plugin build need no download. Both are small enough for plain git
 | File | Size | License | SHA-256 |
 | --- | --- | --- | --- |
 | `selfie_segmentation_landscape.onnx` | 462,338 bytes (451 KiB) | Apache-2.0 | `7a0adcfdb1715d3b0ff0f61486d8a181c33f4a208343a5abfccbc6540e872d24` |
+| `selfie_segmentation_landscape_256x144.mlpackage/` (3 files) | 353,585 bytes (345 KiB) | Apache-2.0 | `Data/com.apple.CoreML/model.mlmodel` `73bc7c9aea88d10a0448389e7712f645b4ff8dfd5bca1f10fbff50ecd932c45b`, `Data/com.apple.CoreML/weights/weight.bin` `8cb11c056fe90a0fe3398bc9e99272a0b9cbbad6f74885ffa94c4129e8536762`, `Manifest.json` `4d8aa392e232b6545ded1ea5977ecd7e858549c62eea1006dec3be4c5030275b` |
 | `APACHE-2.0.txt` | 11,358 bytes | the license text itself | `cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30` |
 | `speaker-720p30.mp4` | 11,742,200 bytes (11.2 MiB) | Public domain | `e13ed7b6a1bec93b99d34eeb75d2158da2584f7f367d34c986b6abe651ce6878` |
 
@@ -17,6 +18,15 @@ MediaPipe Selfie Segmentation, landscape variant, by Google LLC (MediaPipe), as 
 redistribution with a copy of the license; that copy is `APACHE-2.0.txt`, from
 <https://www.apache.org/licenses/LICENSE-2.0.txt>. The model card has no NOTICE file. The plugin's
 notice is [`obs-person-blur/data/licenses/MODEL-NOTICE.txt`](../../obs-person-blur/data/licenses/MODEL-NOTICE.txt).
+
+### The Core ML conversion
+
+`selfie_segmentation_landscape_256x144.mlpackage` is the same model converted for Core ML by
+[`scripts/coreml/convert.py`](../scripts/coreml/convert.py) with coremltools 9.0, at the native
+256x144 input. This is a modified form of the model under Apache-2.0 section 4: the network and
+its weights are unchanged, but the weights are stored as float16 and the graph is re-expressed
+as a Core ML ML Program. Rerunning the script may write a different `Manifest.json` (it holds
+generated identifiers) for the same model.
 
 ## The clip
 

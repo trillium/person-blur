@@ -85,6 +85,26 @@ pub fn downscale_planar(frame: &Frame, width: usize, height: usize) -> Vec<f32> 
     out
 }
 
+/// Loads the segmentation model on the runtime the config names: tract by default, or Core
+/// ML (`segmentation.runtime = "coreml"`), which only macOS builds with the `coreml` feature
+/// have.
+pub fn open(config: &crate::Config) -> Result<Box<dyn Segmenter>> {
+    use crate::config::Runtime;
+    match config.segmentation.runtime {
+        Runtime::Tract => Ok(Box::new(SelfieSegmenter::load(&config.model_path)?)),
+        #[cfg(all(feature = "coreml", target_os = "macos"))]
+        Runtime::Coreml => Ok(Box::new(crate::coreml::CoreMlSegmenter::load(
+            &config.coreml_model_path,
+            config.segmentation.compute_units,
+            &config.model_path,
+        )?)),
+        #[cfg(not(all(feature = "coreml", target_os = "macos")))]
+        Runtime::Coreml => {
+            bail!("segmentation.runtime = \"coreml\" needs a macOS build with the coreml feature; use \"tract\"")
+        }
+    }
+}
+
 type Plan = std::sync::Arc<TypedSimplePlan>;
 
 /// MediaPipe Selfie Segmentation (landscape), Apache-2.0, loaded from its ONNX export.
