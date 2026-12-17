@@ -85,3 +85,8 @@ edge.softening = false
 name = "cpu"
 note = "backend = cpu"
 backend = "cpu"
+
+[[variant]]
+name = "coreml"
+note = "segmentation.runtime = coreml: the model on Core ML (Neural Engine), macOS only"
+segmentation.runtime = "coreml"

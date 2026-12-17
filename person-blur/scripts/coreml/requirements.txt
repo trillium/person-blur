@@ -1,0 +1,6 @@
+# For scripts/coreml/convert.py. coremltools converts on macOS or Linux; only macOS can run the
+# result. onnxruntime is only for --check.
+coremltools==9.0
+onnx==1.23.2
+onnxruntime==1.32.0
+numpy==2.5.5

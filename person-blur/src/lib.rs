@@ -22,6 +22,8 @@ pub mod gpu;
 pub mod mask;
 pub mod quality;
 pub mod segment;
+#[cfg(all(feature = "coreml", target_os = "macos"))]
+pub mod coreml;
 pub mod usage;
 pub mod video;
 
@@ -84,8 +86,8 @@ pub struct Blur {
 impl Blur {
     /// Loads the segmentation model named in the config and sets up the chosen backend.
     pub fn new(config: Config) -> Result<Blur> {
-        let segmenter = SelfieSegmenter::load(&config.model_path)?;
-        Blur::with_segmenter(config, Box::new(segmenter))
+        let segmenter = segment::open(&config)?;
+        Blur::with_segmenter(config, segmenter)
     }
 
     /// Uses any [`Segmenter`], for example a fixed mask in tests.

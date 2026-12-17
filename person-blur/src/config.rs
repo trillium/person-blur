@@ -49,6 +49,30 @@ impl BlurScale {
     }
 }
 
+/// What runs the segmentation model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Runtime {
+    /// tract, a pure-Rust ONNX runtime, on the CPU. Works everywhere.
+    Tract,
+    /// Apple's Core ML, which can use the Neural Engine. macOS only, in builds with the
+    /// `coreml` feature (on by default), and only at a size the Core ML model was converted
+    /// for; any other size runs on tract.
+    Coreml,
+}
+
+/// Which processors Core ML may use, as `MLComputeUnits`. Ignored by tract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComputeUnits {
+    /// Core ML picks among the CPU, the GPU and the Neural Engine.
+    All,
+    /// The CPU and the Neural Engine, leaving the GPU to the blur.
+    CpuAndNeuralEngine,
+    CpuAndGpu,
+    CpuOnly,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct SegmentationConfig {
@@ -61,11 +85,21 @@ pub struct SegmentationConfig {
     /// Weight of the newest model output when it is blended into the running mask each frame.
     /// 1.0 turns temporal smoothing off.
     pub temporal_alpha: f32,
+    /// What runs the model: `tract` (the default) or `coreml`.
+    pub runtime: Runtime,
+    /// Processors Core ML may use when `runtime = "coreml"`.
+    pub compute_units: ComputeUnits,
 }
 
 impl Default for SegmentationConfig {
     fn default() -> Self {
-        Self { long_side: 256, every_n_frames: 1, temporal_alpha: 0.6 }
+        Self {
+            long_side: 256,
+            every_n_frames: 1,
+            temporal_alpha: 0.6,
+            runtime: Runtime::Tract,
+            compute_units: ComputeUnits::CpuAndNeuralEngine,
+        }
     }
 }
 
@@ -110,6 +144,9 @@ pub struct Config {
     pub debug: DebugView,
     /// The segmentation model; the repository keeps it in `assets/`.
     pub model_path: PathBuf,
+    /// The same model converted for Core ML by `scripts/coreml/convert.py`, used when
+    /// `segmentation.runtime = "coreml"`.
+    pub coreml_model_path: PathBuf,
     pub segmentation: SegmentationConfig,
     pub blur: BlurConfig,
     pub edge: EdgeConfig,
@@ -121,6 +158,7 @@ impl Default for Config {
             backend: Backend::Gpu,
             debug: DebugView::Off,
             model_path: PathBuf::from("assets/selfie_segmentation_landscape.onnx"),
+            coreml_model_path: PathBuf::from("assets/selfie_segmentation_landscape_256x144.mlpackage"),
             segmentation: SegmentationConfig::default(),
             blur: BlurConfig::default(),
             edge: EdgeConfig::default(),

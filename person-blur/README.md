@@ -370,11 +370,14 @@ Every lever is a config value; a TOML file may set any subset.
 backend = "gpu"            # gpu | cpu
 debug = "off"              # off | overlay | mask
 model_path = "assets/selfie_segmentation_landscape.onnx"
+coreml_model_path = "assets/selfie_segmentation_landscape_256x144.mlpackage"
 
 [segmentation]
 long_side = 256            # model input and mask size on the long side: 128, 192, 256, ...
 every_n_frames = 1         # run the model every Nth frame, reuse the smoothed mask between
 temporal_alpha = 0.6       # weight of the newest mask in the per-frame average; 1 = off
+runtime = "tract"          # tract (CPU, everywhere) | coreml (macOS: Neural Engine, see below)
+compute_units = "cpu_and_neural_engine"  # coreml only: all | cpu_and_neural_engine | cpu_and_gpu | cpu_only
 
 [blur]
 scale = "half"             # full | half | quarter resolution, then upsampled
@@ -387,6 +390,25 @@ person_step = 0.25         # sampling step on the person relative to the backgro
 softening = true           # multiply the mask by its blurred copy
 radius = 2                 # mask blur radius, in mask pixels
 ```
+
+### Core ML (macOS)
+
+With `segmentation.runtime = "coreml"` the model runs through Apple's Core ML, which can put it
+on the Neural Engine instead of the CPU cores. tract stays the default. The `coreml` feature is on
+by default but its dependencies are macOS-only, so other systems build nothing extra and refuse
+the setting when the model loads. The OBS plugin builds the crate without default features, so
+it stays on tract.
+
+- The Core ML model, `assets/selfie_segmentation_landscape_256x144.mlpackage`, is the same
+  network converted by `scripts/coreml/convert.py` (see the script for how to rerun it). It
+  computes in float16, so its mask differs slightly from tract's; `tests/coreml.rs` holds it to a
+  largest difference of 0.1, a mean of 0.002 and at most 0.5% of pixels flipping sides of 0.5.
+- A package has one input size, 256x144 here (`long_side = 256` on 16:9 video). At any other
+  size the frame goes to tract, so every `long_side` still works. Convert another package with
+  `--width` and `--height` to run that size on Core ML.
+- The package is compiled for the machine each time it loads, which adds a moment at start.
+- `compute_units = "cpu_and_neural_engine"` (the default) keeps the GPU free for the blur;
+  `all` lets Core ML choose, which may put the model on the GPU.
 
 ### Pipeline per frame
 
