@@ -1,6 +1,7 @@
-//! The Core ML runtime against tract, on the recorded clip. Runs only on macOS builds with the
-//! `coreml` feature (the default there); elsewhere this file is empty, and `runtime_choice`
-//! below checks that Core ML is refused.
+//! The Core ML runtime against tract, on the recorded clip, and how `runtime = "auto"` (the
+//! default) chooses between them. The comparisons run only on macOS builds with the `coreml`
+//! feature (the default there); elsewhere the tests check that `auto` means tract and an
+//! explicit `coreml` is refused.
 //!
 //! Core ML runs the model in float16 where tract runs float32, so the masks are compared within
 //! a tolerance rather than bit for bit. A float16 simulation of the converted graph
@@ -40,6 +41,15 @@ fn runtime_choice_refuses_coreml_without_it() {
     let mut tract = coreml_config();
     tract.segmentation.runtime = Runtime::Tract;
     segment::open(&tract).unwrap();
+}
+
+#[cfg(not(all(feature = "coreml", target_os = "macos")))]
+#[test]
+fn auto_is_tract_without_core_ml() {
+    let mut auto = coreml_config();
+    auto.segmentation.runtime = Runtime::Auto;
+    assert_eq!(Config::default().segmentation.runtime, Runtime::Auto);
+    assert_eq!(segment::open(&auto).unwrap().runtime(256, 144), "tract");
 }
 
 #[cfg(all(feature = "coreml", target_os = "macos"))]
@@ -121,6 +131,32 @@ mod mac {
     #[test]
     fn coreml_matches_tract_on_the_cpu() {
         check(ComputeUnits::CpuOnly);
+    }
+
+    #[test]
+    fn auto_picks_core_ml_where_it_fits() {
+        let mut config = coreml_config();
+        config.segmentation.runtime = Runtime::Auto;
+        assert_eq!(Config::default().segmentation.runtime, Runtime::Auto);
+        let model = segment::open(&config).unwrap();
+        assert_eq!(model.runtime(256, 144), "coreml");
+        assert_eq!(model.runtime(192, 112), "tract");
+    }
+
+    #[test]
+    fn auto_falls_back_to_tract_when_core_ml_will_not_load() {
+        let mut config = coreml_config();
+        config.segmentation.runtime = Runtime::Auto;
+        config.coreml_model_path = PathBuf::from("/nonexistent/model.mlpackage");
+        let mut model = segment::open(&config).unwrap();
+        assert_eq!(model.runtime(256, 144), "tract");
+        let mut tract = SelfieSegmenter::load(&config.model_path).unwrap();
+        let (_, frame) = frames().remove(0);
+        let rgb = downscale_planar(&frame, 256, 144);
+        assert_eq!(model.segment(&rgb, 256, 144).unwrap().data, tract.segment(&rgb, 256, 144).unwrap().data);
+        // The explicit setting refuses instead.
+        config.segmentation.runtime = Runtime::Coreml;
+        assert!(segment::open(&config).is_err());
     }
 
     #[test]

@@ -1,4 +1,5 @@
-# Times person-blur on a real M1 (a self-hosted Mac Studio): the GPU (Metal) and the CPU backend.
+# Times person-blur on a real M1 (a self-hosted Mac Studio): the GPU (Metal) and the CPU backend, and
+# the model on Core ML (the default on a Mac) against tract.
 # Then it times the commit in turn with the code it changes, which tells whether it is faster or slower
 # however busy the Mac is (person-blur/README.md, "Measuring on a busy machine"). The timings go to the
 # job summary, an artifact and, on a pull request, one comment that each later run updates.
@@ -90,7 +91,7 @@ jobs:
             ab=()
             sandboxed cargo build --release --locked --bin person-blur-bench
             sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
-              --variants variants.toml --only baseline,cpu --repeat 3 --out results
+              --variants variants.toml --only baseline,tract,cpu --repeat 3 --out results
           fi
           # A branch is compared with where it left main, and main with its commit before, unless
           # the run names a commit.
@@ -125,7 +126,8 @@ jobs:
               --arg os "$(sw_vers -productVersion)" --arg load "$(cat "$RUNNER_TEMP/load")" '
               "Commit \($commit) on \($chip), macOS \($os), GPU \(.gpu_adapter). " +
               "Each row is the mean of \([.runs[].repeat] | max + 1) runs of \(.frames) frames " +
-              "(\(.width)x\(.height) at \(.fps) fps): `baseline` is the GPU backend, `cpu` the CPU backend. " +
+              "(\(.width)x\(.height) at \(.fps) fps): `baseline` is the GPU backend with the model on Core ML, " +
+              "`tract` the same with the model on tract, `cpu` the CPU backend. " +
               "Load average before the build: \($load)."' results.json
             echo
             cat results.md
