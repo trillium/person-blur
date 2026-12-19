@@ -6,12 +6,15 @@
 (version 1)
 (allow default)
 
-; Writes only in quick mode's cache of builds and crates, which stays between jobs, and in the
-; scratch folder the harness makes for this try and copies the readings out of afterwards.
+; Writes only in quick mode's cache of builds and crates, which stays between jobs, in the
+; scratch folder the harness makes for this try and copies the readings out of afterwards, and in the
+; user's per-user temporary and cache folders under /var/folders, where Core ML compiles a model and
+; xcrun keeps its cache; neither holds the judge or the runner's file commands.
 (deny file-write*)
 (allow file-write*
   (subpath (param "SCRATCH"))
   (subpath (param "CACHE"))
+  (regex #"^/private/var/folders/[^/]+/[^/]+/[TC]/")
   (literal "/dev/null")
   (literal "/dev/dtracehelper"))
 
