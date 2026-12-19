@@ -195,3 +195,23 @@ Ideas not tried, and why:
 - Fusing the ReLU and HardSwish that follow 7 depthwise convs into `FastDepthWise`: about 0.5%.
 - Changes that are not bit-identical need the owner's call: moving the decoder's Resize past a
   1x1 conv, or tract's conv knobs.
+
+### 2026-12-18, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), one loop
+
+Baseline at 66532e0: `instructions_m_per_frame` 39.39. One experiment, kept on the cloud count,
+then reverted on the M1 Studio verdict (PR 33).
+
+- Kept on the box, 39.39 to 38.97 (1.08%), reverted after the M1: `FastResize`'s exact-2x W pass
+  read inputs k and k+1 as two shifted slices and wrote output pairs through `as_chunks_mut`,
+  instead of `line.windows(2)` zipped with `chunks_exact_mut(2)`. Same sums, bit-identical. On x86
+  callgrind put the old loop at about 1.5M a frame, scalar. The M1 Studio read the same speed
+  (4.15 to 4.15 ms, fastest 5%, 14 pairs) and 42.32 to 42.33M instructions a frame: on arm64 the
+  old loop already compiled to vector code, so the gain was x86 only. Fewer instructions on x86,
+  not faster on the M1.
+- Lesson: an x86 callgrind hot spot in a plain Rust loop may already be vectorized on arm64.
+  Before spending an experiment on codegen alone, check the arm64 build (for example
+  `scripts/arm64-count.sh` or `cargo asm --target aarch64-unknown-linux-gnu`).
+- Profile of the model on the box at 66532e0 (x86, about 31M a frame): tract's matmuls about
+  11M, `FastDepthWise` about 9M (x86 only), `FastResize` about 2.8M, `FastSpatialConv` about 1.8M
+  (x86 only), HardSwish about 1.5M. On the M1 the depthwise and first conv run tract's own
+  kernels, so they are where arm64-path ideas should look.
