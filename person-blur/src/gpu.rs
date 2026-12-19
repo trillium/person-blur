@@ -149,6 +149,122 @@ fn pack_mask(m: &[f32], g: &[f32], out: &mut [u8]) {
     }
 }
 
+/// Packs `n` floats from each of `m` and `g` into `2 * n` f16 bit patterns at `o`, the pairs
+/// interleaved, on raw pointers: `2 * n` halves
+/// written to `o` (any alignment) and nothing read from it, so `o` may be write-only mapped
+/// memory.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,f16c")]
+unsafe fn pack_masks_f16c_raw(o: *mut u16, m: *const f32, g: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    macro_rules! pack8 {
+        ($i:expr) => {{
+            let a = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(m.add($i)));
+            let b = _mm256_cvtps_ph::<_MM_FROUND_TO_NEAREST_INT>(_mm256_loadu_ps(g.add($i)));
+            _mm_storeu_si128(o.add(2 * $i) as *mut __m128i, _mm_unpacklo_epi16(a, b));
+            _mm_storeu_si128(o.add(2 * $i + 8) as *mut __m128i, _mm_unpackhi_epi16(a, b));
+        }};
+    }
+    let mut i = 0;
+    // Four blocks of eight per round, so the loop's own counting is paid once per 32 texels.
+    while i + 32 <= n {
+        pack8!(i);
+        pack8!(i + 8);
+        pack8!(i + 16);
+        pack8!(i + 24);
+        i += 32;
+    }
+    while i + 8 <= n {
+        pack8!(i);
+        i += 8;
+    }
+    while i < n {
+        o.add(2 * i).write_unaligned(f16::from_f32(*m.add(i)).to_bits());
+        o.add(2 * i + 1).write_unaligned(f16::from_f32(*g.add(i)).to_bits());
+        i += 1;
+    }
+}
+
+/// Copies `rows` rows of `len` bytes from `src` (rows `src_stride` apart) to `dst` (rows
+/// `dst_stride` apart) with AVX loads and stores, never reading `dst`. glibc copies a frame
+/// with a non-temporal loop that valgrind counts at about 0.11 instructions per byte (and
+/// smaller buffers with `rep movsb`, one per byte); this loop is about 0.07.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn copy_rows_avx(src: *const u8, src_stride: usize, dst: *mut u8, dst_stride: usize, len: usize, rows: usize) {
+    if src_stride == len && dst_stride == len {
+        copy_bytes_avx(src, dst, len * rows);
+    } else {
+        for r in 0..rows {
+            copy_bytes_avx(src.add(r * src_stride), dst.add(r * dst_stride), len);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn copy_bytes_avx(src: *const u8, dst: *mut u8, n: usize) {
+    use std::arch::x86_64::*;
+    // 512 bytes a step, counting a negative offset up to zero: 32 moves, an add and a branch.
+    let big = n / 512 * 512;
+    if big > 0 {
+        std::arch::asm!(
+            "2:",
+            "vmovdqu ymm0, [{s} + {i}]",
+            "vmovdqu [{d} + {i}], ymm0",
+            "vmovdqu ymm1, [{s} + {i} + 32]",
+            "vmovdqu [{d} + {i} + 32], ymm1",
+            "vmovdqu ymm2, [{s} + {i} + 64]",
+            "vmovdqu [{d} + {i} + 64], ymm2",
+            "vmovdqu ymm3, [{s} + {i} + 96]",
+            "vmovdqu [{d} + {i} + 96], ymm3",
+            "vmovdqu ymm0, [{s} + {i} + 128]",
+            "vmovdqu [{d} + {i} + 128], ymm0",
+            "vmovdqu ymm1, [{s} + {i} + 160]",
+            "vmovdqu [{d} + {i} + 160], ymm1",
+            "vmovdqu ymm2, [{s} + {i} + 192]",
+            "vmovdqu [{d} + {i} + 192], ymm2",
+            "vmovdqu ymm3, [{s} + {i} + 224]",
+            "vmovdqu [{d} + {i} + 224], ymm3",
+            "vmovdqu ymm0, [{s} + {i} + 256]",
+            "vmovdqu [{d} + {i} + 256], ymm0",
+            "vmovdqu ymm1, [{s} + {i} + 288]",
+            "vmovdqu [{d} + {i} + 288], ymm1",
+            "vmovdqu ymm2, [{s} + {i} + 320]",
+            "vmovdqu [{d} + {i} + 320], ymm2",
+            "vmovdqu ymm3, [{s} + {i} + 352]",
+            "vmovdqu [{d} + {i} + 352], ymm3",
+            "vmovdqu ymm0, [{s} + {i} + 384]",
+            "vmovdqu [{d} + {i} + 384], ymm0",
+            "vmovdqu ymm1, [{s} + {i} + 416]",
+            "vmovdqu [{d} + {i} + 416], ymm1",
+            "vmovdqu ymm2, [{s} + {i} + 448]",
+            "vmovdqu [{d} + {i} + 448], ymm2",
+            "vmovdqu ymm3, [{s} + {i} + 480]",
+            "vmovdqu [{d} + {i} + 480], ymm3",
+            "add {i}, 512",
+            "jnz 2b",
+            s = in(reg) src.add(big),
+            d = in(reg) dst.add(big),
+            i = inout(reg) -(big as isize) => _,
+            out("ymm0") _,
+            out("ymm1") _,
+            out("ymm2") _,
+            out("ymm3") _,
+            options(nostack),
+        );
+    }
+    let mut i = big;
+    while i + 32 <= n {
+        _mm256_storeu_si256(dst.add(i) as *mut __m256i, _mm256_loadu_si256(src.add(i) as *const __m256i));
+        i += 32;
+    }
+    while i < n {
+        dst.add(i).write(src.add(i).read());
+        i += 1;
+    }
+}
+
 /// Resources that depend on the frame and mask sizes.
 struct Sized {
     frame: (u32, u32),
@@ -606,11 +722,26 @@ impl GpuRenderer {
                 .map_err(|e| anyhow!("upload buffer view failed: {e}"))?;
             let row = (frame.width * 4) as usize;
             let padded = s.upload_row_bytes as usize;
-            if row == padded {
-                view.slice(..frame.rgba.len()).copy_from_slice(&frame.rgba);
-            } else {
-                for (y, src) in frame.rgba.chunks_exact(row).enumerate() {
-                    view.slice(y * padded..y * padded + row).copy_from_slice(src);
+            #[cfg(target_arch = "x86_64")]
+            let copied_avx = std::arch::is_x86_feature_detected!("avx") && frame.rgba.len() == row * frame.height as usize && {
+                let mut bytes = view.slice(..);
+                assert!(padded >= row && bytes.len() >= padded * frame.height as usize, "frame upload buffer too small");
+                // SAFETY: AVX is present; `frame.rgba` holds `height` rows of `row` bytes and the
+                // mapping holds `height` rows of `padded >= row` bytes, both checked above.
+                unsafe {
+                    copy_rows_avx(frame.rgba.as_ptr(), row, bytes.as_raw_element_ptr().as_ptr(), padded, row, frame.height as usize)
+                };
+                true
+            };
+            #[cfg(not(target_arch = "x86_64"))]
+            let copied_avx = false;
+            if !copied_avx {
+                if row == padded {
+                    view.slice(..frame.rgba.len()).copy_from_slice(&frame.rgba);
+                } else {
+                    for (y, src) in frame.rgba.chunks_exact(row).enumerate() {
+                        view.slice(y * padded..y * padded + row).copy_from_slice(src);
+                    }
                 }
             }
         }
@@ -687,6 +818,45 @@ impl GpuRenderer {
     /// [`GpuRenderer::segmentation_input`] written into `out`, which must hold exactly the
     /// planar input (segmentation width * height * 3 floats); every value is written.
     pub fn segmentation_input_into(&mut self, out: &mut [f32]) -> Result<()> {
+        self.submit_segmentation_input()?;
+        let s = self.sized.as_ref().context("no frame uploaded")?;
+        ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
+        let n = out.len() * 4;
+        let copied = self.ctx.read_mapped(&s.seg_read, &self.read_flag, |view| {
+            let fits = view.len() >= n;
+            if fits {
+                bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(&view[..n]);
+            }
+            fits
+        })?;
+        ensure!(copied, "buffer holds fewer than {} floats", out.len());
+        Ok(())
+    }
+
+    /// Runs `f` on the planar segmentation input (see [`GpuRenderer::segmentation_input`])
+    /// where the readback buffer is mapped, without copying it out; the mapping lasts until `f`
+    /// returns.
+    pub fn with_segmentation_input<R>(&mut self, f: &mut dyn FnMut(&[f32]) -> Result<R>) -> Result<R> {
+        self.submit_segmentation_input()?;
+        let s = self.sized.as_ref().context("no frame uploaded")?;
+        let n = (s.seg_read.size() / 4) as usize;
+        self.ctx.read_mapped(&s.seg_read, &self.read_flag, |view| -> Result<R> {
+            ensure!(view.len() >= n * 4, "buffer holds fewer than {n} floats");
+            match bytemuck::try_cast_slice::<u8, f32>(&view[..n * 4]) {
+                Ok(values) => f(values),
+                // A mapping not aligned for f32 (wgpu aligns them, so not expected): copy it.
+                Err(_) => {
+                    let mut values = vec![0.0f32; n];
+                    bytemuck::cast_slice_mut::<f32, u8>(&mut values).copy_from_slice(&view[..n * 4]);
+                    f(&values)
+                }
+            }
+        })?
+    }
+
+    /// Queues the downscale of the current frame and its copy into the readback buffer, then
+    /// maps the frame upload again.
+    fn submit_segmentation_input(&mut self) -> Result<()> {
         let s = self.sized.as_ref().context("no frame uploaded")?;
         let device = &self.ctx.device;
         let mut enc = device.create_command_encoder(&Default::default());
@@ -701,16 +871,6 @@ impl GpuRenderer {
         enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
         self.ctx.queue.submit([enc.finish()]);
         Self::remap_upload(s, copied);
-        ensure!(out.len() as u64 * 4 == s.seg_read.size(), "segmentation input buffer has the wrong size");
-        let n = out.len() * 4;
-        let copied = self.ctx.read_mapped(&s.seg_read, &self.read_flag, |view| {
-            let fits = view.len() >= n;
-            if fits {
-                bytemuck::cast_slice_mut::<f32, u8>(out).copy_from_slice(&view[..n]);
-            }
-            fits
-        })?;
-        ensure!(copied, "buffer holds fewer than {} floats", out.len());
         Ok(())
     }
 
@@ -742,6 +902,32 @@ impl GpuRenderer {
                 // mapped while `view` lives; pack_mask only writes through it.
                 let out = unsafe { std::slice::from_raw_parts_mut(bytes.as_raw_element_ptr().as_ptr(), len) };
                 pack_mask(&mask.data, &soft.data, out);
+            }
+            s.mask_buf.unmap();
+            s.mask_state.store(COPY_PENDING, Ordering::Release);
+            Self::encode_mask_copy(s, enc);
+            return Ok(());
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx")
+            && std::arch::is_x86_feature_detected!("f16c")
+            && mask.data.len() == mask.width * mask.height
+            && soft.data.len() == mask.data.len()
+        {
+            {
+                let mut view =
+                    s.mask_buf.get_mapped_range_mut(..).map_err(|e| anyhow!("mask buffer view failed: {e}"))?;
+                let mut bytes = view.slice(..);
+                let (w, stride) = (mask.width, s.mask_row_bytes as usize);
+                assert!(stride >= 4 * w && bytes.len() >= stride * mask.height, "mask upload buffer too small");
+                let out = bytes.as_raw_element_ptr().as_ptr();
+                for y in 0..mask.height {
+                    // SAFETY: AVX and F16C are present; row `y` of the mapping has room for `w`
+                    // pairs (checked above), and rows `y` of both masks hold `w` floats.
+                    unsafe {
+                        pack_masks_f16c_raw(out.add(y * stride) as *mut u16, mask.data.as_ptr().add(y * w), soft.data.as_ptr().add(y * w), w)
+                    };
+                }
             }
             s.mask_buf.unmap();
             s.mask_state.store(COPY_PENDING, Ordering::Release);
@@ -935,5 +1121,107 @@ mod tests {
         pack_mask(&m, &g, &mut out);
         let expect: Vec<u8> = m.iter().zip(&g).flat_map(|(a, b)| [f16::from_f32(*a), f16::from_f32(*b)]).flat_map(|v| v.to_bits().to_le_bytes()).collect();
         assert_eq!(out, expect);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests_x86 {
+    use super::*;
+
+    /// The AVX row copy (asm 512-byte steps, 32-byte steps, byte tail) against a plain copy,
+    /// at every tail length and with padded destination rows; bytes outside the rows stay put.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn copy_rows_avx_matches_copy_to_the_bit() {
+        if !std::arch::is_x86_feature_detected!("avx") {
+            return;
+        }
+        let src: Vec<u8> = (0..20_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let cases = [(0usize, 1usize, 0usize), (1, 1, 0), (31, 2, 1), (32, 3, 0), (33, 2, 223), (511, 2, 1), (512, 3, 0), (513, 3, 255), (1024, 4, 0), (1055, 5, 97), (5120, 3, 0), (5120, 3, 256)];
+        for (len, rows, pad) in cases {
+            for src_off in [0usize, 1, 7] {
+                let stride = len + pad;
+                let mut got = vec![0xa5u8; stride * rows + 64];
+                let mut want = got.clone();
+                for r in 0..rows {
+                    want[r * stride + 3..][..len].copy_from_slice(&src[src_off + r * len..][..len]);
+                }
+                // SAFETY: AVX is present; both buffers hold `rows` rows of their strides.
+                unsafe { copy_rows_avx(src.as_ptr().add(src_off), len, got.as_mut_ptr().add(3), stride, len, rows) };
+                assert_eq!(got, want, "len {len} rows {rows} pad {pad} src_off {src_off}");
+            }
+        }
+    }
+
+    /// Masks packed row by row into padded rows, as the upload does, against half's conversion of
+    /// the whole masks, to the bit.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn mask_rows_match_packed_masks_to_the_bit_match_packed_masks_to_the_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        for (w, h) in [(256usize, 144usize), (77, 5), (8, 3), (1, 2)] {
+            let n = w * h;
+            let mask: Vec<f32> = (0..n).map(|i| ((i * 7919) % 10_007) as f32 / 10_007.0).collect();
+            let soft: Vec<f32> = (0..n).map(|i| ((i * 104_729) % 9_973) as f32 / 9_973.0).collect();
+            let (mut m16, mut g16) = (vec![f16::ZERO; n], vec![f16::ZERO; n]);
+            m16.convert_from_f32_slice(&mask);
+            g16.convert_from_f32_slice(&soft);
+            let want: Vec<u16> = m16.iter().zip(&g16).flat_map(|(m, g)| [m.to_bits(), g.to_bits()]).collect();
+            let stride = (w * 4).div_ceil(256) * 256;
+            let mut stage = vec![0u8; stride * h + 1];
+            for y in 0..h {
+                // SAFETY: AVX and F16C are present; row `y` of the stage has room for `w` pairs.
+                unsafe { pack_masks_f16c_raw(stage.as_mut_ptr().add(1 + y * stride) as *mut u16, mask.as_ptr().add(y * w), soft.as_ptr().add(y * w), w) };
+            }
+            for y in 0..h {
+                let row: Vec<u16> = stage[1 + y * stride..][..4 * w].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                assert_eq!(row, want[2 * y * w..][..2 * w], "{w}x{h} row {y}");
+            }
+        }
+    }
+
+    /// The F16C packing against half's slice conversion and interleave, to the bit.
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn pack_masks_f16c_matches_half_to_the_bit() {
+        if !(std::arch::is_x86_feature_detected!("avx") && std::arch::is_x86_feature_detected!("f16c")) {
+            return;
+        }
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let specials = [0.0f32, -0.0, 1.0, 0.5, 1e-8, 6.0e-5, 6.1e-5, 65504.0, 65520.0, 1e9, f32::INFINITY, f32::NAN, 0.333_333_34];
+        for n in [0usize, 1, 7, 8, 9, 31, 32, 33, 40, 47, 71, 36864] {
+            for case in 0..3 {
+                let mut gen = || -> Vec<f32> {
+                    (0..n)
+                        .map(|i| {
+                            let r = next();
+                            match case {
+                                0 => (r % 100_001) as f32 / 100_000.0,
+                                1 if i % 4 == 0 => specials[(r % specials.len() as u64) as usize],
+                                1 => (r as i32) as f32 / 2.0e9,
+                                _ => f32::from_bits(r as u32),
+                            }
+                        })
+                        .collect()
+                };
+                let (mask, soft) = (gen(), gen());
+                let mut got = vec![0u16; 2 * n];
+                // SAFETY: AVX and F16C are present; `got` holds 2 * n halves for n pairs.
+                unsafe { pack_masks_f16c_raw(got.as_mut_ptr(), mask.as_ptr(), soft.as_ptr(), n) };
+                let (mut m16, mut g16) = (vec![f16::ZERO; n], vec![f16::ZERO; n]);
+                m16.convert_from_f32_slice(&mask);
+                g16.convert_from_f32_slice(&soft);
+                let want: Vec<u16> = m16.iter().zip(&g16).flat_map(|(m, g)| [m.to_bits(), g.to_bits()]).collect();
+                assert_eq!(got, want, "n {n} case {case}");
+            }
+        }
     }
 }
