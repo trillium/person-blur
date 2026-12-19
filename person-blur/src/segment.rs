@@ -1452,9 +1452,14 @@ impl EvalOp for FastResize {
                             let ((i0, w0), (i1, w1)) = taps.pair(x);
                             out_row[x] = (0.0 + w0 * line[i0]) + w1 * line[i1];
                         }
-                        for (o, t) in out_row[1..last].chunks_exact_mut(2).zip(line.windows(2)) {
-                            o[0] = (0.0 + o0 * t[0]) + o1 * t[1];
-                            o[1] = (0.0 + e0 * t[0]) + e1 * t[1];
+                        // Inputs k and k + 1 as two shifted slices of one length, and the outputs
+                        // as fixed pairs, so the loop has no window bounds and vectorizes (an
+                        // interleaving store on arm64 and x86 alike). Same sums, same order.
+                        let n = w_in - 1;
+                        let (a, b) = (&line[..n], &line[1..=n]);
+                        let pairs = out_row[1..last].as_chunks_mut::<2>().0;
+                        for ((o, &x0), &x1) in pairs[..n].iter_mut().zip(a).zip(b) {
+                            *o = [(0.0 + o0 * x0) + o1 * x1, (0.0 + e0 * x0) + e1 * x1];
                         }
                     }
                     Some(taps) if taps.pairs().is_some() => {
