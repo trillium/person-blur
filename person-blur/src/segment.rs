@@ -137,8 +137,11 @@ impl SelfieSegmenter {
                 .into_optimized()?;
             swap_in_fast_resize(&proto, &mut model)?;
             swap_in_fast_depthwise(&proto, &mut model)?;
+            #[cfg(target_arch = "aarch64")]
+            swap_in_fast_depthwise_hwc(&proto, &mut model)?;
             swap_in_fast_spatial(&proto, &mut model)?;
             swap_in_owned_bin(&mut model)?;
+            swap_in_suffix_bin(&mut model)?;
             let plan = model.into_runnable()?;
             self.plans.insert((width, height), plan);
         }
@@ -342,6 +345,119 @@ fn swap_in_owned_bin(model: &mut TypedModel) -> Result<usize> {
     Ok(swapped)
 }
 
+/// Swaps tract's generic f32 `Add` and `Mul` nodes whose second input repeats along the leading
+/// axes of the first (shape `[1, .., 1, a's trailing axes]`, as a per-channel scale on a
+/// channel-last tensor) for [`SuffixBin`]. Returns how many it swapped.
+fn swap_in_suffix_bin(model: &mut TypedModel) -> Result<usize> {
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let kind = match model.nodes[id].op.name().as_ref() {
+            "Add" => BinKind::Add,
+            "Mul" => BinKind::Mul,
+            _ => continue,
+        };
+        let node = &model.nodes[id];
+        if node.inputs.len() != 2 {
+            continue;
+        }
+        let a = model.outlet_fact(node.inputs[0])?;
+        let b = model.outlet_fact(node.inputs[1])?;
+        let out = &node.outputs[0].fact;
+        let f32_dt = f32::datum_type();
+        if a.datum_type != f32_dt || b.datum_type != f32_dt || out.datum_type != f32_dt {
+            continue;
+        }
+        let (Some(sa), Some(sb), Some(so)) = (a.shape.as_concrete(), b.shape.as_concrete(), out.shape.as_concrete())
+        else {
+            continue;
+        };
+        if sa != so || sb.len() != sa.len() {
+            continue;
+        }
+        let lead = sb.iter().take_while(|&&d| d == 1).count();
+        if lead == 0 || sb[lead..] != sa[lead..] || sb.iter().product::<usize>() == 0 {
+            continue;
+        }
+        let op = SuffixBin { kind, a: sa.to_vec(), b: sb.to_vec() };
+        model.nodes[id].op = Box::new(op);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// `a op b` for f32 `a` and a `b` of shape `[1, .., 1, a's trailing axes]`: each output is the one
+/// IEEE operation `a[i] op b[i % b.len()]`, the value tract's broadcasting eval gives. Written into
+/// `a` when this op owns it.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct SuffixBin {
+    kind: BinKind,
+    a: Vec<usize>,
+    b: Vec<usize>,
+}
+
+impl Op for SuffixBin {
+    fn name(&self) -> StaticName {
+        "SuffixBin".into()
+    }
+
+    op_as_typed_op!();
+}
+
+impl EvalOp for SuffixBin {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (a, b) = args_2!(inputs);
+        let natural = |t: &Tensor, s: &[usize]| {
+            t.datum_type() == f32::datum_type() && t.shape() == s && t.len() == s.iter().product::<usize>() && t.strides() == &*Tensor::natural_strides(s)
+        };
+        if !natural(&a, &self.a) || !natural(&b, &self.b) {
+            use tract_onnx::tract_core::ops::binary::BinMiniOp;
+            let c = match self.kind {
+                BinKind::Add => tract_onnx::tract_core::ops::math::Add.eval(a, b, f32::datum_type())?,
+                BinKind::Mul => tract_onnx::tract_core::ops::math::Mul.eval(a, b, f32::datum_type())?,
+            };
+            return Ok(tvec!(c.into_tvalue()));
+        }
+        let k = self.kind;
+        let bv = b.try_as_plain_ram()?;
+        let bs = bv.as_slice::<f32>()?;
+        let period = bs.len();
+        if a.is_exclusive() {
+            let mut a = a.into_tensor();
+            {
+                let mut av = a.try_as_plain_ram_mut()?;
+                for chunk in av.as_slice_mut::<f32>()?.chunks_exact_mut(period) {
+                    for (d, y) in chunk.iter_mut().zip(bs) {
+                        *d = k.apply(*d, *y);
+                    }
+                }
+            }
+            return Ok(tvec!(a.into_tvalue()));
+        }
+        // SAFETY: f32 has no invalid bit patterns, and every value is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.a)? };
+        {
+            let av = a.try_as_plain_ram()?;
+            let mut ov = out.try_as_plain_ram_mut()?;
+            for (o, x) in ov.as_slice_mut::<f32>()?.chunks_exact_mut(period).zip(av.as_slice::<f32>()?.chunks_exact(period)) {
+                for ((o, x), y) in o.iter_mut().zip(x).zip(bs) {
+                    *o = k.apply(*x, *y);
+                }
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+impl TypedOp for SuffixBin {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.a)))
+    }
+
+    as_op!();
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum BinKind {
     Add,
@@ -532,6 +648,276 @@ fn swap_in_fast_depthwise(proto: &pb::ModelProto, model: &mut TypedModel) -> Res
 }
 
 const MAX_DW_TAPS: usize = 64;
+
+/// The geometry of an ONNX depthwise Conv: kernel, strides, leading pads and trailing pads, or
+/// `None` for attributes [`FastDepthWiseHwc`] does not take.
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::type_complexity)]
+fn dw_geometry(onnx: &pb::NodeProto) -> Option<((usize, usize), (usize, usize), (usize, usize), (usize, usize))> {
+    let attr = |name: &str| onnx.attribute.iter().find(|a| a.name == name);
+    let ints = |name: &str| attr(name).map(|a| a.ints.clone());
+    if attr("auto_pad").is_some_and(|a| !a.s.is_empty() && a.s != b"NOTSET") || ints("dilations").is_some_and(|d| d.iter().any(|&v| v != 1)) {
+        return None;
+    }
+    let (k, strides, pads) = (ints("kernel_shape")?, ints("strides").unwrap_or(vec![1, 1]), ints("pads").unwrap_or(vec![0; 4]));
+    if k.len() != 2 || strides.len() != 2 || pads.len() != 4 || k.iter().chain(&strides).any(|&v| v < 1) || pads.iter().any(|&v| v < 0) {
+        return None;
+    }
+    let u = |v: i64| v as usize;
+    Some(((u(k[0]), u(k[1])), (u(strides[0]), u(strides[1])), (u(pads[0]), u(pads[1])), (u(pads[2]), u(pads[3]))))
+}
+
+/// Swaps tract's channel-last f32 depthwise convolutions for [`FastDepthWiseHwc`] on arm64, where
+/// tract runs them through its NEON `depthwise_c` kernel. Returns how many it swapped.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
+    let graph = proto.graph.as_ref().context("model has no graph")?;
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        if model.nodes[id].op.name() != "DepthWiseConv" || model.nodes[id].inputs.len() != 3 {
+            continue;
+        }
+        let Some(onnx) = graph.node.iter().find(|n| n.op_type == "Conv" && n.name == model.nodes[id].name) else {
+            continue;
+        };
+        let Some(((kh, kw), (sh, sw), (pt, pl), (pb, pr))) = dw_geometry(onnx) else { continue };
+        let node = &model.nodes[id];
+        let input = model.outlet_fact(node.inputs[0])?;
+        let kernel = model.outlet_fact(node.inputs[1])?;
+        let bias = model.outlet_fact(node.inputs[2])?;
+        let output = &node.outputs[0].fact;
+        let f32_dt = f32::datum_type();
+        if [input.datum_type, kernel.datum_type, bias.datum_type, output.datum_type].iter().any(|dt| *dt != f32_dt) {
+            continue;
+        }
+        let (Some(i), Some(o)) = (input.shape.as_concrete(), output.shape.as_concrete()) else { continue };
+        let r = i.len();
+        if r < 3 || o.len() != r || i[..r - 3].iter().any(|&d| d != 1) || o[..r - 3].iter().any(|&d| d != 1) {
+            continue;
+        }
+        let (ih, iw, c) = (i[r - 3], i[r - 2], i[r - 1]);
+        let (oh, ow) = (o[r - 3], o[r - 2]);
+        if !depthwise_is_channel_last(&node.op.info()?)
+            || o[r - 1] != c
+            || c % 4 != 0
+            || kernel.shape.as_concrete() != Some(&[1, kh * kw, c][..])
+            || bias.shape.as_concrete().map(|s| s.iter().product::<usize>()) != Some(c)
+            || ih + pt + pb < kh
+            || iw + pl + pr < kw
+            || (oh, ow) != ((ih + pt + pb - kh) / sh + 1, (iw + pl + pr - kw) / sw + 1)
+        {
+            continue;
+        }
+        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow };
+        model.nodes[id].op = Box::new(op);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-last (HWC or
+/// NHWC) input and output.
+#[cfg(target_arch = "aarch64")]
+fn depthwise_is_channel_last(info: &[String]) -> bool {
+    let [geometry] = info else { return false };
+    let last = |key: &str| geometry.split(key).nth(1).is_some_and(|rest| rest.starts_with("HWC ") || rest.starts_with("NHWC "));
+    last("input_shape: ") && last("output_shape: ")
+}
+
+/// A channel-last depthwise convolution doing the sums of tract's arm64 `depthwise_c` kernel:
+/// each output starts at its channel's bias and takes one fused multiply-add per kernel tap that
+/// lands inside the input, taps in raster order (row, then column). Channels go in blocks of up
+/// to sixteen (four vectors); interior columns go four output positions per weight load.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct FastDepthWiseHwc {
+    output: Vec<usize>,
+    c: usize,
+    ih: usize,
+    iw: usize,
+    kh: usize,
+    kw: usize,
+    sh: usize,
+    sw: usize,
+    pt: usize,
+    pl: usize,
+    oh: usize,
+    ow: usize,
+}
+
+/// `P` output positions by `4 * V` channels: positions `ix0 + p * sw` (input column of kernel
+/// column 0) of input row `iy0`, taps `ky` x `kx`. `x`, `k` and `b` point at the block's first
+/// channel, `out` at the first position's.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_hwc_block<const P: usize, const V: usize>(
+    op: &FastDepthWiseHwc,
+    x: *const f32,
+    k: *const f32,
+    b: *const f32,
+    out: *mut f32,
+    iy0: isize,
+    ix0: isize,
+    ky: (usize, usize),
+    kx: (usize, usize),
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let c = op.c as isize;
+        let step = op.sw as isize * c;
+        let mut bias = [vdupq_n_f32(0.0); V];
+        for (v, bv) in bias.iter_mut().enumerate() {
+            *bv = vld1q_f32(b.add(4 * v));
+        }
+        let mut acc = [bias; P];
+        for ky in ky.0..ky.1 {
+            let row = x.offset((iy0 + ky as isize) * op.iw as isize * c);
+            let krow = k.add(ky * op.kw * op.c);
+            for kx in kx.0..kx.1 {
+                let kp = krow.add(kx * op.c);
+                let mut kv = [vdupq_n_f32(0.0); V];
+                for (v, w) in kv.iter_mut().enumerate() {
+                    *w = vld1q_f32(kp.add(4 * v));
+                }
+                let p0 = row.offset((ix0 + kx as isize) * c);
+                for (p, a) in acc.iter_mut().enumerate() {
+                    let xp = p0.offset(p as isize * step);
+                    for v in 0..V {
+                        a[v] = vfmaq_f32(a[v], vld1q_f32(xp.add(4 * v)), kv[v]);
+                    }
+                }
+            }
+        }
+        for (p, a) in acc.iter().enumerate() {
+            for (v, a) in a.iter().enumerate() {
+                vst1q_f32(out.add(p * op.c + 4 * v), *a);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FastDepthWiseHwc {
+    /// Kernel columns of output column `ox` that land inside the input.
+    fn kx_range(&self, ox: usize) -> (usize, usize) {
+        let ix0 = (ox * self.sw) as isize - self.pl as isize;
+        ((-ix0).max(0) as usize, (self.iw as isize - ix0).clamp(0, self.kw as isize) as usize)
+    }
+
+    /// One output row for the channel block at `cb`, `4 * V` wide: edge columns one at a time,
+    /// interior columns four at a time.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn row_block<const V: usize>(&self, x: *const f32, k: *const f32, b: *const f32, out: *mut f32, iy0: isize, ky: (usize, usize), (lo, hi): (usize, usize)) {
+        unsafe {
+            let c = self.c;
+            let ix = |ox: usize| (ox * self.sw) as isize - self.pl as isize;
+            for ox in (0..lo).chain(hi..self.ow) {
+                dw_hwc_block::<1, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, self.kx_range(ox));
+            }
+            let mut ox = lo;
+            while ox + 4 <= hi {
+                dw_hwc_block::<4, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, (0, self.kw));
+                ox += 4;
+            }
+            while ox < hi {
+                dw_hwc_block::<1, V>(self, x, k, b, out.add(ox * c), iy0, ix(ox), ky, (0, self.kw));
+                ox += 1;
+            }
+        }
+    }
+
+    fn run(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
+        // Output columns whose kernel columns are all inside the input.
+        let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
+        let lo = (0..self.ow).find(|&ox| full(ox)).unwrap_or(self.ow);
+        let hi = (lo..self.ow).find(|&ox| !full(ox)).unwrap_or(self.ow);
+        let (c, ow) = (self.c, self.ow);
+        for oy in 0..self.oh {
+            let iy0 = (oy * self.sh) as isize - self.pt as isize;
+            let ky = ((-iy0).max(0) as usize, (self.ih as isize - iy0).clamp(0, self.kh as isize) as usize);
+            let mut cb = 0;
+            // SAFETY: every read is of a tap inside the input (ky and kx ranges), at channels
+            // below c; every write is of an output of row oy.
+            unsafe {
+                let ptrs = |cb: usize| (x.as_ptr().add(cb), k.as_ptr().add(cb), b.as_ptr().add(cb));
+                let ob = out.as_mut_ptr().add(oy * ow * c);
+                while cb + 16 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<4>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                    cb += 16;
+                }
+                if cb + 8 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<2>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                    cb += 8;
+                }
+                if cb + 4 <= c {
+                    let (xb, kb, bb) = ptrs(cb);
+                    self.row_block::<1>(xb, kb, bb, ob.add(cb), iy0, ky, (lo, hi));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Op for FastDepthWiseHwc {
+    fn name(&self) -> StaticName {
+        "FastDepthWiseHwc".into()
+    }
+
+    op_as_typed_op!();
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EvalOp for FastDepthWiseHwc {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let contiguous = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape()) && t.len() == t.shape().iter().product::<usize>();
+        let input_owned;
+        let input: &Tensor = if contiguous(&inputs[0]) {
+            &inputs[0]
+        } else {
+            input_owned = inputs[0].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &input_owned
+        };
+        let kernel_owned;
+        let kernel: &Tensor = if contiguous(&inputs[1]) {
+            &inputs[1]
+        } else {
+            kernel_owned = inputs[1].to_plain_array_view::<f32>()?.as_standard_layout().into_owned().into_tensor();
+            &kernel_owned
+        };
+        let xv = input.try_as_plain_ram()?;
+        let kv = kernel.try_as_plain_ram()?;
+        let bv = inputs[2].try_as_plain_ram()?;
+        let (x, k, b) = (xv.as_slice::<f32>()?, kv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        ensure!(
+            x.len() == self.ih * self.iw * self.c && k.len() == self.kh * self.kw * self.c && b.len() == self.c,
+            "FastDepthWiseHwc input sizes changed"
+        );
+        // SAFETY: f32 has no invalid bit patterns, and every output is written by run.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?;
+            self.run(x, k, b, o);
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TypedOp for FastDepthWiseHwc {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
 
 /// Whether a `DepthWiseConv`'s geometry, as its `info` prints it, has channel-first (CHW or
 /// NCHW) input and output.
@@ -856,19 +1242,13 @@ impl TypedOp for FastDepthWise {
 }
 
 /// Swaps tract's `DirectSpatialConv` (the dense first conv) for [`FastSpatialConv`], which gives
-/// every output the same arithmetic as tract's AVX2+FMA `conv_w4` kernel: the points tract's
-/// vector loop reaches are a fused multiply-add chain from the bias, tap by tap, and the rest of
-/// each run (and every strided run) a separate multiply then add per tap. Only on a host where
-/// tract picks that kernel (AVX2 and FMA, no AVX-512), and only when the conv's patch, rebuilt
-/// from the ONNX attributes, prints the same as tract's.
+/// every output the same arithmetic as tract's `conv_w4` kernel: the points tract's vector loop
+/// reaches ([`conv_w4_fma_end`]) are a fused multiply-add chain from the bias, tap by tap, and the
+/// rest of each run (and every strided run) a separate multiply then add per tap. Only on a host
+/// where tract picks a kernel with that arithmetic ([`spatial_host_ok`]), and only when the conv's
+/// patch, rebuilt from the ONNX attributes, prints the same as tract's.
 fn swap_in_fast_spatial(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
-    #[cfg(target_arch = "x86_64")]
-    let host_ok = std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("fma")
-        && !std::arch::is_x86_feature_detected!("avx512f");
-    #[cfg(not(target_arch = "x86_64"))]
-    let host_ok = false;
-    if !host_ok {
+    if !spatial_host_ok() {
         return Ok(0);
     }
     use tract_onnx::tract_core::ops::cnn::{PaddingSpec, PatchSpec};
@@ -946,6 +1326,54 @@ fn swap_in_fast_spatial(proto: &pb::ModelProto, model: &mut TypedModel) -> Resul
     Ok(swapped)
 }
 
+/// Whether tract's `DirectSpatialConv` runs a `conv_w4` kernel whose arithmetic
+/// [`FastSpatialConv`] reproduces: x86 with AVX2 and FMA but no AVX-512, or arm64's NEON one.
+fn spatial_host_ok() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("fma")
+            && !std::arch::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        true
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// How many leading points of a run tract's `conv_w4` computes with fused multiply-adds.
+fn conv_w4_fma_end(len: usize, in_stride: isize, out_stride: isize) -> usize {
+    let mut fma_end = 0;
+    if cfg!(target_arch = "aarch64") {
+        // arm64simd conv_w4: 16 points while 16 + spare fit, then 4 while 4 + spare fit; strides
+        // above 1 read into the next point, so need one spare.
+        if out_stride == 1 && (1..=4).contains(&in_stride) {
+            let spare = (in_stride > 1) as usize;
+            while fma_end + 16 + spare <= len {
+                fma_end += 16;
+            }
+            while fma_end + 4 + spare <= len {
+                fma_end += 4;
+            }
+        }
+    } else if out_stride == 1 && (1..=3).contains(&in_stride) {
+        // tract's x86 conv_w4 loop bounds: 16 points while 8 + block more fit, then 8 while
+        // block fit (block 9 at stride 2, which reads one element further).
+        let block = if in_stride == 2 { 9 } else { 8 };
+        while fma_end + 8 + block <= len {
+            fma_end += 16;
+        }
+        while fma_end + block <= len {
+            fma_end += 8;
+        }
+    }
+    fma_end
+}
+
 /// One run of output points along a line, as tract's `DirectSpatialConv` walks them: where its
 /// first input centre and first output point are, its length and steps, and how many leading
 /// points tract's vector kernel computes with fused multiply-adds (the rest are scalar).
@@ -964,8 +1392,9 @@ struct SpatialRun {
 
 /// tract's `DirectSpatialConv`, same zones, runs, tap order and arithmetic per output point (see
 /// [`swap_in_fast_spatial`]). Stride-2 runs read a copy of the input split into even and odd
-/// elements, so eight points of a tap are one load, and three blocks of eight share each tap;
-/// the scalar ends of those runs are done eight lanes at a time with separate multiply and add.
+/// elements, so neighbouring points of a tap are one load: in blocks of eight on x86
+/// (`run_fast`), sixteen then four on arm64 (`run_fast_neon`). The scalar ends of those runs are
+/// done a vector at a time with separate multiply and add.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct FastSpatialConv {
     output: Vec<usize>,
@@ -983,7 +1412,33 @@ struct FastSpatialConv {
     zone_split: Vec<Vec<isize>>,
     half: usize,
     runs: Vec<SpatialRun>,
+    cache: TapCache,
 }
+
+/// Per group of four output channels: the weights by zone (channel-major) and by tap, kept with
+/// the kernel they were made from. Not part of the op's identity.
+#[derive(Default)]
+struct TapCache(std::sync::Mutex<Option<(Vec<f32>, Vec<(Vec<Vec<f32>>, Vec<Vec<f32>>)>)>>);
+
+impl Clone for TapCache {
+    fn clone(&self) -> Self {
+        TapCache::default()
+    }
+}
+impl std::fmt::Debug for TapCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TapCache")
+    }
+}
+impl std::hash::Hash for TapCache {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+impl PartialEq for TapCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+impl Eq for TapCache {}
 
 impl FastSpatialConv {
     fn new(patch: &tract_onnx::tract_core::ops::cnn::Patch, output: Vec<usize>, ic: usize, oc: usize, (ih, iw): (usize, usize), kvol: usize) -> Option<FastSpatialConv> {
@@ -1008,18 +1463,7 @@ impl FastSpatialConv {
             zone_split.push(off.iter().map(|&o| (o & 1) * half as isize + (o >> 1)).collect());
             zone_off.push(off);
             let mut push = |center: isize, out: isize, len: usize, in_stride: isize, out_stride: isize| {
-                // tract's conv_w4 loop bounds: 16 points while 8 + block more fit, then 8 while
-                // block fit (block 9 at stride 2, which reads one element further).
-                let mut fma_end = 0;
-                if out_stride == 1 && (1..=3).contains(&in_stride) {
-                    let block = if in_stride == 2 { 9 } else { 8 };
-                    while fma_end + 8 + block <= len {
-                        fma_end += 16;
-                    }
-                    while fma_end + block <= len {
-                        fma_end += 8;
-                    }
-                }
+                let fma_end = conv_w4_fma_end(len, in_stride, out_stride);
                 let fast = out_stride == 1 && in_stride == 2 && center % 2 == 0 && len - fma_end <= 8;
                 runs.push(SpatialRun { zone: z, center, out, len, in_stride, out_stride, fma_end, fast });
             };
@@ -1064,10 +1508,11 @@ impl FastSpatialConv {
         if written.iter().any(|&w| w != 1) {
             return None;
         }
-        Some(FastSpatialConv { output, ic, oc, plane_i, plane_o, kvol, zone_kix, zone_off, zone_split, half, runs })
+        Some(FastSpatialConv { output, ic, oc, plane_i, plane_o, kvol, zone_kix, zone_off, zone_split, half, runs, cache: TapCache::default() })
     }
 
     /// One run for a group of four output channels, exactly as tract computes it, scalar.
+    #[cfg(not(target_arch = "aarch64"))]
     fn run_exact(&self, r: &SpatialRun, x: &[f32], taps: &[f32], b: &[f32], out: &mut [f32]) {
         let off = &self.zone_off[r.zone];
         let n = off.len();
@@ -1080,6 +1525,37 @@ impl FastSpatialConv {
                     sum = if i < r.fma_end { v.mul_add(k, sum) } else { sum + k * v };
                 }
                 out[g * self.plane_o + (r.out + i as isize * r.out_stride) as usize] = sum;
+            }
+        }
+    }
+
+    /// One run for a group of four output channels, exactly as tract computes it, with the four
+    /// channels as the lanes of one vector: per point and tap a fused multiply-add (first
+    /// `fma_end` points) or a separate multiply then add.
+    #[cfg(target_arch = "aarch64")]
+    fn run_exact_neon(&self, r: &SpatialRun, x: &[f32], by_tap: &[f32], b: &[f32], out: &mut [f32]) {
+        use std::arch::aarch64::*;
+        let off = &self.zone_off[r.zone];
+        for i in 0..r.len {
+            let base = r.center + i as isize * r.in_stride;
+            let fused = i < r.fma_end;
+            // SAFETY: by_tap holds 4 weights per tap; every input read was checked inside the
+            // input when the op was built; b has four values.
+            let sum = unsafe {
+                let mut sum = vld1q_f32(b.as_ptr());
+                for (t, &o) in off.iter().enumerate() {
+                    let v = vdupq_n_f32(*x.get_unchecked((base + o) as usize));
+                    let k = vld1q_f32(by_tap.as_ptr().add(4 * t));
+                    sum = if fused { vfmaq_f32(sum, v, k) } else { vaddq_f32(sum, vmulq_f32(k, v)) };
+                }
+                sum
+            };
+            let mut lanes = [0f32; 4];
+            // SAFETY: lanes holds four values.
+            unsafe { vst1q_f32(lanes.as_mut_ptr(), sum) };
+            let p = (r.out + i as isize * r.out_stride) as usize;
+            for (g, v) in lanes.iter().enumerate() {
+                out[g * self.plane_o + p] = *v;
             }
         }
     }
@@ -1148,6 +1624,104 @@ impl FastSpatialConv {
     }
 }
 
+impl FastSpatialConv {
+    /// The arm64 form of `run_fast`: the first `fma_end` points as tract's NEON `conv_w4` does
+    /// them, a fused multiply-add chain from the bias tap by tap (16 then 4 points a pass), and
+    /// the rest of the run as its scalar loop, `sum + k * x` per tap, four lanes at a time.
+    /// `by_tap` holds the four channels' weights side by side, `by_tap[4 * t + g]`.
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn run_fast_neon(&self, r: &SpatialRun, split: *const f32, taps: &[f32], by_tap: &[f32], b: &[f32], out: *mut f32) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let off = &self.zone_split[r.zone];
+            let n = off.len();
+            let base = split.offset(r.center >> 1);
+            let out = out.offset(r.out);
+            let po = self.plane_o;
+            let kt = by_tap.as_ptr();
+            let bias = [vdupq_n_f32(b[0]), vdupq_n_f32(b[1]), vdupq_n_f32(b[2]), vdupq_n_f32(b[3])];
+            let mut i = 0usize;
+            while i + 16 <= r.fma_end {
+                let mut acc = [bias; 4];
+                for t in 0..n {
+                    let p = base.offset(*off.get_unchecked(t) + i as isize);
+                    let k = vld1q_f32(kt.add(4 * t));
+                    for (v, row) in acc.iter_mut().enumerate() {
+                        let x = vld1q_f32(p.add(4 * v));
+                        row[0] = vfmaq_laneq_f32::<0>(row[0], x, k);
+                        row[1] = vfmaq_laneq_f32::<1>(row[1], x, k);
+                        row[2] = vfmaq_laneq_f32::<2>(row[2], x, k);
+                        row[3] = vfmaq_laneq_f32::<3>(row[3], x, k);
+                    }
+                }
+                for (v, row) in acc.iter().enumerate() {
+                    for (g, a) in row.iter().enumerate() {
+                        vst1q_f32(out.add(g * po + i + 4 * v), *a);
+                    }
+                }
+                i += 16;
+            }
+            while i + 4 <= r.fma_end {
+                let mut row = bias;
+                for t in 0..n {
+                    let x = vld1q_f32(base.offset(*off.get_unchecked(t) + i as isize));
+                    let k = vld1q_f32(kt.add(4 * t));
+                    row[0] = vfmaq_laneq_f32::<0>(row[0], x, k);
+                    row[1] = vfmaq_laneq_f32::<1>(row[1], x, k);
+                    row[2] = vfmaq_laneq_f32::<2>(row[2], x, k);
+                    row[3] = vfmaq_laneq_f32::<3>(row[3], x, k);
+                }
+                for (g, a) in row.iter().enumerate() {
+                    vst1q_f32(out.add(g * po + i), *a);
+                }
+                i += 4;
+            }
+            while i < r.len {
+                let rem = (r.len - i).min(4);
+                let mut row = bias;
+                for t in 0..n {
+                    let p = base.offset(*off.get_unchecked(t) + i as isize);
+                    // Lanes past `rem` are never stored; read them too when they stay inside the
+                    // split buffer, so the common case is one load.
+                    let x = if (p.offset_from(split) as usize) + 4 <= 2 * self.half {
+                        vld1q_f32(p)
+                    } else {
+                        let mut lanes = [0f32; 4];
+                        for (l, v) in lanes.iter_mut().enumerate().take(rem) {
+                            *v = *p.add(l);
+                        }
+                        vld1q_f32(lanes.as_ptr())
+                    };
+                    for (g, a) in row.iter_mut().enumerate() {
+                        *a = vaddq_f32(*a, vmulq_f32(vdupq_n_f32(*taps.get_unchecked(g * n + t)), x));
+                    }
+                }
+                for (g, a) in row.iter().enumerate() {
+                    let mut lanes = [0f32; 4];
+                    vst1q_f32(lanes.as_mut_ptr(), *a);
+                    for (l, v) in lanes.iter().enumerate().take(rem) {
+                        *out.add(g * po + i + l) = *v;
+                    }
+                }
+                i += rem;
+            }
+        }
+    }
+}
+
+/// Splits `8 * n8` values into the even ones and the odd ones, 4 of each per step.
+#[cfg(target_arch = "aarch64")]
+unsafe fn deinterleave_neon(src: *const f32, even: *mut f32, odd: *mut f32, n8: usize) {
+    use std::arch::aarch64::*;
+    unsafe {
+        for j in 0..n8 {
+            let v = vld2q_f32(src.add(8 * j));
+            vst1q_f32(even.add(4 * j), v.0);
+            vst1q_f32(odd.add(4 * j), v.1);
+        }
+    }
+}
+
 impl Op for FastSpatialConv {
     fn name(&self) -> StaticName {
         "FastSpatialConv".into()
@@ -1182,13 +1756,23 @@ impl EvalOp for FastSpatialConv {
             let mut sv = split_t.try_as_plain_ram_mut()?;
             let split = sv.as_slice_mut::<f32>()?;
             let (even, odd) = split.split_at_mut(self.half);
-            let n16 = in_len / 16;
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the swap checked AVX2; n16 * 16 elements in, n16 * 8 out of each half.
-            unsafe {
-                deinterleave_avx2(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n16)
+            let done = {
+                let n16 = in_len / 16;
+                // SAFETY: the swap checked AVX2; n16 * 16 elements in, n16 * 8 out of each half.
+                unsafe { deinterleave_avx2(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n16) };
+                n16 * 16
             };
-            for j in n16 * 16..in_len {
+            #[cfg(target_arch = "aarch64")]
+            let done = {
+                let n8 = in_len / 8;
+                // SAFETY: n8 * 8 elements in, n8 * 4 out of each half.
+                unsafe { deinterleave_neon(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n8) };
+                n8 * 8
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let done = 0;
+            for j in done..in_len {
                 if j % 2 == 0 { even[j / 2] = x[j] } else { odd[j / 2] = x[j] }
             }
             // The odd half is one shorter when the input length is odd; pad it so nothing in
@@ -1202,22 +1786,47 @@ impl EvalOp for FastSpatialConv {
             let split = sv.as_slice::<f32>()?;
             let mut ov = out.try_as_plain_ram_mut()?;
             let o = ov.as_slice_mut::<f32>()?;
-            let mut taps: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
-            for g0 in (0..self.oc).step_by(4) {
-                taps.clear();
-                for kix in &self.zone_kix {
-                    let mut t = Vec::with_capacity(4 * self.ic * kix.len());
-                    for g in g0..g0 + 4 {
-                        for c in 0..self.ic {
-                            let kb = (g * self.ic + c) * self.kvol;
-                            t.extend(kix.iter().map(|&ix| k[kb + ix]));
+            // The weights are a constant of the model: arrange them once, on the first frame,
+            // and reuse them if the same weights arrive again.
+            let mut cache = self.cache.0.lock().unwrap();
+            if cache.as_ref().is_none_or(|(src, _)| src[..] != *k) {
+                let mut groups = Vec::new();
+                for g0 in (0..self.oc).step_by(4) {
+                    let mut taps: Vec<Vec<f32>> = Vec::with_capacity(self.zone_kix.len());
+                    for kix in &self.zone_kix {
+                        let mut t = Vec::with_capacity(4 * self.ic * kix.len());
+                        for g in g0..g0 + 4 {
+                            for c in 0..self.ic {
+                                let kb = (g * self.ic + c) * self.kvol;
+                                t.extend(kix.iter().map(|&ix| k[kb + ix]));
+                            }
                         }
+                        taps.push(t);
                     }
-                    taps.push(t);
+                    let by_tap: Vec<Vec<f32>> = taps
+                        .iter()
+                        .map(|t| {
+                            let n = t.len() / 4;
+                            (0..n).flat_map(|i| (0..4).map(move |g| t[g * n + i])).collect()
+                        })
+                        .collect();
+                    groups.push((taps, by_tap));
                 }
+                *cache = Some((k.to_vec(), groups));
+            }
+            let groups = &cache.as_ref().unwrap().1;
+            #[cfg_attr(not(target_arch = "aarch64"), allow(unused_variables))]
+            for (g0, (taps, by_tap)) in (0..self.oc).step_by(4).zip(groups) {
                 let bias = &b[g0..g0 + 4];
                 let group_out = &mut o[g0 * self.plane_o..(g0 + 4) * self.plane_o];
                 for r in &self.runs {
+                    #[cfg(target_arch = "aarch64")]
+                    if r.fast {
+                        // SAFETY: the reads of this run stay in the input (checked at build), so
+                        // in the split halves, and its writes are this group's points of the run.
+                        unsafe { self.run_fast_neon(r, split.as_ptr(), &taps[r.zone], &by_tap[r.zone], bias, group_out.as_mut_ptr()) };
+                        continue;
+                    }
                     #[cfg(target_arch = "x86_64")]
                     if r.fast {
                         // SAFETY: the swap checked AVX2 and FMA; the reads of this run stay in
@@ -1226,6 +1835,9 @@ impl EvalOp for FastSpatialConv {
                         unsafe { self.run_fast(r, split.as_ptr(), &taps[r.zone], bias, group_out.as_mut_ptr()) };
                         continue;
                     }
+                    #[cfg(target_arch = "aarch64")]
+                    self.run_exact_neon(r, x, &by_tap[r.zone], bias, group_out);
+                    #[cfg(not(target_arch = "aarch64"))]
                     self.run_exact(r, x, &taps[r.zone], bias, group_out);
                 }
             }
@@ -1430,6 +2042,17 @@ impl EvalOp for FastResize {
                 };
                 match &self.w {
                     None => out_row.copy_from_slice(line),
+                    Some(taps) if inner > 1 && taps.pairs().is_some() => {
+                        // Channel last, two taps per output: each W position is a run of `inner`
+                        // values, all of them the same two additions as the generic loop below,
+                        // done over whole contiguous runs so they vectorize.
+                        for (out_px, ((i0, w0), (i1, w1))) in out_row.chunks_exact_mut(inner).zip(taps.pairs().unwrap()) {
+                            let (a, b) = (&line[i0 * inner..][..inner], &line[i1 * inner..][..inner]);
+                            for ((d, a), b) in out_px.iter_mut().zip(a).zip(b) {
+                                *d = (0.0 + w0 * a) + w1 * b;
+                            }
+                        }
+                    }
                     Some(taps) if inner > 1 => {
                         // Channel last: each W position is a run of `inner` values, every one
                         // the same sum over its taps as below.
@@ -1555,6 +2178,59 @@ mod tests {
         }
     }
 
+    /// Every channel-last depthwise convolution of the shipped model, run by tract and by
+    /// FastDepthWiseHwc on the same inputs, matches to the bit. The swap is arm64-only.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fast_depthwise_hwc_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        let outlets: Vec<OutletId> = model
+            .nodes
+            .iter()
+            .filter(|n| n.op.name() == "DepthWiseConv" && depthwise_is_channel_last(&n.op.info().unwrap()))
+            .map(|n| OutletId::new(n.id, 0))
+            .collect();
+        assert!(!outlets.is_empty());
+        model.select_output_outlets(&outlets).unwrap();
+        let mut fast = model.clone();
+        assert_eq!(swap_in_fast_depthwise_hwc(&sized, &mut fast).unwrap(), outlets.len());
+        let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+        let mut seed = 0x2545f4914f6cdd1du64;
+        let n = 3 * 144 * 256;
+        for case in 0..4 {
+            let v: Vec<f32> = (0..n)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    match case {
+                        0 => 0.0,
+                        1 => (seed % 1000) as f32 / 999.0,
+                        2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                        _ => (seed as i32) as f32 / 2.0e5,
+                    }
+                })
+                .collect();
+            let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
+            let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                assert_eq!(a.shape(), b.shape());
+                let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                assert!(bits(a) == bits(b), "case {case}, depthwise {i} differs");
+            }
+        }
+    }
+
     /// The depthwise layout check reads tract's own description of each conv.
     #[test]
     fn depthwise_layout_is_read_from_tract() {
@@ -1634,6 +2310,38 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn suffix_bin_matches_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::binary::BinMiniOp;
+        let specials = [-0.0f32, 0.0, f32::MIN_POSITIVE / 4.0, f32::INFINITY, 1e30, -1e30];
+        let gen = |shape: &[usize], step: f32| -> Tensor {
+            let v: Vec<f32> = (0..shape.iter().product())
+                .map(|i: usize| if i % 9 == 0 { specials[i / 9 % specials.len()] } else { i as f32 * step - 1.7 })
+                .collect();
+            tract_ndarray::ArrayD::from_shape_vec(shape.to_vec(), v).unwrap().into_tensor()
+        };
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let sa = [3usize, 7, 11];
+        for sb in [[1usize, 1, 11], [1, 7, 11], [1, 1, 1]] {
+            let (a, b) = (gen(&sa, 0.013), gen(&sb, 0.37));
+            let eval = |op: &dyn BinMiniOp| op.eval(a.clone().into_tvalue(), b.clone().into_tvalue(), f32::datum_type()).unwrap();
+            for (kind, expect) in [
+                (BinKind::Add, eval(&tract_onnx::tract_core::ops::math::Add)),
+                (BinKind::Mul, eval(&tract_onnx::tract_core::ops::math::Mul)),
+            ] {
+                let op = SuffixBin { kind, a: sa.to_vec(), b: sb.to_vec() };
+                for shared in [false, true] {
+                    let input = a.clone().into_tvalue();
+                    let keep = shared.then(|| input.clone());
+                    let got = op.eval(&EvalContext::out_of_plan(), tvec!(input, b.clone().into_tvalue())).unwrap().remove(0);
+                    assert_eq!(bits(&got), bits(&expect), "{kind:?} {sb:?} shared {shared}");
+                    assert!(keep.is_none_or(|k| bits(&k) == bits(&a)), "a shared input was written to");
+                }
+            }
+        }
+    }
+
     /// Every depthwise convolution of the shipped model, run by tract and by FastDepthWise on the
     /// same inputs, matches to the bit; the inputs include zeros, -0.0 and large values. The swap
     /// is x86-only (see swap_in_fast_depthwise).
@@ -1685,8 +2393,6 @@ mod tests {
         }
     }
 
-    // is_x86_feature_detected! does not exist on other targets, and the swap it tests is x86-only.
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn fast_spatial_matches_tract_to_the_bit() {
         let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
@@ -1705,9 +2411,7 @@ mod tests {
         model.select_output_outlets(&outlets).unwrap();
         let mut fast = model.clone();
         let swapped = swap_in_fast_spatial(&sized, &mut fast).unwrap();
-        if !(std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma"))
-            || std::arch::is_x86_feature_detected!("avx512f")
-        {
+        if !spatial_host_ok() {
             assert_eq!(swapped, 0);
             return;
         }

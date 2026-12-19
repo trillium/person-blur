@@ -192,7 +192,7 @@ impl Blur {
         #[cfg(feature = "wgpu-backend")]
         if let Renderer::Gpu(g) = &mut self.renderer {
             match input {
-                Input::Memory(frame) => g.upload(frame, size, size),
+                Input::Memory(frame) => g.upload(frame, size, size)?,
                 Input::Texture { fill, .. } => g.fill_frame((width, height), size, size, fill),
             }
         }
@@ -211,7 +211,17 @@ impl Blur {
         }
 
         let t = Instant::now();
-        let smoothed = self.smoother.update(self.latest.as_ref().expect("segmented above")).clone();
+        let updated = self.smoother.update(self.latest.as_ref().expect("segmented above"));
+        // Last frame's mask buffer takes the new values while the size stays the same.
+        let smoothed = match self.smoothed.take() {
+            Some(mut m) if m.data.len() == updated.data.len() => {
+                m.width = updated.width;
+                m.height = updated.height;
+                m.data.copy_from_slice(&updated.data);
+                m
+            }
+            _ => updated.clone(),
+        };
         let soft = if self.config.edge.softening {
             mask::blur_mask(&smoothed, self.config.edge.radius)
         } else {
