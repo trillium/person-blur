@@ -117,6 +117,12 @@ expect "the project's tool gets the session's arguments" "^arguments: run --desc
 expect "the project's tool gets the run's cap" "^cap: 4 4$" "$calls"
 expect "the project's tool gets the run's deadline" "^deadline: 4102444800$" "$calls"
 refuse "the project's tool never sees the box's secrets" "$box_secrets" "$calls"
+# Its studio subcommands dispatch a GitHub Actions run with the session's GH_TOKEN and GITHUB_TOKEN,
+# and no other secret of the box.
+run experiment studio run >/dev/null
+studio_calls=$(cat "$work/tool-calls.txt" 2>/dev/null)
+expect "the studio subcommands get the session's GH_TOKEN" "^GH_TOKEN$" "$studio_calls"
+refuse "the studio subcommands never get the box's other secrets" "TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|AUTORESEARCH_GH_TOKEN" "$studio_calls"
 
 # A log carried from another machine.
 toy

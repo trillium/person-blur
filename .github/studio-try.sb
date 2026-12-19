@@ -1,0 +1,32 @@
+; Sandbox for the code of one autoresearch try (person-blur/scripts/studio-try.sh): its tests, its
+; floor bench and the counted bench. Stricter than studio-bench.sb: main's checkout, which holds the
+; judge (scripts/studio-verdict.mjs, results/), is read-only, and so is the runner's temporary folder
+; apart from SCRATCH, so a try cannot write the runner's file commands (GITHUB_ENV, GITHUB_PATH) or the
+; verdict. Where two rules match, the later one wins.
+(version 1)
+(allow default)
+
+; Writes only in quick mode's cache of builds and crates, which stays between jobs, and in the
+; scratch folder the harness makes for this try and copies the readings out of afterwards.
+(deny file-write*)
+(allow file-write*
+  (subpath (param "SCRATCH"))
+  (subpath (param "CACHE"))
+  (literal "/dev/null")
+  (literal "/dev/dtracehelper"))
+
+; The job's folders are inside the user's home folder, so the way down to them stays visible.
+(deny file-read* (subpath (param "USER_HOME")))
+(allow file-read-metadata
+  (path-ancestors (param "WORKSPACE"))
+  (path-ancestors (param "TEMP"))
+  (path-ancestors (param "CACHE")))
+(allow file-read*
+  (subpath (param "WORKSPACE"))
+  (subpath (param "TEMP"))
+  (subpath (param "CACHE")))
+
+; The keychain's services.
+(deny mach-lookup
+  (global-name "com.apple.SecurityServer")
+  (global-name "com.apple.securityd.xpc"))

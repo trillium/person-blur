@@ -139,6 +139,11 @@ storage host. Runs without a `try` are as before.
 The job runs on the Mac itself, so it never runs for a fork, and it builds and times inside
 [`.github/studio-bench.sb`](../.github/studio-bench.sb), a sandbox that allows writes only in the
 job's own folders and no access to the user's home folder or keychain.
+A try's own code (its tests, the floor bench and the counted bench) runs in the stricter
+[`.github/studio-try.sb`](../.github/studio-try.sb): main's checkout, which holds the judge, and the
+runner's temporary folder are read-only there, and the try writes only in the build cache and a scratch
+folder that `scripts/studio-try.sh` copies the readings from afterwards. It does not protect the cache,
+which a try can fill with builds that a later job reuses.
 
 ### Instruction count on Linux
 

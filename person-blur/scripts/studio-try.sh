@@ -1,7 +1,9 @@
 #!/bin/bash
 # The Studio bench's judge of one autoresearch try (.github/workflows/studio-bench.yml, "try" input).
-# It runs from main's checkout, so a try cannot change its own judge; the try is only built and
-# measured, by main's harness (scripts/build-ref.sh with HARNESS).
+# It runs from main's checkout, and the try's own code runs in .github/studio-try.sb, where that checkout
+# and the runner's temporary folder are read-only: a try cannot change its own judge. The try is only
+# built and measured, by main's harness (scripts/build-ref.sh with HARNESS), and what it measures is
+# written in a scratch folder that this script copies from afterwards.
 #
 #   TRY=<commit> BASE=<commit> scripts/studio-try.sh        from the person-blur folder
 #
@@ -23,9 +25,13 @@ fail() { # fail <check> <detail>
   echo "The try failed its $1 check, so it was not timed: $2" > results/change.md
   exit 0
 }
+# The only folder the try's code may write besides the cache; its home and temporary folders are in it.
+scratch=$(mktemp -d "$RUNNER_TEMP/try.XXXXXX")
+mkdir "$scratch/home" "$scratch/tmp" "$scratch/floor" "$scratch/ab"
 sandboxed() {
-  sandbox-exec -f "$GITHUB_WORKSPACE/.github/studio-bench.sb" -D USER_HOME="$USER_HOME" \
-    -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" -D CACHE="$CACHE" "$@"
+  HOME=$scratch/home TMPDIR=$scratch/tmp sandbox-exec -f "$GITHUB_WORKSPACE/.github/studio-try.sb" \
+    -D USER_HOME="$USER_HOME" -D WORKSPACE="$GITHUB_WORKSPACE" -D TEMP="$RUNNER_TEMP" -D CACHE="$CACHE" \
+    -D SCRATCH="$scratch" "$@"
 }
 
 git cat-file -e "$TRY^{commit}" 2>/dev/null || fail input "the try is not in the repository"
@@ -59,7 +65,7 @@ fi
 # The output floor of scripts/autoresearch-bench.sh, from the same bench readings (tuning/measure.sh).
 FLICKER_MAX=${FLICKER_MAX:-5.02}
 QUALITY_MAX=${QUALITY_MAX:-0.011}
-floor=$(mktemp -d "$RUNNER_TEMP/floor.XXXXXX")
+floor=$scratch/floor
 (cd "$tree" && sandboxed target/release/person-blur-bench --clip assets/speaker-720p30.mp4 \
   --variants "$harness/tuning/candidate.toml" --out "$floor" --repeat 3 --idle-seconds 2 \
   --snapshots 30,150,300,450,570 --metrics) > results/floor.log 2> results/floor.err \
@@ -71,7 +77,8 @@ quality=$(reading quality_loss)
 awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }' && fail floor "mask_flicker_pct $flicker is above $FLICKER_MAX"
 awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }' && fail floor "quality_loss $quality is above $QUALITY_MAX"
 
-if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out results --only baseline --frames 150 --work "$CACHE/ab"; then
+if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out "$scratch/ab" --only baseline --frames 150 --work "$CACHE/ab"; then
+  cp "$scratch/ab/ab.json" "$scratch/ab/ab.md" results/
   { echo "Timed in turn with $BASE in $(( (SECONDS - started + 30) / 60 )) min (tests and floor included): flicker $flicker, quality loss $quality."; echo; cat results/ab.md; } > results/change.md
 else
   echo "The in-turn timing did not finish." > results/change.md

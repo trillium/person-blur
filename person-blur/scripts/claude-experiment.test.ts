@@ -538,7 +538,7 @@ test("a verdict is read only when both commits are the ones dispatched", () => {
   assert.equal(verdictOf([{ message: "Process completed with exit code 1." }, { message: null }, { message: "{not json" }], wanted), undefined);
 });
 
-test("the baseline's reading is filled in once, from the first KEEP, and never from a later commit", () => {
+test("the baseline's reading is filled in once, from the first counted try, and never from a later commit", () => {
   const baseline = { run: 1, commit: "90b251d", metric: 0, status: "keep", asi: { note: "The unchanged code." } };
   const log = `${JSON.stringify({ type: "config" })}\n${JSON.stringify(baseline)}\n`;
   const filled = withBaselineReading(log, "90b251d6643ecf7adfe935d2917e02889bc029be", 42.37) ?? "";
