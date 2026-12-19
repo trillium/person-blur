@@ -142,8 +142,8 @@ job's own folders and no access to the user's home folder or keychain.
 A try's own code (its tests, the floor bench and the counted bench) runs in the stricter
 [`.github/studio-try.sb`](../.github/studio-try.sb): main's checkout, which holds the judge, and the
 runner's temporary folder are read-only there, and the try writes only in the build cache, a scratch
-folder that `scripts/studio-try.sh` copies the readings from afterwards, and the user's per-user temporary
-and cache folders under `/var/folders` (Core ML compiles its model there). It does not protect the cache,
+folder that `scripts/studio-try.sh` copies the readings from afterwards, and the two places under the user's
+per-user temporary folder where Core ML compiles its model. It does not protect the cache,
 which a try can fill with builds that the same run's base build and later jobs reuse.
 
 ### Instruction count on Linux

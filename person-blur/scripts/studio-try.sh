@@ -28,7 +28,8 @@ fail() { # fail <check> <detail>
   echo "The try failed its $1 check, so it was not timed: $2" > results/change.md
   exit 0
 }
-# The only folder the try's code may write besides the cache; its home and temporary folders are in it.
+# The folder the try's code writes, besides the cache and the two Core ML places named in studio-try.sb; its
+# home and temporary folders are in it.
 scratch=$(mktemp -d "$RUNNER_TEMP/try.XXXXXX")
 mkdir "$scratch/home" "$scratch/tmp" "$scratch/floor" "$scratch/ab"
 sandboxed() {
