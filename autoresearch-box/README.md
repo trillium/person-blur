@@ -163,8 +163,9 @@ project, `deliver` pushes the branch and opens the pull request itself.
 
 The scripts print no brief or secret. The brief stays in the run folder's `private/` part; its
 `public/` part holds what may be shown: the machine report, the summary, the pull request's title
-and address, and the bead comment. The project's setup, checks, bench and experiment tool run with
-the box's own secrets removed from their environment: names starting `TS_`, `BEADS_` or `MYSQL_`,
+and address, and the bead comment. The project's setup, checks and bench, and its experiment tool except its `studio` subcommands, run with
+the box's own secrets removed from their environment (the `studio` subcommands keep `GH_TOKEN` and
+`GITHUB_TOKEN`, to dispatch and read a GitHub Actions run, and lose the rest): names starting `TS_`, `BEADS_` or `MYSQL_`,
 and names ending in `TOKEN`, `PASSWORD`, `_PWD`, `SECRET`, `AUTHKEY`, `AUTH_KEY` or `_API_KEY`. The agent itself can read
 whatever its session can, so give a session only the secrets above.
 

@@ -21,7 +21,10 @@ hex='^[0-9a-f]{40}$'
 [[ ${TRY:-} =~ $hex && ${BASE:-} =~ $hex ]] || { echo "try and base must be full commit ids" >&2; exit 2; }
 
 fail() { # fail <check> <detail>
-  printf '%s: %s\n' "$1" "$2" | tee results/failed.txt >&2
+  # Not echoed: the detail holds the try's own output, and the runner turns a "::notice::" line
+  # anywhere in the log into an annotation, which the loop reads as a verdict. studio-verdict.mjs
+  # prints it escaped.
+  printf '%s: %s\n' "$1" "$2" > results/failed.txt
   echo "The try failed its $1 check, so it was not timed: $2" > results/change.md
   exit 0
 }
@@ -77,7 +80,7 @@ quality=$(reading quality_loss)
 awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }' && fail floor "mask_flicker_pct $flicker is above $FLICKER_MAX"
 awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }' && fail floor "quality_loss $quality is above $QUALITY_MAX"
 
-if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out "$scratch/ab" --only baseline --frames 150 --work "$CACHE/ab"; then
+if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out "$scratch/ab" --only baseline --frames 150 --work "$CACHE/ab" > results/ab.log 2>&1; then
   cp "$scratch/ab/ab.json" "$scratch/ab/ab.md" results/
   { echo "Timed in turn with $BASE in $(( (SECONDS - started + 30) / 60 )) min (tests and floor included): flicker $flicker, quality loss $quality."; echo; cat results/ab.md; } > results/change.md
 else

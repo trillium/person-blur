@@ -6,7 +6,7 @@
 # around the agent: the machine report comes first and names credentials without their values;
 # the cap given at the start holds in every later command; every figure is compared with this run's
 # own baseline; the public output holds neither the brief's words nor a secret; the project's setup,
-# checks and own experiment tool never see the box's secrets; the best change waits on a branch for
+# checks and own experiment tool never see the box's secrets, but for the studio commands' GitHub token; the best change waits on a branch for
 # a pull request; and a log carried from another machine is refused.
 set -uo pipefail
 box=$(cd "$(dirname "$0")/.." && pwd)
@@ -35,8 +35,8 @@ toy() { # a fresh copy of the toy project at $work/toy, not yet a repository
   (cd "$box/examples/toy" && tar cf - --exclude=__pycache__ .) | (cd "$work/toy" && tar xf -)
 }
 printf 'Make count_primes faster.\nBRIEF-ONLY-WORDS-7f3a in the bead.\n' >"$work/brief.md"
-secrets=(TS_AUTHKEY=tskey-auth-VALUE-1a2b BEADS_PASSWORD=VALUE-pw-3c4d BEADS_HOST=VALUE-host-9e0f AUTORESEARCH_GH_TOKEN=VALUE-gh-5e6f GH_TOKEN=VALUE-gh-7a8b)
-box_secrets="TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|GH_TOKEN"
+secrets=(TS_AUTHKEY=tskey-auth-VALUE-1a2b BEADS_PASSWORD=VALUE-pw-3c4d BEADS_HOST=VALUE-host-9e0f AUTORESEARCH_GH_TOKEN=VALUE-gh-5e6f GH_TOKEN=VALUE-gh-7a8b GITHUB_TOKEN=VALUE-gh-9c0d)
+box_secrets="TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|GH_TOKEN\|GITHUB_TOKEN"
 run() { # run <phase> [arguments...]: one command of the session, which carries the box's secrets
   env "${secrets[@]}" AUTORESEARCH_RUN_DIR="$work/run" AUTORESEARCH_NO_PUSH=1 TEST_SETUP_ENV="$work/setup-env.txt" \
     TEST_CHECK_ENV="$work/check-env.txt" TEST_TOOL_CALLS="$work/tool-calls.txt" bash "$box/run.sh" "$@" 2>&1
@@ -94,7 +94,7 @@ expect "the project's checks ran" "^PATH$" "$(cat "$work/check-env.txt" 2>/dev/n
 refuse "the project's checks never see the box's secrets" "$box_secrets" "$(cat "$work/check-env.txt" 2>/dev/null)"
 
 # A project with its own experiment tool, as person-blur has: run.sh runs it with the session's
-# arguments, the run's cap and deadline, and none of the box's secrets.
+# arguments, the run's cap and deadline, and none of the box's secrets (but for a studio command, below).
 toy
 cat >"$work/toy/tool.sh" <<'EOF'
 #!/bin/bash
@@ -122,6 +122,7 @@ refuse "the project's tool never sees the box's secrets" "$box_secrets" "$calls"
 run experiment studio run >/dev/null
 studio_calls=$(cat "$work/tool-calls.txt" 2>/dev/null)
 expect "the studio subcommands get the session's GH_TOKEN" "^GH_TOKEN$" "$studio_calls"
+expect "the studio subcommands get the session's GITHUB_TOKEN" "^GITHUB_TOKEN$" "$studio_calls"
 refuse "the studio subcommands never get the box's other secrets" "TS_AUTHKEY\|BEADS_PASSWORD\|BEADS_HOST\|AUTORESEARCH_GH_TOKEN" "$studio_calls"
 
 # A log carried from another machine.
