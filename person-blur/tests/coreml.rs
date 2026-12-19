@@ -6,10 +6,17 @@
 //! a tolerance rather than bit for bit. A float16 simulation of the converted graph
 //! (scripts/coreml/convert.py's ops, every value rounded to float16) gave, on frames 0, 300 and
 //! 599 at 256x144: largest difference 0.028, mean 0.00005, and 0.008% of pixels on the other
-//! side of 0.5. The limits leave room for the Neural Engine's own rounding:
-//! - largest absolute difference at most 0.1,
+//! side of 0.5. The limits leave room for the rounding of Core ML's own engines:
+//! - largest absolute difference at most 0.3,
 //! - mean absolute difference at most 0.002,
 //! - at most 0.5% of pixels on the other side of 0.5.
+//!
+//! The largest difference is one pixel on the mask's edge, and Core ML moves it without any change
+//! here: in a sandbox that hides its cache of compiled models (~/Library/Caches) it runs the same
+//! model with other rounding, up to 0.22 away on one pixel. Over the clip's 600 frames on an M1
+//! Ultra, on the CPU and the Neural Engine, with and without that cache, it stays within 0.241 of
+//! tract. A wrong mask is further off: red and blue swapped in the input read at least 0.57, a mask
+//! one pixel to the side at least 0.97.
 
 use std::path::{Path, PathBuf};
 
@@ -97,7 +104,7 @@ mod mac {
             let got = coreml.segment(&rgb, w, h).unwrap();
             let d = diff(&got, &want);
             eprintln!("{units:?} frame {i}: max {:.4}, mean {:.5}, flipped {:.3}%", d.max, d.mean, d.flipped * 100.0);
-            assert!(d.max <= 0.1, "{units:?} frame {i}: largest difference {}", d.max);
+            assert!(d.max <= 0.3, "{units:?} frame {i}: largest difference {}", d.max);
             assert!(d.mean <= 0.002, "{units:?} frame {i}: mean difference {}", d.mean);
             assert!(d.flipped <= 0.005, "{units:?} frame {i}: {} of pixels flipped", d.flipped);
             // In this shot the speaker's face sits at about (0.62, 0.35) and the upper left is wall.
