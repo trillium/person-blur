@@ -77,7 +77,13 @@ pub struct Blur {
     segmenter: Box<dyn Segmenter>,
     smoother: mask::MaskSmoother,
     latest: Option<Mask>,
-    smoothed: Option<Mask>,
+    /// Which mask [`Blur::current_mask`] shows: the smoother's state after a rendered frame,
+    /// or, after a frame whose render failed, the one the last rendered frame used.
+    shown: Shown,
+    /// The edge-softening blur's horizontal pass and the allocation of its last result,
+    /// reused every frame.
+    blur_scratch: Vec<f32>,
+    soft_spare: Vec<f32>,
     frame_index: u64,
     renderer: Renderer,
     stats: FrameStats,
@@ -105,7 +111,9 @@ impl Blur {
             config,
             segmenter,
             latest: None,
-            smoothed: None,
+            shown: Shown::Nothing,
+            blur_scratch: Vec::new(),
+            soft_spare: Vec::new(),
             frame_index: 0,
             renderer,
             stats: FrameStats::default(),
@@ -167,7 +175,11 @@ impl Blur {
 
     /// The temporally smoothed mask used for the last frame, at model resolution.
     pub fn current_mask(&self) -> Option<&Mask> {
-        self.smoothed.as_ref()
+        match &self.shown {
+            Shown::Nothing => None,
+            Shown::Smoother => self.smoother.state(),
+            Shown::Stale(m) => Some(m),
+        }
     }
 
     pub fn last_stats(&self) -> FrameStats {
@@ -192,7 +204,7 @@ impl Blur {
         #[cfg(feature = "wgpu-backend")]
         if let Renderer::Gpu(g) = &mut self.renderer {
             match input {
-                Input::Memory(frame) => g.upload(frame, size, size),
+                Input::Memory(frame) => g.upload(frame, size, size)?,
                 Input::Texture { fill, .. } => g.fill_frame((width, height), size, size, fill),
             }
         }
@@ -201,7 +213,7 @@ impl Blur {
             let t = Instant::now();
             self.latest = Some(match &mut self.renderer {
                 #[cfg(feature = "wgpu-backend")]
-                Renderer::Gpu(g) => self.segmenter.segment_filled(sw, sh, &mut |rgb| g.segmentation_input_into(rgb))?,
+                Renderer::Gpu(g) => g.with_segmentation_input(&mut |rgb| self.segmenter.segment_borrowed(rgb, sw, sh))?,
                 Renderer::Cpu(_) => {
                     let rgb = segment::downscale_planar(memory.expect(CPU_INPUT), sw, sh);
                     self.segmenter.segment_owned(rgb, sw, sh)?
@@ -211,31 +223,49 @@ impl Blur {
         }
 
         let t = Instant::now();
-        let smoothed = self.smoother.update(self.latest.as_ref().expect("segmented above")).clone();
+        // The smoother hands back its previous state, so the mask is not copied; the previous
+        // state is kept only if the render fails (current_mask then shows the last rendered
+        // frame's mask, as before).
+        let previous = self.smoother.advance(self.latest.as_ref().expect("segmented above"));
+        let smoothed = self.smoother.state().expect("advanced above");
         let soft = if self.config.edge.softening {
-            mask::blur_mask(&smoothed, self.config.edge.radius)
+            mask::blur_mask_with(smoothed, self.config.edge.radius, &mut self.blur_scratch, std::mem::take(&mut self.soft_spare))
         } else {
             smoothed.clone()
         };
         stats.mask_ms = ms(t);
 
         let t = Instant::now();
-        let out = match &mut self.renderer {
-            Renderer::Cpu(c) => Some(c.render(memory.expect(CPU_INPUT), &smoothed, &soft)),
+        let rendered = match &mut self.renderer {
+            Renderer::Cpu(c) => Ok(Some(c.render(memory.expect(CPU_INPUT), smoothed, &soft))),
             #[cfg(feature = "wgpu-backend")]
-            Renderer::Gpu(g) => {
-                let out = g.render(&smoothed, &soft, read_back)?;
-                stats.gpu_ms = g.last_gpu_ms();
-                out
+            Renderer::Gpu(g) => g.render(smoothed, &soft, read_back).inspect(|_| stats.gpu_ms = g.last_gpu_ms()),
+        };
+        let out = match rendered {
+            Ok(out) => out,
+            Err(e) => {
+                if matches!(self.shown, Shown::Smoother) {
+                    self.shown = Shown::Stale(previous.expect("a rendered frame left a smoother state"));
+                }
+                return Err(e);
             }
         };
         stats.render_ms = ms(t);
+        if self.config.edge.softening {
+            self.soft_spare = soft.data;
+        }
 
-        self.smoothed = Some(smoothed);
+        self.shown = Shown::Smoother;
         self.frame_index += 1;
         self.stats = stats;
         Ok(out)
     }
+}
+
+enum Shown {
+    Nothing,
+    Smoother,
+    Stale(Mask),
 }
 
 const CPU_INPUT: &str = "process_texture refuses the CPU backend";

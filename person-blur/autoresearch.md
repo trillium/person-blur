@@ -195,3 +195,107 @@ Ideas not tried, and why:
 - Fusing the ReLU and HardSwish that follow 7 depthwise convs into `FastDepthWise`: about 0.5%.
 - Changes that are not bit-identical need the owner's call: moving the decoder's Resize past a
   1x1 conv, or tract's conv knobs.
+
+### 2026-12-15, M1 Ultra (Metal), $19 budget
+
+From 82bcf2d: 45.18 to 31.21 instructions_m per frame (31% fewer) in 39 experiments: the baseline,
+9 kept, 24 discarded, 5 crashed (4 of those were tests that fail on purpose to print where the time
+goes). Stopped at $16.95, after five Claude processes in a row had no idea left. Most gains are
+arm64 code: the x86 swaps from the runs before did not run there. Masks and output frames hash the same as main's
+over the clip, on both backends at mask 256, 192 and 128.
+
+- Kept, 45.18 to 42.41: frame upload through a staging buffer kept mapped between frames, in place of
+  `queue.write_texture`. Kept, 42.41 to 42.17: the mask the same way, with scratch kept across frames.
+- Kept, 42.17 to 35.06: `FastResize` channel last. Two-tap outputs are computed a whole channel run
+  at a time, which vectorizes.
+- Kept, 35.06 to 34.27: `SuffixBin`. An f32 Add or Mul whose second input repeats over the leading
+  axes is one flat pass, in place when it owns the first input. Also runs on x86.
+- Kept, 34.27 to 33.71: `FastSpatialConv` on arm64, with the fused multiply-add bounds of tract's
+  NEON `conv_w4`.
+- Kept, 33.71 to 32.05: `FastDepthWiseHwc`, tract's NEON `depthwise_c` sums in blocks of 16, 8 and 4
+  channels, four positions per weight load. The first version, 4 channels by 8 positions, read 34.21.
+- Kept, 32.05 to 31.86: bind groups made once per size, buffer reads through one kept flag, the
+  smoothed mask copied into last frame's buffer, and the masks converted and interleaved straight into
+  the mapped buffer. Each alone is under the margin.
+- Kept, 31.86 to 31.51 and 31.51 to 31.21: `FastSpatialConv` keeps its arranged weights across frames,
+  and its edge columns and run tails go a vector at a time.
+- Discarded: `FastMatMul`, which read the input in place and skipped tract's packing, 36.98 and 34.87
+  against 32.05. The packed kernel wins on arm64. Wider `FastDepthWiseHwc` blocks, 31.94 at best,
+  under the margin.
+- Discarded, within noise: one input tensor kept across frames, the plain topological plan order,
+  clamping the model output in place, a one-copy output readback.
+### 2026-12-15/16, Claude cloud box (Linux, 4 cores, no GPU: lavapipe and callgrind), $99 minimum
+
+From f16c889 (PR #19 merged): 39.37 to 11.50 instructions_m per frame (71% fewer) in 16 kept experiments of 20 logged
+(1 discarded; 2 crashes: the load guard, so set `MAX_LOAD_PER_CPU=100` when several clones bench
+at once, the count being deterministic; and #19, a combine step whose tests did not build yet,
+re-run whole as #20). Every kept change is bit-identical to
+main: to-the-bit unit tests against tract and scalar references (run natively and under
+`valgrind --tool=none`), and the 30-frame hashes match main in both modes (native model
+84cac6ba3ef8e086, smoothed 9d421dd9a642d7fd, output c13456acc4d651b2; valgrind model
+d82d2672f9cefc44, smoothed 048e23ceabddccf3, output b760f4b7f888e256). x86 fallbacks
+(Nehalem, Sandy Bridge, Ivy Bridge, Haswell under qemu) and arm64 (qemu-aarch64) also match main.
+
+How it was run: ideas from brainstorm agents, then 3-4 workers at a time in separate clones, each
+verified alone, then combined in one worktree and logged through the experiment tool.
+
+- Kept, 39.37 to 30.09: `FastPointwise` replaces tract's pack + matmul for the 23 1x1 convs where
+  tract picks an `fma_mmm_f32_*` kernel (accumulator +0.0, one FMA per k in order, then the fused
+  ops), reading the reshape's input directly; later an asm channel loop per tile with the five
+  epilogue patterns compiled in, and 15-vector tiles.
+- Kept, 30.09 to 26.63: AVX elementwise ops (FastHardSwish, OwnedBin, FastMean, FastByScalar, all
+  gated on tract's generic kernels) and an AVX mask path (blur, F16C upload).
+- Kept, 26.63 to 24.30: FastResize AVX for the decoder's exact 2x; `DeconvScatter2x2` writes the
+  last ConvTranspose straight into an uninitialized tensor.
+- Kept, 24.30 to 23.86: the model input read in place from the mapped readback (`segment_borrowed`).
+- Kept, 23.86 to 22.05: calling-thread cuts (integer floor in `Mask::sample`, blur scratch reused,
+  bind groups made once per size).
+- Discarded, 22.27: FastDepthWise epilogue fusion on the old depthwise. It pays on the final
+  stack (+0.23 when ablated) and is inside the rewrite below.
+- Kept, 22.05 to 15.64: FastDepthWise rewrite: each channel copied once into zero-padded planes
+  (stride 2: even/odd split), unmasked R x B tiles with each weight broadcast once; same sums.
+  Then tiles with one pointer per row (13.48), asm tiles with ReLU/hard swish/add folded (11.80),
+  and planes kept between runs with one asm fill pass and one asm block for all channels.
+- Kept, 14.97 to 13.99: FastSpatialConv 8 output channels per pass; `FastMatVec` for the 19
+  squeeze-excite products where tract picks `fma_mmm_f32_64x1` (valgrind path), in its order.
+  Later its rows of three in asm (`fast8_grid`).
+- Kept, to 12.65: decoder folds (AddScaled, MeanOfSum), sigmoids folded where tract's kernel is
+  provably the same instruction sequence (all 2^32 inputs tested), uploads staged in place, tract's
+  leftover IntoShape folded, AVX smoother and edge blur.
+- Kept, to 12.16: FastResize duplicated-row 2x path; asm deinterleave.
+- Kept, 11.80 to 11.50 (#20, which also carries #19's changes): depthwise planes kept between
+  runs, FastSpatialConv rows in asm, 15-vector pointwise tiles, and the ablation below.
+- Ablation on the final stack: every pass still pays except the smoother's recycled buffer
+  (removed, equal); about 600 lines that later rewrites left unreachable deleted.
+
+Hazards learned:
+- An edit anywhere can change the codegen-unit split and flip inlining of `Mask::sample` inside
+  `quality.rs`'s grid, a jump of about 1.7M. It is now `#[inline(always)]`; check any odd jump
+  with `nm -C -S`.
+- Gate every custom op on the kernel tract actually picks (natively AVX-512, under valgrind
+  AVX2+FMA), or match tract on both paths.
+- Under valgrind, glibc memcpy/memset of 4 KB or more cost about 1 instruction per byte; an AVX
+  loop costs 0.05-0.07.
+- Memcheck on tract needs `--vex-guest-max-insns=20` or it reports false errors.
+- `maskhash model N` totals wobble by up to 0.25M; compare per-function costs.
+- A change that pays on this x86 metric can cost on arm64: the integer `Mask::sample` made the
+  M1 Studio bench's CPU backend 8% more instructions (5.6% slower), so it is x86-only now. Read
+  the PR's Studio bench comment before calling a run done.
+
+Where the time goes now (per frame): the quality grid in `quality.rs` about 2.9M (not editable),
+FastPointwise about 3.9M (floor about 3.05M), FastDepthWise about 1.87M per run, FastSpatialConv
+about 0.84M, FastResize about 0.36M.
+
+Ideas not done, and why:
+- arm64: a NEON FastDepthWise that matches tract's arm64 depthwise exactly. It cannot move this
+  x86 metric, but it is the biggest gain left for Apple silicon and arm64 phones.
+- The quality grid (about 2.9M a frame) is the biggest single cost left; `quality.rs` is not an
+  editable file, so it is the owner's call.
+- Small: depthwise stride-1 interior reads without the padded copy (0.02-0.03M), FastSpatialConv
+  one asm call per zone (10-12K) and its deinterleave (about 80K total), merging wgpu submits
+  (0.03-0.05M), a 15-vector hard swish pointwise epilogue (3K).
+- Tried and dropped: ViewShape (FastPointwise reads the reshape input already), a custom
+  executor (under 0.1M), folding the SE multiply into pointwise (20-50K), FastResize fused into
+  its consumer (redoes work), pre-broadcast pointwise weights (register limits), wider intrinsic
+  depthwise tiles (spills), smoother/packing fused into the blur (about 5K).
+- Changes that are not bit-identical need the owner's call.

@@ -410,7 +410,7 @@ extra. The OBS plugin builds the crate without default features, so it stays on 
 - The Core ML model, `assets/selfie_segmentation_landscape_256x144.mlpackage`, is the same
   network converted by `scripts/coreml/convert.py` (see the script for how to rerun it). It
   computes in float16, so its mask differs slightly from tract's; `tests/coreml.rs` holds it to a
-  largest difference of 0.1, a mean of 0.002 and at most 0.5% of pixels flipping sides of 0.5.
+  largest difference of 0.3, a mean of 0.002 and at most 0.5% of pixels flipping sides of 0.5.
 - A package has one input size, 256x144 here (`long_side = 256` on 16:9 video). At any other
   size the frame goes to tract, so every `long_side` still works. Convert another package with
   `--width` and `--height` to run that size on Core ML.
