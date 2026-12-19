@@ -382,7 +382,7 @@ coreml_model_path = "assets/selfie_segmentation_landscape_256x144.mlpackage"
 long_side = 256            # model input and mask size on the long side: 128, 192, 256, ...
 every_n_frames = 1         # run the model every Nth frame, reuse the smoothed mask between
 temporal_alpha = 0.6       # weight of the newest mask in the per-frame average; 1 = off
-runtime = "tract"          # tract (CPU, everywhere) | coreml (macOS: Neural Engine, see below)
+runtime = "auto"           # auto: Core ML on a Mac, else tract | tract (CPU, everywhere) | coreml (see below)
 compute_units = "cpu_and_neural_engine"  # coreml only: all | cpu_and_neural_engine | cpu_and_gpu | cpu_only
 
 [blur]
@@ -399,11 +399,13 @@ radius = 2                 # mask blur radius, in mask pixels
 
 ### Core ML (macOS)
 
-With `segmentation.runtime = "coreml"` the model runs through Apple's Core ML, which can put it
-on the Neural Engine instead of the CPU cores. tract stays the default. The `coreml` feature is on
-by default but its dependencies are macOS-only, so other systems build nothing extra and refuse
-the setting when the model loads. The OBS plugin builds the crate without default features, so
-it stays on tract.
+On a Mac the model runs through Apple's Core ML, which can put it on the Neural Engine instead of
+the CPU cores. That is `segmentation.runtime = "auto"`, the default: Core ML where the build and
+machine have it, tract everywhere else. If Core ML fails to load or to run, the model moves to
+tract and says so once on stderr. `runtime = "tract"` keeps the model on tract; `runtime =
+"coreml"` asks for Core ML only and is an error where it is missing or fails. The `coreml`
+feature is on by default but its dependencies are macOS-only, so other systems build nothing
+extra. The OBS plugin builds the crate without default features, so it stays on tract.
 
 - The Core ML model, `assets/selfie_segmentation_landscape_256x144.mlpackage`, is the same
   network converted by `scripts/coreml/convert.py` (see the script for how to rerun it). It

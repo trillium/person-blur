@@ -19,6 +19,12 @@ use crate::mask::Mask;
 pub trait Segmenter: Send {
     fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask>;
 
+    /// What runs the model at `width` x `height`, for reports and tests: "tract", "coreml", or
+    /// "other" for a segmenter that does not say.
+    fn runtime(&self, _width: usize, _height: usize) -> &'static str {
+        "other"
+    }
+
     /// [`Segmenter::segment`] on an input the caller no longer needs, so a segmenter that wants
     /// an owned buffer can take it without a copy.
     fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
@@ -99,9 +105,9 @@ pub fn downscale_planar(frame: &Frame, width: usize, height: usize) -> Vec<f32> 
 
 type Plan = std::sync::Arc<TypedSimplePlan>;
 
-/// Loads the segmentation model on the runtime the config names: tract by default, or Core
-/// ML (`segmentation.runtime = "coreml"`), which only macOS builds with the `coreml` feature
-/// have.
+/// Loads the segmentation model on the runtime the config names. `auto` (the default) takes
+/// Core ML on macOS builds with the `coreml` feature and tract everywhere else; if Core ML
+/// will not load, it says so once on stderr and uses tract. `coreml` is Core ML or an error.
 pub fn open(config: &crate::Config) -> Result<Box<dyn Segmenter>> {
     use crate::config::Runtime;
     match config.segmentation.runtime {
@@ -111,11 +117,29 @@ pub fn open(config: &crate::Config) -> Result<Box<dyn Segmenter>> {
             &config.coreml_model_path,
             config.segmentation.compute_units,
             &config.model_path,
+            false,
         )?)),
         #[cfg(not(all(feature = "coreml", target_os = "macos")))]
         Runtime::Coreml => {
-            bail!("segmentation.runtime = \"coreml\" needs a macOS build with the coreml feature; use \"tract\"")
+            bail!("segmentation.runtime = \"coreml\" needs a macOS build with the coreml feature; use \"auto\" or \"tract\"")
         }
+        #[cfg(all(feature = "coreml", target_os = "macos"))]
+        Runtime::Auto => {
+            match crate::coreml::CoreMlSegmenter::load(
+                &config.coreml_model_path,
+                config.segmentation.compute_units,
+                &config.model_path,
+                true,
+            ) {
+                Ok(s) => Ok(Box::new(s)),
+                Err(e) => {
+                    eprintln!("person-blur: Core ML did not load ({e:#}); running the model on tract");
+                    Ok(Box::new(SelfieSegmenter::load(&config.model_path)?))
+                }
+            }
+        }
+        #[cfg(not(all(feature = "coreml", target_os = "macos")))]
+        Runtime::Auto => Ok(Box::new(SelfieSegmenter::load(&config.model_path)?)),
     }
 }
 
@@ -185,6 +209,10 @@ impl SelfieSegmenter {
 }
 
 impl Segmenter for SelfieSegmenter {
+    fn runtime(&self, _width: usize, _height: usize) -> &'static str {
+        "tract"
+    }
+
     fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
         self.segment_owned(rgb.to_vec(), width, height)
     }

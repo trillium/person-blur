@@ -53,11 +53,15 @@ impl BlurScale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Runtime {
+    /// The best runtime this build and machine have: Core ML on macOS builds with the `coreml`
+    /// feature (on by default), tract everywhere else. If Core ML fails to load or to run, the
+    /// model moves to tract with one message on stderr.
+    Auto,
     /// tract, a pure-Rust ONNX runtime, on the CPU. Works everywhere.
     Tract,
-    /// Apple's Core ML, which can use the Neural Engine. macOS only, in builds with the
-    /// `coreml` feature (on by default), and only at a size the Core ML model was converted
-    /// for; any other size runs on tract.
+    /// Apple's Core ML only, which can use the Neural Engine: an error if it is missing or
+    /// fails, rather than a quiet move to tract. macOS only, in builds with the `coreml`
+    /// feature.
     Coreml,
 }
 
@@ -85,9 +89,10 @@ pub struct SegmentationConfig {
     /// Weight of the newest model output when it is blended into the running mask each frame.
     /// 1.0 turns temporal smoothing off.
     pub temporal_alpha: f32,
-    /// What runs the model: `tract` (the default) or `coreml`.
+    /// What runs the model: `auto` (the default), `tract` or `coreml`. Core ML runs only the
+    /// size its model was converted for; every other size runs on tract.
     pub runtime: Runtime,
-    /// Processors Core ML may use when `runtime = "coreml"`.
+    /// Processors Core ML may use when it runs the model.
     pub compute_units: ComputeUnits,
 }
 
@@ -97,7 +102,7 @@ impl Default for SegmentationConfig {
             long_side: 256,
             every_n_frames: 1,
             temporal_alpha: 0.6,
-            runtime: Runtime::Tract,
+            runtime: Runtime::Auto,
             compute_units: ComputeUnits::CpuAndNeuralEngine,
         }
     }
@@ -144,8 +149,8 @@ pub struct Config {
     pub debug: DebugView,
     /// The segmentation model; the repository keeps it in `assets/`.
     pub model_path: PathBuf,
-    /// The same model converted for Core ML by `scripts/coreml/convert.py`, used when
-    /// `segmentation.runtime = "coreml"`.
+    /// The same model converted for Core ML by `scripts/coreml/convert.py`, used when Core ML
+    /// runs the model.
     pub coreml_model_path: PathBuf,
     pub segmentation: SegmentationConfig,
     pub blur: BlurConfig,
