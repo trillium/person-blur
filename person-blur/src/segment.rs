@@ -2004,6 +2004,37 @@ fn tract_uses_amx(model: &TypedModel) -> bool {
 /// which is not 0.
 #[cfg(target_arch = "aarch64")]
 macro_rules! amx_dw_rows {
+    // With a step of its own from one input load to the next, for loads of two registers.
+    (step $x_step:expr, $at:expr, $fmas:expr, [$($x:tt)*], [$($y:tt)*], [$($f:ident $i:tt)*]) => {{
+        let (x, k, step, x_next, k_next, rows): (u64, u64, u64, u64, u64, usize) = $at;
+        std::arch::asm!(
+            "2:",
+            $(
+                concat!(".word (0x201000 + 0{x} - ((0{x} >> 4) * 6)) // input ", stringify!($x)),
+                "add {x}, {x}, {x_step}",
+            )*
+            $(
+                concat!(".word (0x201020 + 0{k} - ((0{k} >> 4) * 6)) // weight ", stringify!($y)),
+                "add {k}, {k}, {step}",
+            )*
+            $(
+                concat!(".word (0x201180 + 0{", stringify!($f), "} - ((0{", stringify!($f), "} >> 4) * 6))"),
+            )*
+            "add {x}, {x}, {x_next}",
+            "add {k}, {k}, {k_next}",
+            "subs {rows}, {rows}, #1",
+            "b.ne 2b",
+            x = inout(reg) x => _,
+            k = inout(reg) k => _,
+            step = in(reg) step,
+            x_step = in(reg) $x_step,
+            x_next = in(reg) x_next,
+            k_next = in(reg) k_next,
+            rows = inout(reg) rows => _,
+            $($f = in(reg) *$fmas.get_unchecked($i),)*
+            options(nostack),
+        );
+    }};
     ($at:expr, $fmas:expr, [$($x:tt)*], [$($y:tt)*], [$($f:ident $i:tt)*]) => {{
         let (x, k, step, x_next, k_next, rows): (u64, u64, u64, u64, u64, usize) = $at;
         std::arch::asm!(
@@ -2396,6 +2427,45 @@ impl AmxAddScaled {
             for (b, s) in s.iter().enumerate() {
                 let scale = [*s; 16];
                 amx::op::<{ amx::LDY }>(scale.as_ptr() as u64 | 7 << 56);
+                if block > 0 && (out as usize | p as usize | x as usize) % amx::PAIR_ALIGN == 0 {
+                    // Two registers per load and store: a block is a multiple of 256 bytes.
+                    std::arch::asm!(
+                        "2:",
+                        ".word (0x201000 + 0{x} - ((0{x} >> 4) * 6))",
+                        ".word (0x201020 + 0{p} - ((0{p} >> 4) * 6))",
+                        "add {x}, {x}, {on}",
+                        "add {p}, {p}, {on}",
+                        ".word (0x201000 + 0{x} - ((0{x} >> 4) * 6))",
+                        ".word (0x201020 + 0{p} - ((0{p} >> 4) * 6))",
+                        "add {x}, {x}, {back}",
+                        "add {p}, {p}, {back}",
+                        ".word (0x201180 + 0{f0} - ((0{f0} >> 4) * 6))",
+                        ".word (0x201180 + 0{f1} - ((0{f1} >> 4) * 6))",
+                        ".word (0x201180 + 0{f2} - ((0{f2} >> 4) * 6))",
+                        ".word (0x201180 + 0{f3} - ((0{f3} >> 4) * 6))",
+                        ".word (0x201180 + 0{f4} - ((0{f4} >> 4) * 6))",
+                        ".word (0x201180 + 0{f5} - ((0{f5} >> 4) * 6))",
+                        ".word (0x201180 + 0{f6} - ((0{f6} >> 4) * 6))",
+                        ".word (0x201180 + 0{f7} - ((0{f7} >> 4) * 6))",
+                        ".word (0x2010a0 + 0{o} - ((0{o} >> 4) * 6))",
+                        "add {o}, {o}, {on}",
+                        ".word (0x2010a0 + 0{o} - ((0{o} >> 4) * 6))",
+                        "add {o}, {o}, {back}",
+                        "subs {n}, {n}, #64",
+                        "b.ne 2b",
+                        x = inout(reg) x.add(b * block) as u64 | amx::PAIR => _,
+                        p = inout(reg) p.add(b * block) as u64 | amx::PAIR => _,
+                        o = inout(reg) out.add(b * block) as u64 | amx::PAIR => _,
+                        // 32 floats on in memory, and two registers on or back.
+                        on = in(reg) 128u64 + (2 << 56),
+                        back = in(reg) 128u64.wrapping_sub(2 << 56),
+                        n = inout(reg) block => _,
+                        f0 = in(reg) fmas[0], f1 = in(reg) fmas[1], f2 = in(reg) fmas[2], f3 = in(reg) fmas[3],
+                        f4 = in(reg) fmas[4], f5 = in(reg) fmas[5], f6 = in(reg) fmas[6], f7 = in(reg) fmas[7],
+                        options(nostack),
+                    );
+                    continue;
+                }
                 for i in (b * block..(b + 1) * block).step_by(64) {
                     let (mut xa, mut pa, mut oa) = (x.add(i) as u64, p.add(i) as u64, out.add(i) as u64);
                     for _ in 0..4 {
@@ -2581,9 +2651,18 @@ impl AmxDepthWiseChw {
                             }
                             (from, stride) = (end.as_ptr(), 80);
                         }
-                        let x_next = ((4 * stride) as u64).wrapping_sub(step.wrapping_mul(5));
-                        let at = (from as u64, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
-                        amx_dw_rows!(at, fmas, [0 1 2 3 4], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11]);
+                        // Three loads of two registers read 16 floats past the five a tile needs,
+                        // which are in the plane or the one after it.
+                        if ch + 1 < c && (from as usize | 4 * stride) % amx::PAIR_ALIGN == 0 {
+                            let x_step = 128 + (2u64 << 56);
+                            let x_next = ((4 * stride) as u64).wrapping_sub(x_step.wrapping_mul(3));
+                            let at = (from as u64 | amx::PAIR, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
+                            amx_dw_rows!(step x_step, at, fmas, [0 2 4], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11]);
+                        } else {
+                            let x_next = ((4 * stride) as u64).wrapping_sub(step.wrapping_mul(5));
+                            let at = (from as u64, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
+                            amx_dw_rows!(at, fmas, [0 1 2 3 4], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11]);
+                        }
                         self.tail.store::<4>(&tail, xp.add(oy * w + s), step, o.add(oy * w + s));
                     }
                     // Tiles of 64 columns; the last one ends at column w - 4.
@@ -3504,6 +3583,53 @@ unsafe fn transpose16(src: *const f32, k: usize, dst: *mut f32) {
     }
 }
 
+/// [`transpose16`] on 32 rows at once, rows 16 to 31 to the 16 floats after those of rows 0 to 15,
+/// two rows per store. Uses Y0, Y1 and tiles 0 and 1 of Z.
+///
+/// # Safety
+/// AMX is on, `k` is at least 16, `src` holds `32 * k` floats and `dst` as many, at a multiple of
+/// [`amx::PAIR_ALIGN`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose32(src: *const f32, k: usize, dst: *mut f32) {
+    let column = amx::SKIP_X | amx::SKIP_Z | amx::ONE_X_LANE;
+    let mut c = 0;
+    loop {
+        unsafe {
+            std::arch::asm!(
+                ".rept 16",
+                ".word (0x201020 + 0{a} - ((0{a} >> 4) * 6))",
+                ".word (0x201020 + 0{b} - ((0{b} >> 4) * 6))",
+                "add {a}, {a}, {s}",
+                "add {b}, {b}, {s}",
+                ".word (0x201180 + 0{f} - ((0{f} >> 4) * 6))",
+                ".word (0x201180 + 0{g} - ((0{g} >> 4) * 6))",
+                "add {f}, {f}, {lane}",
+                "add {g}, {g}, {lane}",
+                ".endr",
+                ".rept 16",
+                ".word (0x2010a0 + 0{to} - ((0{to} >> 4) * 6))",
+                "add {to}, {to}, {down}",
+                ".endr",
+                a = inout(reg) src.add(c) as u64 => _,
+                b = inout(reg) src.add(16 * k + c) as u64 | 1 << 56 => _,
+                s = in(reg) 4 * k,
+                f = inout(reg) column => _,
+                g = inout(reg) column | 1 << 20 | 64 => _,
+                lane = in(reg) amx::NEXT_X_LANE,
+                to = inout(reg) dst.add(32 * c) as u64 | amx::PAIR => _,
+                // 32 floats on in memory and one row of the tiles on.
+                down = in(reg) 128u64 + (4 << 56),
+                options(nostack, preserves_flags),
+            );
+        }
+        if c + 16 >= k {
+            break;
+        }
+        c = (c + 16).min(k - 16);
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 impl AmxPointwise {
     /// The whole product. `add` is there when the op has one, of the output's length.
@@ -3533,8 +3659,16 @@ impl AmxPointwise {
                 if self.hwc_in {
                     stride = 128;
                     pixels = [panels.as_ptr(); 4];
-                    for v in 0..if k >= 16 { tiles } else { 0 } {
-                        transpose16(x.as_ptr().add((p0 + 16 * v) * k), k, panels.as_mut_ptr().add(v / 2 * 32 * k + v % 2 * 16));
+                    for v in (0..if k >= 16 { tiles } else { 0 }).step_by(2) {
+                        let (from, to) = (x.as_ptr().add((p0 + 16 * v) * k), panels.as_mut_ptr().add(v / 2 * 32 * k));
+                        if v + 1 < tiles && to as usize % amx::PAIR_ALIGN == 0 {
+                            transpose32(from, k, to);
+                            continue;
+                        }
+                        transpose16(from, k, to);
+                        if v + 1 < tiles {
+                            transpose16(from.add(16 * k), k, to.add(16));
+                        }
                     }
                     for i in (0..if k >= 16 { 0 } else { tiles * 16 }).step_by(8) {
                         transpose_rows8(x.as_ptr().add((p0 + i) * k), k, panels.as_mut_ptr().add(i / 32 * 32 * k + i % 32), k / 8);
@@ -10818,6 +10952,22 @@ mod tests {
                 for (p, v) in row.iter().enumerate() {
                     let want = if p < 16 { src[p * k + c] } else { 7.5 };
                     assert_eq!(v.to_bits(), want.to_bits(), "k {k}: row {c} at {p}");
+                }
+            }
+            // 32 rows at once: these and the same ones in reverse order.
+            let both: Vec<f32> = src.iter().chain(src.iter().rev()).copied().collect();
+            let mut room = vec![7.5f32; 32 * k + 32];
+            let start = room.as_ptr().align_offset(amx::PAIR_ALIGN);
+            let dst = &mut room[start..][..32 * k];
+            // SAFETY: as above, for transpose32, and dst is aligned.
+            unsafe {
+                amx::set();
+                transpose32(both.as_ptr(), k, dst.as_mut_ptr());
+                amx::clr();
+            }
+            for (c, row) in dst.chunks_exact(32).enumerate() {
+                for (p, v) in row.iter().enumerate() {
+                    assert_eq!(v.to_bits(), both[p * k + c].to_bits(), "32 rows, k {k}: row {c} at {p}");
                 }
             }
         }
