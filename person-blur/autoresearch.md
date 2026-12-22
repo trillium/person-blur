@@ -68,6 +68,11 @@ experiment again. A kept change is confirmed on frame time later, when its branc
 3. The output stays the same: `quality_loss` stays at its floor of 0.010, i.e. the masks and
    sampled output frames match a mask-256, every-frame reference run.
 
+A box set up with `scripts/arm64-emulation-setup.sh` adds a fourth check: a change whose x86 count would be
+kept, but whose arm64 count (`arm64_instructions_m_per_frame`) is over 0.6% above the kept code's, prints no
+metric and is a `CRASH`. That is not a broken floor: the change helps only x86. The Studio comparison
+confirms a kept change before it merges.
+
 Do not lower `long_side`, raise `every_n_frames`, change the model or the blur settings, or move
 CPU work to the GPU to buy speed: those are quality trades, not speedups.
 

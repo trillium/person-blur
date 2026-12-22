@@ -41,7 +41,8 @@ this run's target and lets Bash run only the experiment tool.
    - `KEEP`: at least 0.5% fewer instructions per frame than the best kept run; committed.
    - `DISCARD`: not enough gain; reverted. The tree is back at the last kept commit.
    - `CRASH`: the build, the parity tests or the quality floor failed; reverted. Its output says
-     which. Do not try to get round the floor: an idea that changes the output is out of scope.
+     which; "arm64 filter: not kept" means it lowered the x86 count but raised the arm64 one, so it helps only
+     x86. Do not try to get round the floor: an idea that changes the output is out of scope.
    - `REFUSED`: nothing was measured; the message says what to do. When the machine was short of
      memory, or its counts did not repeat, your change is still on disk: run the same experiment again.
 Your descriptions and hypotheses are the session's notes: they go into `.auto/log.jsonl`, and the

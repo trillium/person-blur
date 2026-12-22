@@ -209,10 +209,10 @@ differs, the mismatch PR 19 found on an arm64 machine.
 
 Where the setup script has been run, `scripts/autoresearch-bench.sh` also prints
 `METRIC arm64_instructions_m_per_frame`, the change's count under emulation, beside the x86 one. A
-change whose x86 count would be kept, but whose arm64 count is more than `ARM64_MARGIN_PCT` (0.2%)
+change whose x86 count would be kept, but whose arm64 count is more than `ARM64_MARGIN_PCT` (0.6%)
 above the last kept code's, exits 1 with `arm64 filter: not kept`, so the cloud loop does not keep a
 change that helps only x86. The margin comes from repeats: 20 counts of one build on an arm64 Linux machine under emulation
-read 29.787 to 29.937, 15 of them 29.831 to 29.890 (0.2%). So the kept code's count is the lowest of
+read 29.787 to 29.937, 17 of them 29.831 to 29.890. The margin is 0.6%, past that spread. The kept code's count is the lowest of
 two, and a change is rejected only when the lowest of up to three counts of it is over the margin.
 (An x86_64 box read 0.06% between repeats in PR 20.) `ARM64_FILTER=0` turns the filter off and `ARM64_FILTER=1` makes a box
 without the setup fail instead of skipping it.

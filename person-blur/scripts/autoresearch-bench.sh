@@ -76,10 +76,10 @@ else
   LOAD_ADDS=${LOAD_ADDS:-1.01} COUNTS_NEEDED=${COUNTS_NEEDED:-2}
 fi
 COUNT_ROUNDS=${COUNT_ROUNDS:-12}
-# Repeats of one build under emulation lay 0.2% apart at most in 15 of 20 measured (README), most within
-# 0.07%, and noise moves a count either way. So a rejection needs the lowest of up to three counts of
-# the change to sit above the kept code's lowest of two by more than 0.2%.
-ARM64_MARGIN_PCT=${ARM64_MARGIN_PCT:-0.2}
+# 20 repeats of one build under emulation spread 0.50% (README), and noise moves a count either way. So
+# a rejection needs the lowest of up to three counts of the change to sit above the kept code's lowest
+# of two by more than 0.6%, past that spread.
+ARM64_MARGIN_PCT=${ARM64_MARGIN_PCT:-0.6}
 ARM64_EMU_DIR=${ARM64_EMU_DIR:-$HOME/.cache/person-blur-arm64}
 case ${ARM64_FILTER:-auto} in
   0) arm64_filter= ;;
@@ -183,10 +183,13 @@ arm64_lowest() {
 }
 
 # One arm64 count of the code in this folder, or of ARM64_ROOT's: sets arm64.
+# arm64_fail is the exit code of a failed count: 1 for the change's own, NOT_MEASURED for the kept code's,
+# which says nothing about the change.
+arm64_fail=1
 arm64_once() {
   guarded_run arm64 scripts/arm64-count.sh >"$bench_log" 2>&1 \
     && arm64=$(sed -n 's/^METRIC arm64_instructions_m_per_frame=//p' "$bench_log") && [ -n "$arm64" ] \
-    || { tail -n 20 "$bench_log" >&2; echo "arm64 count failed (scripts/arm64-emulation-setup.sh run?)" >&2; exit 1; }
+    || { tail -n 20 "$bench_log" >&2; echo "arm64 count failed (scripts/arm64-emulation-setup.sh run?)" >&2; exit "$arm64_fail"; }
 }
 
 take_reading
@@ -216,10 +219,10 @@ if [ -n "$arm64_filter" ]; then
   arm64_once
   if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
     build_kept
-    # Counted once per kept commit; the same machine and plugin give the same count again.
+    # The kept code's lowest of two counts is kept for its commit, so later changes are not counted against a new one each time.
     if [ "$(cut -f1 "$KEPT_DIR.arm64" 2>/dev/null)" != "$(cat "$KEPT_DIR.commit")" ]; then
       change_arm64=$arm64
-      ARM64_ROOT=$(pwd)/$KEPT_DIR arm64_lowest 2
+      arm64_fail=$NOT_MEASURED ARM64_ROOT=$(pwd)/$KEPT_DIR arm64_lowest 2
       printf '%s\t%s\n' "$(cat "$KEPT_DIR.commit")" "$arm64" >"$KEPT_DIR.arm64"
       arm64=$change_arm64
     fi
