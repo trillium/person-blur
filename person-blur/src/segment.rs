@@ -3167,6 +3167,10 @@ mod amx {
     pub const NEXT_X_LANE: u64 = 1 << 41;
     /// `vecfp`: `z = max(x, z)` on f32 lanes.
     pub const MAX_F32: u64 = 7 << 47 | 1 << 44;
+    /// Loads and stores: this register and the next, 128 bytes at an address that is a multiple
+    /// of [`PAIR_ALIGN`].
+    pub const PAIR: u64 = 1 << 62;
+    pub const PAIR_ALIGN: usize = 128;
 
     /// One AMX instruction on `operand`.
     ///
@@ -3219,10 +3223,46 @@ mod amx {
 /// `Z[v] += pixels[v] (x) weights` for the four 16x16 tiles `v` and every k: `COEF` loads 16
 /// weights to register 0 of its file, `PIX` loads 16 pixels per tile to registers 0 to 3 of the
 /// other. `fma` holds the four tile operands; `stride` is the bytes from one k's pixels to the next.
+/// `whole` says that all four tiles are in use, the second and fourth right after the one before.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
-unsafe fn amx_tiles<const COEF: u32, const PIX: u32>(weights: *const f32, pixels: [*const f32; 4], stride: usize, fma: [u64; 4], k: usize) {
+unsafe fn amx_tiles<const COEF: u32, const PIX: u32>(weights: *const f32, pixels: [*const f32; 4], stride: usize, fma: [u64; 4], k: usize, whole: bool) {
     let p = |v: usize| pixels[v] as u64 | (v as u64) << 56;
+    if whole && k % 4 == 0 && k > 0 && (pixels[0] as usize | pixels[2] as usize | stride) % amx::PAIR_ALIGN == 0 {
+        // Two registers per load, and four of the k a turn.
+        unsafe {
+            std::arch::asm!(
+                "2:",
+                ".rept 4",
+                ".word (0x201000 + ({coef} << 5) + 0{w} - ((0{w} >> 4) * 6))",
+                ".word (0x201000 + ({pix} << 5) + 0{p0} - ((0{p0} >> 4) * 6))",
+                ".word (0x201000 + ({pix} << 5) + 0{p2} - ((0{p2} >> 4) * 6))",
+                "add {w}, {w}, #64",
+                "add {p0}, {p0}, {s}",
+                "add {p2}, {p2}, {s}",
+                ".word (0x201000 + (12 << 5) + 0{f0} - ((0{f0} >> 4) * 6))",
+                ".word (0x201000 + (12 << 5) + 0{f1} - ((0{f1} >> 4) * 6))",
+                ".word (0x201000 + (12 << 5) + 0{f2} - ((0{f2} >> 4) * 6))",
+                ".word (0x201000 + (12 << 5) + 0{f3} - ((0{f3} >> 4) * 6))",
+                ".endr",
+                "subs {k}, {k}, #4",
+                "b.ne 2b",
+                coef = const COEF,
+                pix = const PIX,
+                w = inout(reg) weights => _,
+                p0 = inout(reg) p(0) | amx::PAIR => _,
+                p2 = inout(reg) p(2) | amx::PAIR => _,
+                s = in(reg) stride,
+                f0 = in(reg) fma[0],
+                f1 = in(reg) fma[1],
+                f2 = in(reg) fma[2],
+                f3 = in(reg) fma[3],
+                k = inout(reg) k => _,
+                options(nostack),
+            );
+        }
+        return;
+    }
     unsafe {
         std::arch::asm!(
             "2:",
@@ -3346,29 +3386,88 @@ unsafe fn transpose_rows8(src: *const f32, k: usize, dst: *mut f32, blocks: usiz
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn store_tile(to: *mut f32, stride: usize, v: usize, rows: usize, max: bool) {
+    unsafe { store_tiles::<0>(to, stride, v, rows, max) };
+}
+
+/// [`store_tile`], and with `PAIR` 1 tile `v + 1` as well, each of its rows right after the one of
+/// tile `v`; `to` and the bytes of `stride` are then multiples of [`amx::PAIR_ALIGN`].
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_tiles<const PAIR: u64>(to: *mut f32, stride: usize, v: usize, rows: usize, max: bool) {
     // Each step: `stride` floats on in memory and one row of the tile on.
-    let (mut to, step) = (to as u64 | (v as u64) << 56, (4 * stride) as u64 + (4 << 56));
-    let mut larger = amx::MAX_F32 | (7 * 64) << 10 | (v as u64) << 20;
+    let mut at = (
+        to as u64 | (v as u64) << 56 | if PAIR == 1 { amx::PAIR } else { 0 },
+        amx::MAX_F32 | (7 * 64) << 10 | (v as u64) << 20,
+    );
+    let step = (4 * stride) as u64 + (4 << 56);
+    unsafe {
+        for _ in 0..rows / 8 {
+            at = store_rows::<8, PAIR>(at, step, max);
+        }
+        for _ in 0..rows % 8 {
+            at = store_rows::<1, PAIR>(at, step, max);
+        }
+    }
+}
+
+/// `R` rows of [`store_tiles`] from the operands `(store, max)`; returns those of the next row.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_rows<const R: usize, const PAIR: u64>((mut to, mut larger): (u64, u64), step: u64, max: bool) -> (u64, u64) {
     unsafe {
         if max {
-            for _ in 0..rows {
-                amx::op::<{ amx::VECFP }>(larger);
-                amx::op::<{ amx::STZ }>(to);
-                larger += 4 << 20;
-                to = to.wrapping_add(step);
-            }
-            return;
+            std::arch::asm!(
+                ".rept {r}",
+                ".word (0x201260 + 0{f} - ((0{f} >> 4) * 6))",
+                ".if {pair}",
+                "add {f}, {f}, #256, lsl #12",
+                ".word (0x201260 + 0{f} - ((0{f} >> 4) * 6))",
+                "add {f}, {f}, #768, lsl #12",
+                ".else",
+                "add {f}, {f}, #1024, lsl #12",
+                ".endif",
+                ".word (0x2010a0 + 0{to} - ((0{to} >> 4) * 6))",
+                "add {to}, {to}, {step}",
+                ".endr",
+                r = const R,
+                pair = const PAIR,
+                f = inout(reg) larger,
+                to = inout(reg) to,
+                step = in(reg) step,
+                options(nostack, preserves_flags),
+            );
+        } else {
+            std::arch::asm!(
+                ".rept {r}",
+                ".word (0x2010a0 + 0{to} - ((0{to} >> 4) * 6))",
+                "add {to}, {to}, {step}",
+                ".endr",
+                r = const R,
+                to = inout(reg) to,
+                step = in(reg) step,
+                options(nostack, preserves_flags),
+            );
         }
-        for _ in 0..rows / 4 {
-            for _ in 0..4 {
-                amx::op::<{ amx::STZ }>(to);
-                to = to.wrapping_add(step);
-            }
-        }
-        for _ in 0..rows % 4 {
-            amx::op::<{ amx::STZ }>(to);
-            to = to.wrapping_add(step);
-        }
+    }
+    (to, larger)
+}
+
+/// `fma32` with `operand` and with it one, two and three rows of Z on.
+///
+/// # Safety
+/// AMX is on.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn fma_four_tiles(operand: u64) {
+    unsafe {
+        std::arch::asm!(
+            ".rept 4",
+            ".word (0x201180 + 0{f} - ((0{f} >> 4) * 6))",
+            "add {f}, {f}, #256, lsl #12",
+            ".endr",
+            f = inout(reg) operand => _,
+            options(nostack, preserves_flags),
+        );
     }
 }
 
@@ -3414,7 +3513,11 @@ impl AmxPointwise {
         assert!(self.weights.len() == n.div_ceil(16) * k * 16 && self.bias.as_ref().is_none_or(|b| b.len() == n.div_ceil(16) * 16));
         assert!(if self.hwc_in { k % 8 == 0 } else { true } && (!self.hwc_out || n % 8 == 0));
         // Two panels of 32 pixels, `panel[kk * 32 + pixel]`, when the input's channels are together.
-        let mut panels = vec![0f32; if self.hwc_in { 64 * k } else { 0 }];
+        // They start at a multiple of 128 bytes, for loads of two registers.
+        let mut room = vec![0f32; if self.hwc_in { 64 * k + 32 } else { 0 }];
+        let start = room.as_ptr().align_offset(amx::PAIR_ALIGN).min(room.len() - room.len().min(64 * k));
+        let panels = &mut room[start..];
+        assert!(!self.hwc_in || panels.len() >= 64 * k);
         let floor = [f32::from_bits(self.max.unwrap_or(0)); 16];
         // SAFETY: the op is only swapped in where tract runs AMX itself. Every pointer below is
         // inside the slices whose lengths are asserted above: pixels p0..p0 + 16 * tiles are below
@@ -3458,16 +3561,12 @@ impl AmxPointwise {
     unsafe fn tile_hwc(&self, pixels: [*const f32; 4], stride: usize, p0: usize, tiles: usize, c0: usize, out: *mut f32) {
         unsafe {
             let n = self.n;
-            for v in 0..4u64 {
-                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z | v << 20);
-            }
+            fma_four_tiles(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z);
             let w = self.weights.as_ptr().cast::<f32>().add(c0 * self.k);
-            amx_tiles::<{ amx::LDX }, { amx::LDY }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 6), self.k);
+            amx_tiles::<{ amx::LDX }, { amx::LDY }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 6), self.k, tiles == 4);
             if let Some(bias) = &self.bias {
                 amx::op::<{ amx::LDX }>(bias.as_ptr().add(c0) as u64 | 4 << 56);
-                for v in 0..4u64 {
-                    amx::op::<{ amx::FMA32 }>(amx::SKIP_Y | v << 20 | (4 * 64) << 10);
-                }
+                fma_four_tiles(amx::SKIP_Y | (4 * 64) << 10);
             }
             // The last 8 channels are stored as 16, over the first of the next pixel, which `run`
             // writes later; only the last pixel of all has none after it.
@@ -3493,18 +3592,16 @@ impl AmxPointwise {
     #[allow(clippy::too_many_arguments)]
     unsafe fn tile_chw(&self, pixels: [*const f32; 4], stride: usize, p0: usize, tiles: usize, c0: usize, add: Option<*const f32>, out: *mut f32) {
         unsafe {
-            for v in 0..4u64 {
-                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z | v << 20);
-            }
+            fma_four_tiles(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z);
             let w = self.weights.as_ptr().cast::<f32>().add(c0 * self.k);
-            amx_tiles::<{ amx::LDY }, { amx::LDX }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 16), self.k);
+            amx_tiles::<{ amx::LDY }, { amx::LDX }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 16), self.k, tiles == 4);
             if let Some(bias) = &self.bias {
                 amx::op::<{ amx::LDY }>(bias.as_ptr().add(c0) as u64 | 4 << 56);
-                for v in 0..4u64 {
-                    amx::op::<{ amx::FMA32 }>(amx::SKIP_X | v << 20 | 4 * 64);
-                }
+                fma_four_tiles(amx::SKIP_X | 4 * 64);
             }
             let rows = (self.n - c0).min(16);
+            let first = out.add(c0 * self.m + p0);
+            let pairs = tiles == 4 && (first as usize | 4 * self.m) % amx::PAIR_ALIGN == 0;
             for v in 0..tiles {
                 let at = c0 * self.m + p0 + 16 * v;
                 if let Some(add) = add {
@@ -3517,7 +3614,13 @@ impl AmxPointwise {
                         sum += 4 << 20;
                     }
                 }
-                store_tile(out.add(at), self.m, v, rows, self.max.is_some());
+                if !pairs {
+                    store_tile(out.add(at), self.m, v, rows, self.max.is_some());
+                }
+            }
+            if pairs {
+                store_tiles::<1>(first, self.m, 0, rows, self.max.is_some());
+                store_tiles::<1>(first.add(32), self.m, 2, rows, self.max.is_some());
             }
         }
     }
