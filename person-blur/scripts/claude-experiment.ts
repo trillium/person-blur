@@ -16,6 +16,19 @@
 //       bench could not measure: that one is refused, with the change left as it is.
 //   node scripts/claude-experiment.ts status
 //       The baseline, the best kept reading, the experiments logged and how many are left.
+//   node scripts/claude-experiment.ts studio run --description "what changed" [--hypothesis "why"]
+//   node scripts/claude-experiment.ts studio wait
+//       Studio mode, for a box that does not measure (PERSON_BLUR_STUDIO is set, which makes `run` refuse):
+//       the one agent commits its change as a try, pushes it to the run's try branch
+//       (autoresearch/<run branch>-try) and asks GitHub Actions for Studio bench (.github/workflows/studio-bench.yml,
+//       inputs quick, base = the last kept commit and try), which tests and counts it on the self-hosted Mac Studio.
+//       The workflow is dispatched on main, or on PERSON_BLUR_STUDIO_REF before main has the `try` input. The tool
+//       waits for the run in stretches under 10 minutes (`studio wait` goes on), reads the verdict from the run's
+//       notice annotation and keeps or discards: KEEP pushes the run branch, DISCARD and FAILED return to the last
+//       kept commit. A run still queued 20 minutes after it was dispatched is cancelled and the session stops; one
+//       running past 45 minutes is cancelled and read as NOT MEASURED. NOT MEASURED, a cancelled run and a missing
+//       verdict are never a discard: the try is asked for once more, then the session stops with the run branch
+//       back at the last kept commit. The first run sends the unchanged code, which must read DISCARD.
 //
 // Guardrails it holds by itself, whatever the model or the hook does:
 // - Only the files of this run's target (PERSON_BLUR_TARGET, tuning/targets.json; every target's
@@ -23,7 +36,8 @@
 // - The quality floor is the bench's: it prints no metric when the floor breaks, which is a crash.
 // - At most MAX_EXPERIMENTS experiments are logged (default .auto/config.json's maxIterations, else
 //   100), and none starts after AUTORESEARCH_DEADLINE or ULTRA_NIGHT_DEADLINE (epoch seconds).
-// - It commits on the current branch only, never pushes and never merges.
+// - It commits on the current branch only, never merges. It pushes only in Studio mode: the run branch
+//   (autoresearch/...) on a KEEP and its try branch.
 //
 // Exit status: 0 when the command ran (a discard and a crash are results, not failures), 2 for a
 // usage error, 3 when the command was refused; the message says why, written for the model.
@@ -212,6 +226,9 @@ function revert(allowed: readonly string[]): void {
 }
 
 function run(description: string, hypothesis: string | undefined): void {
+  if (process.env.PERSON_BLUR_STUDIO) {
+    refuse("This box does not measure: the Studio does. Use `node scripts/claude-experiment.ts studio run --description \"...\"` instead.");
+  }
   mkdirSync(AUTO, { recursive: true });
   const logText = readLog();
   const max = maxExperiments();
@@ -352,18 +369,360 @@ function status(): void {
   console.log(`best kept: ${bestKept(logText) ?? "none"}`);
   console.log(`experiments logged: ${all.length} (${[...counts].map(([k, v]) => `${v} ${k}`).join(", ") || "none"}); left: ${Math.max(0, maxExperiments() - all.length)}`);
   for (const e of inSegment.slice(-30)) console.log(`  #${e.run} ${e.status} ${e.metric}: ${e.description}`);
+  const waiting = readState();
+  if (waiting) console.log(waiting.stopped ?? `Waiting for the Studio: run ${waiting.run} judges ${waiting.try.slice(0, 7)} (${waiting.description}). Run \`studio wait\`.`);
+}
+
+// ---- Studio mode ----------------------------------------------------------------------------------
+
+const STUDIO_STATE = join(AUTO, "studio.json");
+const STUDIO_WORKFLOW = "studio-bench.yml";
+/** The branch the workflow is dispatched on, whose copy of it judges. Before a change to the workflow merges, its own branch. */
+const STUDIO_REF = process.env.PERSON_BLUR_STUDIO_REF || "main";
+/** A run still queued this long after its dispatch means the Studio's runner is down. */
+const QUEUE_LIMIT_MS = 20 * 60_000;
+/** A run still running this long is cancelled and not measured: its pairs never agreed or the Mac is overloaded. */
+const RUN_LIMIT_MS = 45 * 60_000;
+/** One command waits less than the 10 minutes a tool call may take. */
+const STRETCH_MS = (Number(process.env.PERSON_BLUR_STUDIO_STRETCH_S) || 540) * 1000;
+const POLL_MS = (Number(process.env.PERSON_BLUR_STUDIO_POLL_S) || 20) * 1000;
+
+/** What one try is waiting on, kept in .auto/ so that `studio wait` goes on where `studio run` left off. */
+export interface StudioTry {
+  try: string;
+  base: string;
+  description: string;
+  hypothesis?: string;
+  branch: string;
+  tryBranch: string;
+  baseline: boolean;
+  run: number;
+  dispatchedAt: number;
+  retries: number;
+  stopped?: string;
+}
+
+/** The verdict the workflow publishes as a notice annotation (person-blur/scripts/studio-verdict.mjs). */
+export interface StudioVerdict {
+  verdict: "KEEP" | "DISCARD" | "FAILED" | "NOT MEASURED";
+  base: string;
+  try: string;
+  base_m?: number;
+  try_m?: number;
+  ratio?: number;
+  check?: string;
+  detail?: string;
+}
+
+/** The verdict in an annotation list, only when it is about the commits that were dispatched. */
+export function verdictOf(annotations: readonly { message?: string | null }[], wanted: { try: string; base: string }): StudioVerdict | undefined {
+  for (const { message } of annotations) {
+    if (!message?.startsWith('{"studio_bench":1,')) continue;
+    try {
+      const found = JSON.parse(message) as StudioVerdict;
+      if (found.try === wanted.try && found.base === wanted.base) return found;
+    } catch {
+      // Not ours.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The first counted verdict, KEEP or DISCARD, counted the unchanged code too, as its base: that is the baseline's
+ * reading, which the unchanged first run could not give (it counts nothing). Returns the log with the baseline line filled in, or undefined
+ * when the base is not a baseline still without one.
+ */
+export function withBaselineReading(logText: string, baseCommit: string, reading: number): string | undefined {
+  let filled = false;
+  const lines = logText.split("\n").map((line) => {
+    if (filled) return line;
+    try {
+      const entry = JSON.parse(line) as Entry;
+      const asi = entry.asi as Entry | undefined;
+      if (entry.status !== "keep" || entry.metric !== 0 || entry.commit !== baseCommit.slice(0, 7) || !asi?.note) return line;
+      filled = true;
+      return JSON.stringify({ ...entry, metric: reading, asi: { ...asi, note: `${asi.note} Its reading is the Studio's count of this commit as the base of the first counted try.` } });
+    } catch {
+      return line;
+    }
+  });
+  return filled ? lines.join("\n") : undefined;
+}
+
+function gh(args: string[]): any {
+  let out: string;
+  try {
+    out = execFileSync("gh", args, { cwd: PROJECT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 120_000 });
+  } catch (error) {
+    const stderr = (error as { stderr?: string }).stderr ?? String(error);
+    throw new Error(`gh ${args.slice(0, 3).join(" ")}: ${stderr.trim().split("\n").slice(-3).join(" ")}`);
+  }
+  return out.trim() === "" ? undefined : JSON.parse(out);
+}
+
+function studioRepo(): string {
+  if (process.env.PERSON_BLUR_REPO) return process.env.PERSON_BLUR_REPO;
+  const url = git("remote", "get-url", "origin");
+  const m = /github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/.exec(url);
+  if (!m) refuse(`The origin remote (${url}) is not a GitHub repository, so the Studio bench cannot be asked.`);
+  return m[1];
+}
+
+const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const readState = (): StudioTry | undefined => (existsSync(STUDIO_STATE) ? (JSON.parse(readFileSync(STUDIO_STATE, "utf8")) as StudioTry) : undefined);
+const writeState = (state: StudioTry) => writeFileSync(STUDIO_STATE, `${JSON.stringify(state, null, 2)}\n`);
+
+/** A line of its own kind: it carries no `run`, which pi-autoresearch's readers take for an experiment's number. */
+function logStudioEvent(event: Entry): void {
+  appendFileSync(LOG, `${JSON.stringify({ type: "studio", timestamp: Date.now(), ...event })}\n`);
+}
+
+/** Asks for the run and returns its id. A refusal by GitHub stops the session: the fallback is a push trigger. */
+function dispatch(state: StudioTry): number {
+  let answer: any;
+  try {
+    answer = gh([
+      "api", "-X", "POST", `repos/${studioRepo()}/actions/workflows/${STUDIO_WORKFLOW}/dispatches`,
+      "-f", `ref=${STUDIO_REF}`, "-F", "return_run_details=true",
+      "-f", "inputs[quick]=true", "-f", `inputs[base]=${state.base}`, "-f", `inputs[try]=${state.try}`,
+    ]);
+  } catch (error) {
+    throw new Error(`GitHub refused to start Studio bench (${(error as Error).message}). Nothing was measured. Stop now: end your turn with a report of this message.`);
+  }
+  const id = answer?.workflow_run_id;
+  if (!Number.isInteger(id)) throw new Error("GitHub accepted the request but named no run, so its verdict cannot be read. Stop now: end your turn with a report.");
+  logStudioEvent({ event: "dispatched", studio_run: id, try: state.try, base: state.base, attempt: state.retries + 1 });
+  return id;
+}
+
+type Reading = { kind: "verdict"; verdict: StudioVerdict } | { kind: "pending" } | { kind: "missing"; why: string };
+
+/** Waits for the run for one stretch, and cancels it past its queue or running limit. */
+function awaitRun(state: StudioTry): Reading {
+  const repo = studioRepo();
+  const until = Date.now() + STRETCH_MS;
+  for (;;) {
+    const run = gh(["api", `repos/${repo}/actions/runs/${state.run}`]);
+    const now = Date.now();
+    if (run.status === "completed") {
+      if (run.conclusion !== "success") return { kind: "missing", why: `the run ended ${run.conclusion}` };
+      const job = gh(["api", `repos/${repo}/actions/runs/${state.run}/jobs`]).jobs?.find((j: { name: string }) => j.name === "bench");
+      if (!job) return { kind: "missing", why: "the run has no bench job" };
+      const verdict = verdictOf(gh(["api", `repos/${repo}/check-runs/${job.id}/annotations`]) ?? [], state);
+      return verdict ? { kind: "verdict", verdict } : { kind: "missing", why: "the run published no verdict for these commits" };
+    }
+    if (run.status === "in_progress") {
+      const started = Date.parse(run.run_started_at ?? run.created_at);
+      if (now - started > RUN_LIMIT_MS) {
+        gh(["api", "-X", "POST", `repos/${repo}/actions/runs/${state.run}/cancel`]);
+        return { kind: "missing", why: "the run was cancelled after 45 minutes of running" };
+      }
+    } else if (now - Date.parse(run.created_at ?? "") > QUEUE_LIMIT_MS || now - state.dispatchedAt > QUEUE_LIMIT_MS) {
+      gh(["api", "-X", "POST", `repos/${repo}/actions/runs/${state.run}/cancel`]);
+      logStudioEvent({ event: "queued-too-long", studio_run: state.run, try: state.try });
+      stopSession(state, `The Studio's run was still queued 20 minutes after it was dispatched and was cancelled: its runner is probably down. Nothing was measured, and the run branch is back at ${state.base.slice(0, 7)}. Stop now: end your turn with a report that says so.`);
+    }
+    if (now >= until) return { kind: "pending" };
+    sleep(Math.min(POLL_MS, until - now));
+  }
+}
+
+/**
+ * Ends the session on a try that was not judged: the run branch goes back to the last kept commit, so that nothing
+ * unjudged is delivered as kept (the try stays on its try branch), and nothing is logged as a run.
+ */
+function stopSession(state: StudioTry, message: string): never {
+  if (git("rev-parse", "HEAD") !== state.base) git("reset", "--hard", state.base);
+  state.stopped = message;
+  writeState(state);
+  rmSync(CHECKED, { force: true });
+  refuse(message);
+}
+
+/** Puts the Studio's verdict into effect: the branch, the log and what the model reads next. */
+function settle(state: StudioTry, verdict: StudioVerdict): void {
+  const logText = readLog();
+  const max = maxExperiments();
+  const segment = currentSegment(logText);
+  const runNumber = Math.max(0, ...runs(logText).map((e) => e.run as number)) + 1;
+  const asi: Entry = { studio_run: state.run, studio_verdict: verdict.verdict };
+  if (state.hypothesis) asi.hypothesis = state.hypothesis;
+  if (verdict.ratio !== undefined) asi.ratio = verdict.ratio;
+  let status: "keep" | "discard" | "crash";
+  let message: string;
+  let pushed = "";
+  // Every counted verdict counted the base too, which is the baseline's reading until a KEEP moves the base on.
+  const filled = state.baseline || verdict.base_m === undefined ? undefined : withBaselineReading(logText, state.base, verdict.base_m);
+  if (filled) writeFileSync(LOG, filled);
+  if (state.baseline) {
+    if (verdict.verdict !== "DISCARD") {
+      stopSession(state, `The unchanged first run read ${verdict.verdict}${verdict.check ? ` (${verdict.check}: ${verdict.detail})` : ""} where DISCARD was expected, so the Studio is not judging this run's code the way the run needs. Stop now: end your turn with a report that says so.`);
+    }
+    status = "keep";
+    asi.note = "The unchanged code, which the Studio reads as DISCARD: the dispatch works. It counts nothing, so this baseline has no reading.";
+    message = `BASELINE #${runNumber}: the Studio read the unchanged code as DISCARD, so its bench works from here. Next: change code in a file you may edit.`;
+  } else if (verdict.verdict === "KEEP") {
+    status = "keep";
+    try {
+      git("push", "origin", `HEAD:refs/heads/${state.branch}`);
+      pushed = " Pushed to the run branch.";
+    } catch (error) {
+      pushed = ` The run branch was NOT pushed (${String(error).split("\n")[0]}); it holds the commit locally.`;
+    }
+    message = `KEEP #${runNumber}: ${verdict.try_m} M instructions per frame against ${verdict.base_m} M, ${((verdict.ratio! - 1) * 100).toFixed(2)}% fewer. Committed as ${state.try.slice(0, 7)}.${pushed}`;
+  } else {
+    status = verdict.verdict === "FAILED" ? "crash" : "discard";
+    git("reset", "--hard", state.base);
+    if (verdict.verdict === "FAILED") {
+      asi.rollback_reason = `${verdict.check}: ${verdict.detail}`;
+      message = `CRASH #${runNumber}: the Studio's ${verdict.check} check failed: ${verdict.detail}. The change was reverted to ${state.base.slice(0, 7)}.`;
+    } else {
+      const gain = ((verdict.ratio ?? 1) - 1) * 100;
+      asi.discard_reason = `gain ${gain >= 0 ? "+" : ""}${gain.toFixed(2)}% below min_delta_percent (${MIN_DELTA_PERCENT.toFixed(2)}%)`;
+      message = `DISCARD #${runNumber}: ${verdict.try_m} M instructions per frame against ${verdict.base_m} M: ${asi.discard_reason}. The change was reverted to ${state.base.slice(0, 7)}.`;
+    }
+  }
+  const now = Date.now();
+  appendFileSync(
+    LOG,
+    `${JSON.stringify({
+      run: runNumber,
+      commit: state.try.slice(0, 7),
+      metric: status === "crash" ? 0 : (verdict.try_m ?? 0),
+      metrics: {},
+      status,
+      description: state.description,
+      timestamp: now,
+      segment,
+      confidence: null,
+      asi,
+      timing: { loopSeconds: round3((now - state.dispatchedAt) / 1000), runSeconds: round3((now - state.dispatchedAt) / 1000), checksSeconds: 0, spans: [], longest: { name: "experiment", seconds: round3((now - state.dispatchedAt) / 1000) }, warnings: [] },
+      metricName: PRIMARY.name,
+      metricUnit: PRIMARY.unit,
+      direction: PRIMARY.direction,
+      runner: "claude",
+    })}\n`,
+  );
+  rmSync(STUDIO_STATE, { force: true });
+  rmSync(CHECKED, { force: true });
+  console.log(message);
+  console.log(`${Math.max(0, max - runs(readLog()).length)} experiments left in this session.`);
+}
+
+/** Waits for the pending try, and gives the Studio a second chance once when it could not measure. */
+function studioWait(): void {
+  const state = readState();
+  if (!state) refuse("No try is waiting for the Studio. Make a change and run `studio run`.");
+  if (state.stopped) refuse(state.stopped);
+  for (;;) {
+    const reading = awaitRun(state);
+    if (reading.kind === "pending") {
+      console.log(`WAITING: Studio bench run ${state.run} for try ${state.try.slice(0, 7)} has not finished. Run \`node scripts/claude-experiment.ts studio wait\` again.`);
+      return;
+    }
+    if (reading.kind === "verdict" && reading.verdict.verdict !== "NOT MEASURED") return settle(state, reading.verdict);
+    const why = reading.kind === "verdict" ? `the Studio could not count it (${reading.verdict.detail})` : reading.why;
+    logStudioEvent({ event: "not-measured", studio_run: state.run, try: state.try, why });
+    if (state.retries >= 1) {
+      stopSession(state, `The Studio could not measure this try twice (${why}). It is not a discard: the commit ${state.try.slice(0, 7)} stays on the try branch only, and the run branch is back at ${state.base.slice(0, 7)}. Stop now: end your turn with a report that says so.`);
+    }
+    state.retries += 1;
+    try {
+      state.run = dispatch(state);
+    } catch (error) {
+      stopSession(state, (error as Error).message);
+    }
+    state.dispatchedAt = Date.now();
+    writeState(state);
+    console.log(`Asked the Studio again (${why}); waiting for run ${state.run}.`);
+  }
+}
+
+function studioRun(description: string, hypothesis: string | undefined): void {
+  mkdirSync(AUTO, { recursive: true });
+  const pending = readState();
+  if (pending) refuse(pending.stopped ?? "A try is still waiting for the Studio: run `node scripts/claude-experiment.ts studio wait`.");
+  const logText = readLog();
+  const max = maxExperiments();
+  const logged = runs(logText).length;
+  if (logged >= max) refuse(`The session has logged ${logged} experiments, its cap of ${max}. Stop now: end your turn.`);
+  const until = deadline();
+  if (until !== undefined && Date.now() / 1000 >= until) refuse("The run's deadline has passed, so no new try starts. Stop now: end your turn.");
+  const branch = git("rev-parse", "--abbrev-ref", "HEAD");
+  if (!branch.startsWith("autoresearch/")) refuse(`The run branch is ${branch}; the Studio judges only commits on an autoresearch/ branch. Stop now: end your turn with a report.`);
+
+  const allowed = editable();
+  const changes = changedFiles(PROJECT);
+  const outside = outsideRefusal(changes, allowed);
+  if (outside) refuse(outside);
+  const baseline = !hasBaseline(logText);
+  const changed = [...changes.edited, ...changes.added];
+  const base = git("rev-parse", "HEAD");
+  if (baseline) {
+    if (changed.length > 0) {
+      refuse(`The session has no baseline yet, and its first run must send the unchanged code. These files differ from the last commit: ${changed.join(", ")}. Undo them, then run it again.`);
+    }
+  } else {
+    if (!changes.edited.some((file) => file.startsWith("src/"))) {
+      refuse("No file under src/ differs from the last kept commit, so there is nothing for the Studio to count. Change one file you may edit first, then run cargo check, then `studio run`.");
+    }
+    const checked = existsSync(CHECKED) ? readFileSync(CHECKED, "utf8").trim() : undefined;
+    if (checked !== srcFingerprint(PROJECT)) {
+      refuse("The code on disk has not passed cargo check. Run `node scripts/claude-experiment.ts check` first and fix what it reports.");
+    }
+  }
+
+  const runNumber = Math.max(0, ...runs(logText).map((e) => e.run as number)) + 1;
+  if (!baseline) {
+    git("add", "--", ...changed.filter((f) => allowed.includes(f)));
+    git("commit", "-q", "-m", `autoresearch #${runNumber}: ${description}`, "-m", "A try: kept only if the Studio bench reads KEEP (scripts/claude-experiment.ts studio).");
+  }
+  const tip = git("rev-parse", "HEAD");
+  const tryBranch = `${branch}-try`;
+  try {
+    git("push", "--force", "origin", `${tip}:refs/heads/${tryBranch}`);
+  } catch (error) {
+    if (!baseline) git("reset", "-q", "--mixed", base);
+    refuse(`The try could not be pushed to ${tryBranch} (${String(error).split("\n")[0]}). Your change is still on disk. Stop now if this repeats: end your turn with a report.`);
+  }
+
+  if (!jsonLines(logText).some((e) => e.type === "config")) appendFileSync(LOG, `${JSON.stringify(configLine(max))}\n`);
+  const state: StudioTry = { try: tip, base: baseline ? tip : base, description, hypothesis, branch, tryBranch, baseline, run: 0, dispatchedAt: Date.now(), retries: 0 };
+  try {
+    state.run = dispatch(state);
+  } catch (error) {
+    if (!baseline) git("reset", "-q", "--mixed", base);
+    refuse((error as Error).message);
+  }
+  writeState(state);
+  console.log(`Asked the Studio to judge ${tip.slice(0, 7)} against ${state.base.slice(0, 7)} (run ${state.run}).`);
+  studioWait();
 }
 
 const round3 = (n: number) => Math.round(n * 1000) / 1000;
 
+function options(args: string[]): Record<string, string> {
+  const opts: Record<string, string> = {};
+  for (let i = 0; i < args.length; i += 2) {
+    const key = args[i];
+    if (!key.startsWith("--") || args[i + 1] === undefined) usage();
+    opts[key.slice(2)] = args[i + 1];
+  }
+  return opts;
+}
+
+function studioCommand([sub, ...rest]: string[]): void {
+  const opts = options(rest);
+  if (sub === "wait" && rest.length === 0) studioWait();
+  else if (sub === "run" && opts.description?.trim()) studioRun(opts.description.trim(), opts.hypothesis?.trim() || undefined);
+  else usage();
+}
+
 function main(argv: string[]): void {
   const [command, ...rest] = argv;
-  const opts: Record<string, string> = {};
-  for (let i = 0; i < rest.length; i += 2) {
-    const key = rest[i];
-    if (!key.startsWith("--") || rest[i + 1] === undefined) usage();
-    opts[key.slice(2)] = rest[i + 1];
-  }
+  const opts = command === "studio" ? {} : options(rest);
+  if (command === "studio") return studioCommand(rest);
   if (command === "check" && rest.length === 0) check();
   else if (command === "status" && rest.length === 0) status();
   else if (command === "run" && opts.description?.trim()) run(opts.description.trim(), opts.hypothesis?.trim() || undefined);
@@ -372,7 +731,7 @@ function main(argv: string[]): void {
 
 function usage(): never {
   console.error(
-    'usage: node scripts/claude-experiment.ts check\n       node scripts/claude-experiment.ts run --description "what changed" [--hypothesis "why"]\n       node scripts/claude-experiment.ts status',
+    'usage: node scripts/claude-experiment.ts check\n       node scripts/claude-experiment.ts run --description "what changed" [--hypothesis "why"]\n       node scripts/claude-experiment.ts status\n       node scripts/claude-experiment.ts studio run --description "what changed" [--hypothesis "why"]\n       node scripts/claude-experiment.ts studio wait',
   );
   process.exit(2);
 }

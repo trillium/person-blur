@@ -49,6 +49,31 @@ next run reads them with `status`. Then pick the next idea. A reading within noi
 win: the tool counts a change near the margin again, in turn with the last kept code, before it decides,
 and the margin is fixed. The result does not depend on how busy the machine is, so never wait for it to be idle.
 
+## Studio mode: a box that does not measure
+
+On a cloud box (autoresearch-box) the Studio judges, not the box: the Mac Studio, through GitHub Actions. You are the
+only agent: no helper agents, no manager above you. The experiment tool takes two more commands, which replace `run`:
+
+- `node scripts/claude-experiment.ts studio run --description "what changed" --hypothesis "why it should help"`
+  commits your change as a try, pushes it to the run's try branch, asks for Studio bench on main (quick mode, compared
+  with the last kept commit) and waits. The first one has no change: it sends the unchanged code, which must read
+  DISCARD, and proves the dispatch before any try is spent.
+- `node scripts/claude-experiment.ts studio wait`: when `studio run` prints `WAITING`, run this and nothing else until it
+  prints a result. Each command waits under 10 minutes, so give the Bash call a timeout of 600000 ms.
+
+Read the first line of the result: `KEEP` (at least 0.5% fewer instructions per frame than the last kept commit; the run
+branch is pushed), `DISCARD` (not enough; back at the last kept commit), `CRASH` (the Studio's tests or output floor
+failed; its text says which; back at the last kept commit) or `REFUSED` (nothing was decided; the message says what to
+do). A try the Studio could not measure, or a run that never published a verdict, is asked for once more by the tool and
+is never a discard; after the second time, or when the run stayed queued 20 minutes, the session stops: end your turn with a
+report of that message.
+
+Where the default backend on a Mac is Core ML (README, "Core ML"), a change to the tract path moves nothing the Studio
+counts: aim tries at the GPU and mask code (`gpu-encode`, `gpu-upload`, `mask-smoothing`).
+
+At the end the best result goes to one pull request from the run branch, opened with your GitHub access, for a person to
+review. A pull request only for a winner; never merge it.
+
 ## When to stop
 
 Stop, by ending your turn with a two-line summary of what you tried and kept, when:

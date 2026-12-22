@@ -5,8 +5,10 @@ description: Run one autoresearch session on a project from a fresh Linux cloud 
 
 # One autoresearch box run
 
-You are the agent of one autoresearch run. You choose and make each change. The box's scripts in
-`autoresearch-box/` measure it on this machine, keep or revert it, and hold the run's limits.
+You are the agent of one autoresearch run, and the only one: start no helper agents and answer to no
+manager. You choose and make each change. The box's scripts in `autoresearch-box/` measure it on this
+machine, keep or revert it, and hold the run's limits. A project whose profile says the box does not
+measure (Studio mode, below) has the tries measured on another machine instead.
 Work from the top of this repository, the one that holds `autoresearch-box/`. Setup and a single
 experiment can each take many minutes, so give every command a long timeout (30 minutes).
 
@@ -59,7 +61,8 @@ Read `.auto/prompt.md` in the project's folder, and the brief. Edit files in tha
 clone `run.sh project` named, never in this repository. Then:
 
 1. Run the baseline first, before you change anything:
-   `bash autoresearch-box/run.sh experiment run --description "baseline"`.
+   `bash autoresearch-box/run.sh experiment run --description "baseline"`. (In Studio mode, below,
+   `run` refuses: the baseline is `experiment studio run --description "baseline"`.)
 2. Change one thing, for one reason, in a file you may change.
 3. `bash autoresearch-box/run.sh experiment run --description "what changed" --hypothesis "why it should help"`.
    The tool keeps and commits the change only when it measures better by the margin and passes
@@ -72,6 +75,15 @@ If `run.sh project` says the project has its own experiment tool, follow the pro
 instructions for its commands and arguments, but run each one as
 `bash autoresearch-box/run.sh experiment <arguments>`, so it gets the run's cap and deadline.
 
+**Studio mode.** When the profile's notes say the box does not measure, a try is judged by GitHub
+Actions on the project's own Mac, not on this box, and the tool's `run` refuses. Run the project's `studio run` and `studio wait`
+commands, each as `bash autoresearch-box/run.sh experiment studio run --description "..."`, and
+`studio wait` while the answer is `WAITING` (each waits under 10 minutes: give the command a 600000 ms
+timeout). The first run sends the unchanged code and must read DISCARD; it proves the dispatch before any
+try is spent. The tool keeps a try only on `KEEP`, and pushes the run branch itself. A try that was never
+measured is not a discard: the tool asks again once, then tells you to stop; do so and report its message.
+Where the project's default backend on a Mac is Core ML, aim tries at the GPU and mask code.
+
 Do not commit, revert or run the bench yourself. Never change the bench, the session document,
 `.auto/` or the profile, and never weaken a test or check to make a change pass.
 
@@ -83,8 +95,8 @@ bash autoresearch-box/run.sh deliver
 
 It writes the summary. When it lists steps, do them with your GitHub access: push the branch, open
 a pull request with the title and description it names, then run
-`bash autoresearch-box/run.sh comment <the pull request's address>`. Never merge the pull request.
-A person reviews it.
+`bash autoresearch-box/run.sh comment <the pull request's address>`. Open a pull request only when
+a change was kept, and never merge it. A person reviews it.
 
 ## 6. Report
 

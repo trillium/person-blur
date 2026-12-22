@@ -173,7 +173,14 @@ experiment() {
   export AUTORESEARCH_DEADLINE=$DEADLINE AUTORESEARCH_MAX_EXPERIMENTS=$MAX_EXPERIMENTS MAX_EXPERIMENTS=$MAX_EXPERIMENTS
   if [ -n "$own" ]; then
     # The project's own tool, as its profile spells it; the arguments are the agent's.
-    scrubbed bash -c "$own \"\$@\"" experiment "$@"
+    # Its studio subcommands dispatch and read a GitHub Actions run with the session's own GH_TOKEN
+    # or GITHUB_TOKEN, and run no model-written code with it; every other command goes without.
+    if [ "${1:-}" = studio ]; then
+      AUTORESEARCH_KEEP_ENV=${AUTORESEARCH_KEEP_ENV:+$AUTORESEARCH_KEEP_ENV,}GH_TOKEN,GITHUB_TOKEN \
+        scrubbed bash -c "$own \"\$@\"" experiment "$@"
+    else
+      scrubbed bash -c "$own \"\$@\"" experiment "$@"
+    fi
   else
     scrubbed node "$box/experiment.mjs" "$PROFILE" "$WORKDIR" "$@"
   fi

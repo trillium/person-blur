@@ -6,7 +6,13 @@
 # Quick mode, for autoresearch branches (autoresearch/...) and on demand: only the in-turn timing of the
 # GPU backend, 150 frames a run, no report tables, and builds and crates kept between jobs, so a verdict
 # comes in minutes. Every other pull request gets the full bench.
+#
+# With `try` (the autoresearch loop's request, scripts/claude-experiment.ts): the dispatched commit, on
+# main, is only the harness, and the commit named by `try` is judged against `base`: its tests, the
+# output floor, then both counted in turn. The verdict (KEEP, DISCARD, FAILED or NOT MEASURED) is
+# published as a notice annotation, result.json and the job summary (scripts/studio-verdict.mjs).
 name: Studio bench
+run-name: ${{ inputs.try != '' && format('Studio bench try {0}', inputs.try) || '' }}
 
 on:
   workflow_dispatch:
@@ -19,11 +25,15 @@ on:
         description: Commit to compare with (default where the branch left main)
         type: string
         default: ""
+      try:
+        description: Commit of an autoresearch/ branch to judge against base (with base); quick mode is implied
+        type: string
+        default: ""
   pull_request:
 
 # The Mac takes one job at a time, so a newer push replaces the run it makes stale.
 concurrency:
-  group: studio-bench-${{ github.ref }}
+  group: studio-bench-${{ github.ref }}${{ inputs.try != '' && format('-{0}', inputs.try) || '' }}
   cancel-in-progress: true
 
 permissions:
@@ -42,9 +52,10 @@ jobs:
     runs-on: studio
     timeout-minutes: 90 # about 10 on an idle Mac, 60 when it is overloaded and the pairs never agree
     env:
-      COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
-      QUICK: ${{ (github.event_name == 'pull_request' && startsWith(github.head_ref, 'autoresearch/')) || inputs.quick == true }}
+      COMMIT: ${{ inputs.try || github.event.pull_request.head.sha || github.sha }}
+      QUICK: ${{ (github.event_name == 'pull_request' && startsWith(github.head_ref, 'autoresearch/')) || inputs.quick == true || inputs.try != '' }}
       BASE: ${{ inputs.base }}
+      TRY: ${{ inputs.try }}
     steps:
       # Before any other step, so that git and gh also leave the user's home folder alone. Git's
       # empty credential.helper drops the keychain helper Apple's git turns on.
@@ -70,11 +81,23 @@ jobs:
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.COMMIT }}
+          # A try is judged by the code it was dispatched on, never by its own.
+          ref: ${{ inputs.try != '' && github.sha || env.COMMIT }}
           fetch-depth: 0 # the code to compare with
           persist-credentials: false
 
+      - name: Judge the try
+        if: env.TRY != ''
+        working-directory: person-blur
+        run: scripts/studio-try.sh
+
+      - name: Publish the verdict
+        if: env.TRY != ''
+        working-directory: person-blur
+        run: node scripts/studio-verdict.mjs results
+
       - name: Build and time
+        if: env.TRY == ''
         working-directory: person-blur
         run: |
           sandboxed() {
