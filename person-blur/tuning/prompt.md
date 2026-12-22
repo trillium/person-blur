@@ -41,6 +41,8 @@ On Linux, `cycles_m_per_frame` and `cpu_mw` have no source and are not printed.
   table. Edit only `tuning/candidate.toml`. Only `segmentation.long_side` and
   `segmentation.every_n_frames` change CPU cost beyond noise; the blur levers change GPU time.
 
+The Studio comparison confirms a kept change before it merges: an x86 instruction count, or an emulated arm64 one, cannot see the matrix unit or Metal.
+
 `min_delta_percent`: 0.5 for `instructions_m_per_frame` (ten identical measurements spread 0.16%; see the README's noise section). Re-measure on the Mac that runs the loop.
 
 ## Files in scope

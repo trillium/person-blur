@@ -18,6 +18,9 @@
 # unit (macOS only), and the GPU there is Metal, not lavapipe.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# ARM64_ROOT counts another checkout of person-blur (the bench's copy of the last kept code), with
+# this script's emulation and options.
+[ -z "${ARM64_ROOT:-}" ] || cd "$ARM64_ROOT"
 
 DIR=${ARM64_EMU_DIR:-$HOME/.cache/person-blur-arm64}
 QEMU=$DIR/qemu-aarch64
