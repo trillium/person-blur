@@ -15,6 +15,11 @@
 // load and the fastest are the most loaded ones. A pair whose fastest frames ran at different clocks is
 // left out, and no run is picked for being fast.
 //
+// The bench marks a run disturbed when it waited for a core, ran off the performance cores or the Mac's
+// heat level rose (`disturbed`, person-blur-bench). Such a run is played again straight away, up to
+// MAX_REPLAYS times; a pair with a run still disturbed then is left out of the frame times and counted
+// as disturbed, and a comparison too few pairs are left of ends unsettled. Only unpaced runs are timed.
+//
 // Each commit runs in a checkout of its own, with its own variants.toml, model and clip, so a
 // changed setting is compared like changed code. Writes results/ab.json and results/ab.md.
 //
@@ -36,6 +41,12 @@ export const MAX_PAIRS = 60;
 export const MAX_MINUTES = 20;
 /** Percent the frame time must move to count as faster or slower. */
 export const TIME_MARGIN_PCT = 1;
+/**
+ * How many times a run the bench marked disturbed (another program, heat or a move off the performance
+ * cores) is played again at once. A run still disturbed after that stays marked and its pair leaves the
+ * time comparison. The tool never waits for the machine to quiet down.
+ */
+export const MAX_REPLAYS = 2;
 /** Percent by which the clocks of the fastest frames of a pair's two runs may differ. */
 export const CLOCK_MARGIN_PCT = 2;
 /** The pairs are looked at again and again as they come, which makes a chance answer likelier than once. */
@@ -68,6 +79,9 @@ function medianRange(values) {
   return cut === 0 ? undefined : [sorted[cut - 1], sorted[n - cut]];
 }
 
+const disturbed = (run) => Array.isArray(run.disturbed) && run.disturbed.length > 0;
+/** Only back-to-back frames say what the code costs; paced frames read faster the more the Mac is loaded. */
+const timeable = ({ base, head }) => ![base, head].some((run) => run.paced === true || disturbed(run));
 const sameClock = ({ base, head }) => {
   const [from, to] = [base.fastest.clock_ghz, head.fastest.clock_ghz];
   return from == null || to == null || Math.abs(changePct(from, to)) <= CLOCK_MARGIN_PCT;
@@ -75,10 +89,11 @@ const sameClock = ({ base, head }) => {
 
 /** What the pairs of one variant say. Each is `{ base, head }`, the bench's own runs. */
 export function compare(pairs) {
-  const used = pairs.filter(sameClock);
+  const calm = pairs.filter(timeable);
+  const used = calm.filter(sameClock);
   const counts = (side) => pairs.map((pair) => pair[side].instructions_m_per_frame);
   const times = (side) => used.map((pair) => pair[side].fastest.frame_ms);
-  const result = { verdict: "unsettled", pairs: pairs.length, clock_differed: pairs.length - used.length, time: null, instructions: null };
+  const result = { verdict: "unsettled", pairs: pairs.length, clock_differed: calm.length - used.length, disturbed: pairs.filter((pair) => SIDES.some((side) => disturbed(pair[side]))).length, paced: pairs.filter((pair) => SIDES.some((side) => pair[side].paced === true)).length, time: null, instructions: null };
   if (pairs.length > 0 && SIDES.every((side) => counts(side).every(Number.isFinite))) {
     // Other programs only ever add to a count, so each side's lowest is the closest to its own work.
     const [base, head] = SIDES.map((side) => Math.min(...counts(side)));
@@ -98,7 +113,12 @@ export function compare(pairs) {
 }
 
 /** Plays one variant until its pairs agree; `measure(side, pair)` plays the clip once and returns its run. */
-export function playInPairs(measure, now = Date.now) {
+export function playInPairs(measureOnce, now = Date.now) {
+  const measure = (side, pair) => {
+    let run = measureOnce(side, pair);
+    for (let replay = 0; disturbed(run) && replay < MAX_REPLAYS; replay++) run = { ...measureOnce(side, pair), replays: replay + 1 };
+    return run;
+  };
   const pairs = [];
   const end = now() + MAX_MINUTES * 60_000;
   while (pairs.length < MAX_PAIRS && now() < end) {
@@ -122,12 +142,12 @@ const VERDICTS = {
 
 /** The table for people: one row per variant. */
 export function markdown(results) {
-  const rows = results.map(({ variant, verdict, pairs, time, instructions }) => {
+  const rows = results.map(({ variant, verdict, pairs, time, instructions, disturbed: disturbedPairs = 0 }) => {
     const ms = time
       ? `${signed(time.change_pct)}${time.range_pct ? ` (${time.range_pct.map(signed).join(" to ")})` : ""}, ${time.base.toFixed(2)} → ${time.head.toFixed(2)} ms`
       : "-";
     const count = instructions ? `${signed(instructions.change_pct)}, ${instructions.base.toFixed(2)} → ${instructions.head.toFixed(2)} M` : "-";
-    return `| ${variant} | ${VERDICTS[verdict]} | ${ms} | ${count} | ${pairs} |`;
+    return `| ${variant} | ${VERDICTS[verdict]} | ${ms} | ${count} | ${pairs}${disturbedPairs ? ` (${disturbedPairs} disturbed)` : ""} |`;
   });
   return ["| Variant | Verdict | Time per frame (fastest 5%) | Instructions per frame | Pairs |", "|---|---|---|---|---:|", ...rows, ""].join("\n");
 }
@@ -175,7 +195,9 @@ function main() {
         const [run] = JSON.parse(readFileSync(join(out, "results.json"), "utf8")).runs;
         console.error(
           `${variant} pair ${pair + 1} ${side}: ${run.fastest.frame_ms.toFixed(3)} ms at ${run.fastest.clock_ghz?.toFixed(2) ?? "-"} GHz ` +
-            `(median ${run.frame_p50_ms.toFixed(3)} ms), ${run.instructions_m_per_frame?.toFixed(2) ?? "-"} M instructions`,
+            `(median ${run.frame_p50_ms.toFixed(3)} ms), ${run.instructions_m_per_frame?.toFixed(2) ?? "-"} M instructions, ` +
+            `${run.p_core_pct?.toFixed(0) ?? "-"}% on performance cores, waited ${run.waited_ms_per_frame?.toFixed(2) ?? "-"} ms, ` +
+            `heat ${run.thermal_before ?? "-"} to ${run.thermal_after ?? "-"}${disturbed(run) ? `, DISTURBED: ${run.disturbed.join(", ")}` : ""}`,
         );
         return run;
       });

@@ -226,6 +226,17 @@ struct RunResult {
     cpu_ms_per_frame: f64,
     /// Only with `--unpaced`: see [`fastest_frames`].
     fastest: Option<Fastest>,
+    /// Share of the run's cycles that ran on performance cores (macOS on a real Mac).
+    p_core_pct: Option<f64>,
+    /// Time per frame the process's threads waited for a core: runnable time minus CPU time. The
+    /// kernel counts it in steps of a few milliseconds, so read it over a whole run, not a frame.
+    waited_ms_per_frame: Option<f64>,
+    /// The system's heat level (0 is normal) before the run and after it.
+    thermal_before: Option<u32>,
+    thermal_after: Option<u32>,
+    /// What disturbed the run, from [`disturbance`]; empty is a clean run, absent where the readings
+    /// are not available.
+    disturbed: Option<Vec<&'static str>>,
     /// CPU energy billed to this process over the run divided by its length.
     cpu_w: Option<f64>,
     /// GPU execution time of blur and composite as a share of wall time.
@@ -373,6 +384,35 @@ fn fastest_frames(laps: &[Option<Lap>], cycle: usize) -> Option<Fastest> {
     Some(Fastest { frame_ms: fastest.last()?.ms, clock_ghz: cycles.map(|c| c as f64 / 1e6 / cpu_ms) })
 }
 
+/// A run waited when its threads spent more than this per frame runnable without running. Set from
+/// readings on the M1 Studio (measurements/m1-studio/README.md, "Disturbance").
+const WAITED_MS_PER_FRAME_MAX: f64 = 0.5;
+/// A run left the performance cores when less than this share of its cycles ran on them.
+const P_CORE_PCT_MIN: f64 = 80.0;
+
+/// Why a run cannot be trusted to say what the code costs, from its readings: it waited for a core
+/// (another program had them), it ran off the performance cores, or the heat level rose during it.
+/// Empty is a clean run. A reading that is absent says nothing.
+fn disturbance(
+    p_core_pct: Option<f64>,
+    waited_ms_per_frame: Option<f64>,
+    thermal: (Option<u32>, Option<u32>),
+) -> Vec<&'static str> {
+    let mut why = Vec::new();
+    if waited_ms_per_frame.is_some_and(|w| w > WAITED_MS_PER_FRAME_MAX) {
+        why.push("waited for a core");
+    }
+    if p_core_pct.is_some_and(|p| p < P_CORE_PCT_MIN) {
+        why.push("left the performance cores");
+    }
+    if let (Some(before), Some(after)) = thermal {
+        if after > before {
+            why.push("heat level rose");
+        }
+    }
+    why
+}
+
 fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
@@ -394,6 +434,7 @@ fn run_variant(
 ) -> Result<RunResult> {
     let Baseline { reference, usage_decoded } = baseline;
     let mut blur = Blur::new(variant.config.clone()).with_context(|| format!("variant {}", variant.name))?;
+    let thermal_before = usage::thermal_level();
     let idle_power = idle(args.idle_seconds, sampler);
     for f in frames.iter().take(args.warmup) {
         blur.process_resident(f)?;
@@ -463,11 +504,20 @@ fn run_variant(
     let wall = start.elapsed().as_secs_f64();
     let cpu = cpu_seconds() - cpu0;
     let usage1 = usage::read();
+    let thermal_after = usage::thermal_level();
     let energy = usage1.zip(usage0).and_then(|(b, a)| Some(b.energy_j? - a.energy_j?));
     let end = Instant::now();
     let per_frame = |f: fn(&usage::Usage) -> Option<u64>| {
         usage1.zip(usage0).and_then(|(b, a)| Some((f(&b)? - f(&a)?) as f64 / 1e6 / frames.len() as f64))
     };
+    let p_core_pct = usage1
+        .zip(usage0)
+        .and_then(|(b, a)| Some((b.pcycles? - a.pcycles?) as f64 / (b.cycles? - a.cycles?) as f64 * 100.0));
+    let waited_ms_per_frame = usage1.zip(usage0).and_then(|(b, a)| {
+        Some(((b.runnable_ms? - a.runnable_ms?) - (b.cpu_ms? - a.cpu_ms?)).max(0.0) / frames.len() as f64)
+    });
+    let disturbed = (p_core_pct.is_some() || waited_ms_per_frame.is_some() || thermal_after.is_some())
+        .then(|| disturbance(p_core_pct, waited_ms_per_frame, (thermal_before, thermal_after)));
     let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>()
         + times.capacity() * 8
         + laps.capacity() * std::mem::size_of::<Option<Lap>>()) as f64;
@@ -496,6 +546,11 @@ fn run_variant(
         cpu_pct: cpu / wall * 100.0,
         cpu_ms_per_frame: cpu * 1000.0 / frames.len() as f64,
         fastest: fastest_frames(&laps, variant.config.segmentation.every_n_frames as usize),
+        p_core_pct,
+        waited_ms_per_frame,
+        thermal_before,
+        thermal_after,
+        disturbed,
         cpu_w: energy.map(|e| e / wall),
         gpu_pct: (gpu_n > 0).then(|| gpu_ms / 1000.0 / wall * 100.0),
         frame_p50_ms: percentile(&times, 0.5),
@@ -610,6 +665,9 @@ fn table(report: &Report) -> String {
     }
     let idle: Vec<f64> = report.runs.iter().filter_map(|r| r.idle.as_ref().map(|p| p.chip_w)).collect();
     let mut md = software_note(report).map(|n| format!("{n}\n\n")).unwrap_or_default();
+    if let Some(n) = disturbed_note(report) {
+        md.push_str(&format!("{n}\n\n"));
+    }
     md.push_str(&main);
     if !idle.is_empty() {
         let lo = idle.iter().copied().fold(f64::INFINITY, f64::min);
@@ -636,6 +694,19 @@ fn software_note(report: &Report) -> Option<String> {
             report.gpu_adapter.as_deref().unwrap_or("The GPU adapter")
         )
     })
+}
+
+/// The line above the tables when any run was disturbed: its timings are not the code's alone.
+fn disturbed_note(report: &Report) -> Option<String> {
+    let rows: Vec<String> = report
+        .runs
+        .iter()
+        .filter_map(|r| {
+            let why = r.disturbed.as_ref().filter(|w| !w.is_empty())?;
+            Some(format!("{} (repeat {}): {}", r.variant, r.repeat, why.join(", ")))
+        })
+        .collect();
+    (!rows.is_empty()).then(|| format!("**Disturbed runs.** Their times are not the code's alone, so do not compare them: {}.", rows.join("; ")))
 }
 
 /// Added to the quality loss so a candidate identical to the reference reads above zero:
@@ -974,6 +1045,19 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Intent: the bench marks a run disturbed when it waited, left the performance cores or the heat
+    /// level rose, and marks nothing for a clean run, for cooling or for readings that are absent.
+    #[test]
+    fn a_run_is_disturbed_by_waiting_by_leaving_performance_cores_or_by_heat() {
+        // 99.97% on performance cores and 0.039 ms waited per frame: a baseline run on an M4.
+        assert!(disturbance(Some(99.97), Some(0.039), (Some(0), Some(0))).is_empty());
+        assert_eq!(disturbance(Some(48.7), Some(0.04), (Some(0), Some(0))), ["left the performance cores"]);
+        assert_eq!(disturbance(Some(99.9), Some(2.4), (Some(0), Some(0))), ["waited for a core"]);
+        assert_eq!(disturbance(Some(99.9), Some(0.04), (Some(0), Some(1))), ["heat level rose"]);
+        assert!(disturbance(Some(99.9), Some(0.04), (Some(1), Some(0))).is_empty());
+        assert!(disturbance(None, None, (None, None)).is_empty());
+    }
 
     fn run(cpu_ms_per_frame: f64, instr: f64, mask: f64, output: Option<f64>) -> RunResult {
         RunResult {

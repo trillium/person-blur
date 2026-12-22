@@ -337,6 +337,18 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - Each run records the clock of those fastest frames (cycles over CPU time), and a pair whose two clocks
   differ by more than 2% is left out. Linux and virtual machines report no clock, so there every pair
   counts.
+- On a Mac each run says whether it was disturbed (`disturbed` in `results.json`, empty when clean), from
+  three readings that need no administrator rights: the share of its cycles on performance cores
+  (`p_core_pct`, `ri_pcycles` over `ri_cycles`), the time per frame its threads waited for a core
+  (`waited_ms_per_frame`: `ri_runnable_time` minus CPU time, in mach time units, which the kernel counts
+  in steps of a few milliseconds, so it is read over a whole run), and the heat level before and after
+  (`thermal_before`, `thermal_after`, the notify key `com.apple.system.thermalpressurelevel`, 0 normal).
+  A run is disturbed when it waited more than 0.5 ms a frame, kept under 80% of its cycles on
+  performance cores, or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
+  twice, and never waits for a quiet Mac. A pair with a run still disturbed is left out of the frame
+  times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
+  use every run, since load only adds to them. Only unpaced runs are compared. The thresholds are set
+  from readings on the M4 this was written on and are confirmed on the M1 Studio in the same pull request's checks.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
