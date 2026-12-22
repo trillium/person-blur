@@ -1876,6 +1876,44 @@ fn tract_uses_amx(model: &TypedModel) -> bool {
     model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx))
 }
 
+/// The kernel rows of one AMX depthwise tile, every operand in a register: per row, inputs to X
+/// (one load per entry of the first list), weights to Y (the second), then the multiply-adds
+/// (the third: a name and its index in `fmas`). `at` is the first input and weight, the step from
+/// one load to the next, the steps to the next row's first input and weight, and the row count,
+/// which is not 0.
+#[cfg(target_arch = "aarch64")]
+macro_rules! amx_dw_rows {
+    ($at:expr, $fmas:expr, [$($x:tt)*], [$($y:tt)*], [$($f:ident $i:tt)*]) => {{
+        let (x, k, step, x_next, k_next, rows): (u64, u64, u64, u64, u64, usize) = $at;
+        std::arch::asm!(
+            "2:",
+            $(
+                concat!(".word (0x201000 + 0{x} - ((0{x} >> 4) * 6)) // input ", stringify!($x)),
+                "add {x}, {x}, {step}",
+            )*
+            $(
+                concat!(".word (0x201020 + 0{k} - ((0{k} >> 4) * 6)) // weight ", stringify!($y)),
+                "add {k}, {k}, {step}",
+            )*
+            $(
+                concat!(".word (0x201180 + 0{", stringify!($f), "} - ((0{", stringify!($f), "} >> 4) * 6))"),
+            )*
+            "add {x}, {x}, {x_next}",
+            "add {k}, {k}, {k_next}",
+            "subs {rows}, {rows}, #1",
+            "b.ne 2b",
+            x = inout(reg) x => _,
+            k = inout(reg) k => _,
+            step = in(reg) step,
+            x_next = in(reg) x_next,
+            k_next = in(reg) k_next,
+            rows = inout(reg) rows => _,
+            $($f = in(reg) *$fmas.get_unchecked($i),)*
+            options(nostack),
+        );
+    }};
+}
+
 /// Swaps tract's f32 `Reduce<Mean>` over the leading axes (the height and width of a channel-last
 /// tensor) for [`LeadingMean`]. Returns how many it swapped.
 #[cfg(target_arch = "aarch64")]
@@ -2222,7 +2260,7 @@ impl AmxDepthWiseChw {
         }));
         // 16 values on in memory and one register on.
         let step = 64 + (1u64 << 56);
-        let mut end = [0f32; 80];
+        let mut end = [0f32; 240];
         // SAFETY: the op is only swapped in where tract runs AMX itself. Reads stay in x (the ones
         // that would pass its end go through `end`), writes in the plane of their channel; the
         // lengths are asserted above. Nothing between set and clr returns or unwinds.
@@ -2243,27 +2281,16 @@ impl AmxDepthWiseChw {
                         }
                         let ky0 = (oy == 0) as usize;
                         let rows = 3 - ky0 - (oy == h - 1) as usize;
-                        let mut from = xp.add((oy + ky0 - 1) * w + s - 1);
-                        let mut at = table.add(16 + ky0 * 48) as u64;
-                        for _ in 0..rows {
-                            let mut px = from as u64;
-                            if ch == c - 1 && from.offset_from(x.as_ptr()) as usize + 80 > x.len() {
-                                std::ptr::copy_nonoverlapping(from, end.as_mut_ptr(), 66);
-                                px = end.as_ptr() as u64;
+                        let (mut from, mut stride) = (xp.add((oy + ky0 - 1) * w + s - 1), w);
+                        if ch == c - 1 && from.offset_from(x.as_ptr()) as usize + (rows - 1) * w + 80 > x.len() {
+                            for r in 0..rows {
+                                std::ptr::copy_nonoverlapping(from.add(r * w), end.as_mut_ptr().add(r * 80), 66);
                             }
-                            for _ in 0..5 {
-                                amx::op::<{ amx::LDX }>(px);
-                                px = px.wrapping_add(step);
-                            }
-                            for y in 0..3u64 {
-                                amx::op::<{ amx::LDY }>(at | y << 56);
-                                at += 64;
-                            }
-                            for f in fmas {
-                                amx::fma32(f);
-                            }
-                            from = from.wrapping_add(w);
+                            (from, stride) = (end.as_ptr(), 80);
                         }
+                        let x_next = ((4 * stride) as u64).wrapping_sub(step.wrapping_mul(5));
+                        let at = (from as u64, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
+                        amx_dw_rows!(at, fmas, [0 1 2 3 4], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11]);
                         let mut to = o.add(oy * w + s) as u64;
                         for _ in 0..4 {
                             amx::op::<{ amx::STZ }>(to);
@@ -2552,28 +2579,23 @@ impl FastDepthWiseHwc {
             }));
             // One pixel on in memory and one register on.
             let step = (4 * c) as u64 + (1 << 56);
+            // From past a row's last load to the start of the next row.
+            let x_next = ((4 * self.iw * c) as u64).wrapping_sub(step.wrapping_mul(NX as u64));
+            let k_next = ((4 * KW * c) as u64).wrapping_sub(step.wrapping_mul(KW as u64));
             let mut ox = lo;
             loop {
                 for p in 0..P as u64 {
                     amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | p << 20 | 7 * 64);
                 }
-                let (mut xp, mut kp) = (from.add((ox * SW - self.pl) * c), k);
-                for _ in 0..rows {
-                    let mut at = xp as u64;
-                    for _ in 0..NX {
-                        amx::op::<{ amx::LDX }>(at);
-                        at = at.wrapping_add(step);
+                if rows > 0 {
+                    let at = (from.add((ox * SW - self.pl) * c) as u64, k as u64, step, x_next, k_next, rows);
+                    match NF {
+                        18 => amx_dw_rows!(at, fmas, [0 1 2 3 4 5 6 7], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11 f12 12 f13 13 f14 14 f15 15 f16 16 f17 17]),
+                        20 => amx_dw_rows!(at, fmas, [0 1 2 3 4 5 6 7], [0 1 2 3 4], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11 f12 12 f13 13 f14 14 f15 15 f16 16 f17 17 f18 18 f19 19]),
+                        9 => amx_dw_rows!(at, fmas, [0 1 2 3 4 5 6], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8]),
+                        10 => amx_dw_rows!(at, fmas, [0 1 2 3 4 5 6], [0 1 2 3 4], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9]),
+                        _ => unreachable!("no AMX depthwise tile of this size"),
                     }
-                    let mut at = kp as u64;
-                    for _ in 0..KW {
-                        amx::op::<{ amx::LDY }>(at);
-                        at = at.wrapping_add(step);
-                    }
-                    for f in fmas {
-                        amx::fma32(f);
-                    }
-                    xp = xp.wrapping_add(self.iw * c);
-                    kp = kp.wrapping_add(KW * c);
                 }
                 let mut at = out.add(ox * c) as u64;
                 for _ in 0..P {
@@ -3018,6 +3040,40 @@ unsafe fn transpose_rows8(src: *const f32, k: usize, dst: *mut f32, blocks: usiz
     }
 }
 
+/// Stores the first `rows` rows of tile `v` of Z, `stride` floats apart from `to`, each after a
+/// max with X7 when `max` is set.
+///
+/// # Safety
+/// AMX is on and every row has 16 floats at its place.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn store_tile(to: *mut f32, stride: usize, v: usize, rows: usize, max: bool) {
+    // Each step: `stride` floats on in memory and one row of the tile on.
+    let (mut to, step) = (to as u64 | (v as u64) << 56, (4 * stride) as u64 + (4 << 56));
+    let mut larger = amx::MAX_F32 | (7 * 64) << 10 | (v as u64) << 20;
+    unsafe {
+        if max {
+            for _ in 0..rows {
+                amx::op::<{ amx::VECFP }>(larger);
+                amx::op::<{ amx::STZ }>(to);
+                larger += 4 << 20;
+                to = to.wrapping_add(step);
+            }
+            return;
+        }
+        for _ in 0..rows / 4 {
+            for _ in 0..4 {
+                amx::op::<{ amx::STZ }>(to);
+                to = to.wrapping_add(step);
+            }
+        }
+        for _ in 0..rows % 4 {
+            amx::op::<{ amx::STZ }>(to);
+            to = to.wrapping_add(step);
+        }
+    }
+}
+
 /// Transposes 16 rows of `k` floats, `k` apart, into `k` rows of 16 floats, 32 floats apart: row
 /// `p` is written down column `p` of a tile, then the tile is stored by rows. A last block of
 /// fewer than 16 columns is taken with the ones before it. Uses Y0 and tile 0 of Z.
@@ -3086,7 +3142,8 @@ impl AmxPointwise {
                 for (v, p) in pixels.iter_mut().enumerate().take(tiles) {
                     *p = p.add(if self.hwc_in { v / 2 * 32 * k + v % 2 * 16 } else { v * 16 });
                 }
-                for c0 in (0..n).step_by(16) {
+                // From the last block back: see the end of tile_hwc.
+                for c0 in (0..n).step_by(16).rev() {
                     if self.hwc_out {
                         self.tile_hwc(pixels, stride, p0, tiles, c0, out.as_mut_ptr());
                     } else {
@@ -3114,23 +3171,21 @@ impl AmxPointwise {
                     amx::op::<{ amx::FMA32 }>(amx::SKIP_Y | v << 20 | (4 * 64) << 10);
                 }
             }
-            let part = n - c0 < 16;
-            let mut lanes = [0f32; 16];
+            // The last 8 channels are stored as 16, over the first of the next pixel, which `run`
+            // writes later; only the last pixel of all has none after it.
+            let ends = n - c0 < 16 && p0 + 16 * tiles == self.m;
             for v in 0..tiles {
-                for j in 0..16 {
-                    let row = (4 * j + v) as u64;
-                    if self.max.is_some() {
-                        amx::op::<{ amx::VECFP }>(amx::MAX_F32 | (7 * 64) << 10 | row << 20);
-                    }
-                    let to = out.add((p0 + 16 * v + j) * n + c0);
-                    if part {
-                        // The last 8 channels: a store of 16 would run into the next pixel.
-                        amx::op::<{ amx::STZ }>(lanes.as_mut_ptr() as u64 | row << 56);
-                        std::ptr::copy_nonoverlapping(lanes.as_ptr(), to, 8);
-                    } else {
-                        amx::op::<{ amx::STZ }>(to as u64 | row << 56);
-                    }
+                let rows = if ends && v + 1 == tiles { 15 } else { 16 };
+                store_tile(out.add((p0 + 16 * v) * n + c0), n, v, rows, self.max.is_some());
+            }
+            if ends {
+                let mut lanes = [0f32; 16];
+                let v = tiles - 1;
+                if self.max.is_some() {
+                    amx::op::<{ amx::VECFP }>(amx::MAX_F32 | (7 * 64) << 10 | (60 + v as u64) << 20);
                 }
+                amx::op::<{ amx::STZ }>(lanes.as_mut_ptr() as u64 | (60 + v as u64) << 56);
+                std::ptr::copy_nonoverlapping(lanes.as_ptr(), out.add((self.m - 1) * n + c0), 8);
             }
         }
     }
@@ -3151,19 +3206,20 @@ impl AmxPointwise {
                     amx::op::<{ amx::FMA32 }>(amx::SKIP_X | v << 20 | 4 * 64);
                 }
             }
-            for j in 0..(self.n - c0).min(16) {
-                for v in 0..tiles {
-                    let row = (4 * j + v) as u64;
-                    let at = (c0 + j) * self.m + p0 + 16 * v;
-                    if let Some(add) = add {
-                        amx::op::<{ amx::LDY }>(add.add(at) as u64 | 5 << 56);
-                        amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | row << 20 | 5 * 64);
+            let rows = (self.n - c0).min(16);
+            for v in 0..tiles {
+                let at = c0 * self.m + p0 + 16 * v;
+                if let Some(add) = add {
+                    let mut from = add.add(at) as u64 | 5 << 56;
+                    let mut sum = amx::VECTOR | amx::SKIP_X | (v as u64) << 20 | 5 * 64;
+                    for _ in 0..rows {
+                        amx::op::<{ amx::LDY }>(from);
+                        amx::fma32(sum);
+                        from = from.wrapping_add(4 * self.m as u64);
+                        sum += 4 << 20;
                     }
-                    if self.max.is_some() {
-                        amx::op::<{ amx::VECFP }>(amx::MAX_F32 | (7 * 64) << 10 | row << 20);
-                    }
-                    amx::op::<{ amx::STZ }>(out.add(at) as u64 | row << 56);
                 }
+                store_tile(out.add(at), self.m, v, rows, self.max.is_some());
             }
         }
     }
