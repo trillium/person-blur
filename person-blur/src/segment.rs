@@ -176,6 +176,8 @@ impl SelfieSegmenter {
             }
             swap_in_suffix_bin(&mut model)?;
             #[cfg(target_arch = "aarch64")]
+            use_amx_in_fast_spatial(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_amx_pointwise(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
@@ -4405,6 +4407,13 @@ struct FastSpatialConv {
     kb: Vec<u32>,
     kc: Vec<u32>,
     starts: Vec<(usize, usize)>,
+    /// The constant kernel for [`FastSpatialConv::compute_amx`], as f32 bits: per zone, per block
+    /// of 16 output channels, per tap, the 16 weights. Empty where AMX is not used.
+    #[cfg(target_arch = "aarch64")]
+    amx_weights: Vec<u32>,
+    /// Where each zone starts in `amx_weights`.
+    #[cfg(target_arch = "aarch64")]
+    amx_starts: Vec<usize>,
     cache: TapCache,
 }
 
@@ -4569,6 +4578,10 @@ impl FastSpatialConv {
             kb: Vec::new(),
             kc: Vec::new(),
             starts: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            amx_weights: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            amx_starts: Vec::new(),
             cache: TapCache::default(),
         })
     }
@@ -5374,6 +5387,9 @@ impl FastSpatialConv {
     fn compute(&self, x: &[f32], k: &[f32], b: &[f32]) -> TractResult<Tensor> {
         let in_len = self.ic * self.plane_i;
         ensure!(x.len() == in_len && k.len() == self.oc * self.ic * self.kvol && b.len() == self.oc, "FastSpatialConv input sizes changed");
+        if !self.amx_starts.is_empty() {
+            return self.compute_amx(x, b);
+        }
         ensure!(self.oc % 4 == 0, "FastSpatialConv needs whole groups of four output channels");
         // SAFETY: f32 has no invalid bit patterns; every output point is written by one run
         // (checked when the op was built), every split element below.
@@ -5533,12 +5549,223 @@ impl FastSpatialConv {
     }
 }
 
-/// Splits `8 * n8` values into the even ones and the odd ones, 4 of each per step.
+/// Lets every [`FastSpatialConv`] run on AMX where tract itself runs a matmul of the model there
+/// (see [`FastSpatialConv::compute_amx`]). Returns how many can.
+#[cfg(target_arch = "aarch64")]
+fn use_amx_in_fast_spatial(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
+    let on_amx = |op: &OptMatMul| op.mmm.len() == 1 && op.mmm[0].name().starts_with("apple_amx_mmm_f32");
+    if !model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx)) {
+        return Ok(0);
+    }
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<FastSpatialConv>() else { continue };
+        let konst = |slot: usize| -> Option<Vec<f32>> {
+            let t = model.outlet_fact(*model.nodes[id].inputs.get(slot)?).ok()?.konst.clone()?;
+            Some(t.try_as_plain_ram().ok()?.as_slice::<f32>().ok()?.to_vec())
+        };
+        let (Some(k), Some(b)) = (konst(1), konst(2)) else { continue };
+        if let Some(op) = op.clone().with_amx(&k, &b) {
+            model.nodes[id].op = Box::new(op);
+            swapped += 1;
+        }
+    }
+    Ok(swapped)
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FastSpatialConv {
+    /// Lays out the weights for [`FastSpatialConv::compute_amx`], when its tiles fit this
+    /// convolution: whole blocks of 16 channels, and per run either no fused point or at least 16
+    /// next to each other in the split input. No bias may be -0.0, as a tile starts from
+    /// `0.0 + bias`.
+    fn with_amx(mut self, k: &[f32], b: &[f32]) -> Option<Self> {
+        let runs_fit = self.runs.iter().all(|r| r.fma_end == 0 || (r.fast && r.fma_end >= 16));
+        if !runs_fit
+            || self.oc % 16 != 0
+            || self.hard_swish
+            || k.len() != self.oc * self.ic * self.kvol
+            || b.len() != self.oc
+            || b.iter().any(|b| b.to_bits() == (-0.0f32).to_bits())
+        {
+            return None;
+        }
+        self.amx_weights.clear();
+        self.amx_starts.clear();
+        for kix in &self.zone_kix {
+            self.amx_starts.push(self.amx_weights.len());
+            for c0 in (0..self.oc).step_by(16) {
+                for c in 0..self.ic {
+                    for &ix in kix {
+                        self.amx_weights.extend((c0..c0 + 16).map(|g| k[(g * self.ic + c) * self.kvol + ix].to_bits()));
+                    }
+                }
+            }
+        }
+        Some(self)
+    }
+
+    /// `compute` with the fused points of each run on AMX, in tiles of up to 64 points by 16
+    /// output channels: from the bias, one fused multiply-add per tap in tract's order. The other
+    /// points take tract's separate multiply and add, 16 channels at a time.
+    fn compute_amx(&self, x: &[f32], b: &[f32]) -> TractResult<Tensor> {
+        let in_len = self.ic * self.plane_i;
+        ensure!(x.len() == in_len && b.len() == self.oc && self.oc % 16 == 0, "FastSpatialConv input sizes changed");
+        assert!(self.output.iter().product::<usize>() == self.oc * self.plane_o && self.amx_starts.len() == self.zone_off.len());
+        // SAFETY: f32 has no invalid bit patterns; every output point is written by one run
+        // (checked when the op was built), every split element just below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        // Three values of padding let the last points of a run be loaded as one vector.
+        let mut split_t = unsafe { Tensor::uninitialized::<f32>(&[2 * self.half + 3])? };
+        {
+            let mut sv = split_t.try_as_plain_ram_mut()?;
+            let split = sv.as_slice_mut::<f32>()?;
+            split[2 * self.half - 1..].fill(0.0);
+            let (even, odd) = split.split_at_mut(self.half);
+            let n8 = in_len / 8;
+            // SAFETY: n8 * 8 elements in, n8 * 4 out of each half.
+            unsafe { deinterleave_neon(x.as_ptr(), even.as_mut_ptr(), odd.as_mut_ptr(), n8) };
+            for j in n8 * 8..in_len {
+                if j % 2 == 0 { even[j / 2] = x[j] } else { odd[j / 2] = x[j] }
+            }
+        }
+        {
+            let sv = split_t.try_as_plain_ram()?;
+            let split = sv.as_slice::<f32>()?;
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?.as_mut_ptr();
+            // SAFETY: with_amx made the weights only where tract runs AMX itself. The reads of
+            // every run stay in the input and its writes in the output (checked at build), so
+            // those of the fast runs in the split halves. Nothing between set and clr returns
+            // or unwinds.
+            unsafe {
+                amx::set();
+                for c0 in (0..self.oc).step_by(16) {
+                    let (bias, o) = (b.as_ptr().add(c0), o.add(c0 * self.plane_o));
+                    // Y7 holds the biases throughout.
+                    amx::op::<{ amx::LDY }>(bias as u64 | 7 << 56);
+                    for r in &self.runs {
+                        let taps = self.zone_off[r.zone].len();
+                        let w = self.amx_weights.as_ptr().cast::<f32>().add(self.amx_starts[r.zone] + c0 * taps);
+                        let o = o.offset(r.out);
+                        if !r.fast {
+                            for i in 0..r.len as isize {
+                                let from = x.as_ptr().offset(r.center + i * r.in_stride);
+                                self.points16::<1>(from, &self.zone_off[r.zone], w, bias, o.offset(i * r.out_stride));
+                            }
+                            continue;
+                        }
+                        let (from, off) = (split.as_ptr().offset(r.center >> 1), &self.zone_split[r.zone]);
+                        let mut i = 0;
+                        while i < r.fma_end {
+                            // Blocks of 16 points; the last one ends at the last fused point, over
+                            // points the one before it may have written, with the same values.
+                            let at: [usize; 4] = std::array::from_fn(|v| (i + 16 * v).min(r.fma_end - 16));
+                            let tiles = (r.fma_end - i).div_ceil(16).min(4);
+                            self.tile16(from, off, w, at, tiles, o);
+                            i += 64;
+                        }
+                        let mut i = r.fma_end;
+                        while i < r.len {
+                            let (from, o) = (from.add(i), o.add(i));
+                            i += match r.len - i {
+                                1 => self.points16::<1>(from, off, w, bias, o),
+                                2 => self.points16::<2>(from, off, w, bias, o),
+                                3 => self.points16::<3>(from, off, w, bias, o),
+                                _ => self.points16::<4>(from, off, w, bias, o),
+                            };
+                        }
+                    }
+                }
+                amx::clr();
+            }
+        }
+        Ok(out)
+    }
+
+    /// 16 output channels of the 16 points from each of `at[..tiles]`, the biases in Y7. All four
+    /// places are read, so those past `tiles` must be readable too.
+    #[inline(always)]
+    unsafe fn tile16(&self, from: *const f32, off: &[isize], w: *const f32, at: [usize; 4], tiles: usize, out: *mut f32) {
+        unsafe {
+            for v in 0..4u64 {
+                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Z | v << 20 | 7 * 64);
+            }
+            // Added to a tap's address: the block's place and its X register.
+            let place: [u64; 4] = std::array::from_fn(|v| (4 * at[v]) as u64 | (v as u64) << 56);
+            for (t, &o) in off.iter().enumerate() {
+                amx::op::<{ amx::LDY }>(w.add(16 * t) as u64);
+                let p = from.offset(o) as u64;
+                for place in place {
+                    amx::op::<{ amx::LDX }>(p + place);
+                }
+                for v in 0..4u64 {
+                    amx::op::<{ amx::FMA32 }>(v << 20 | v << 16);
+                }
+            }
+            for (v, at) in at.iter().enumerate().take(tiles) {
+                for j in 0..16 {
+                    amx::op::<{ amx::STZ }>(out.add(j * self.plane_o + at) as u64 | ((4 * j + v) as u64) << 56);
+                }
+            }
+        }
+    }
+
+    /// 16 output channels of the `P` points (at most 4) from `from`, each tap a separate multiply
+    /// then add. More than one point reads four values per tap. Returns `P`.
+    #[inline(always)]
+    unsafe fn points16<const P: usize>(&self, from: *const f32, off: &[isize], w: *const f32, bias: *const f32, out: *mut f32) -> usize {
+        use std::arch::aarch64::*;
+        unsafe {
+            let four = |p: *const f32| [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))];
+            let mut acc = [four(bias); P];
+            for (t, &o) in off.iter().enumerate() {
+                let k = four(w.add(16 * t));
+                let x = if P == 1 { vld1q_dup_f32(from.offset(o)) } else { vld1q_f32(from.offset(o)) };
+                for (p, acc) in acc.iter_mut().enumerate() {
+                    for (a, k) in acc.iter_mut().zip(k) {
+                        let product = match p {
+                            0 => vmulq_laneq_f32::<0>(k, x),
+                            1 => vmulq_laneq_f32::<1>(k, x),
+                            2 => vmulq_laneq_f32::<2>(k, x),
+                            _ => vmulq_laneq_f32::<3>(k, x),
+                        };
+                        *a = vaddq_f32(*a, product);
+                    }
+                }
+            }
+            for (p, acc) in acc.iter().enumerate() {
+                let mut to = out.add(p);
+                for a in acc {
+                    vst1q_lane_f32::<0>(to, *a);
+                    vst1q_lane_f32::<1>(to.add(self.plane_o), *a);
+                    vst1q_lane_f32::<2>(to.add(2 * self.plane_o), *a);
+                    vst1q_lane_f32::<3>(to.add(3 * self.plane_o), *a);
+                    to = to.wrapping_add(4 * self.plane_o);
+                }
+            }
+        }
+        P
+    }
+}
+
+/// Splits `8 * n8` values into the even ones and the odd ones, 16 and then 4 of each per step.
 #[cfg(target_arch = "aarch64")]
 unsafe fn deinterleave_neon(src: *const f32, even: *mut f32, odd: *mut f32, n8: usize) {
     use std::arch::aarch64::*;
     unsafe {
-        for j in 0..n8 {
+        for j in 0..n8 / 4 {
+            let v: [float32x4x2_t; 4] = std::array::from_fn(|i| vld2q_f32(src.add(32 * j + 8 * i)));
+            let (e, o) = (even.add(16 * j), odd.add(16 * j));
+            for (i, v) in v.iter().enumerate() {
+                vst1q_f32(e.add(4 * i), v.0);
+            }
+            for (i, v) in v.iter().enumerate() {
+                vst1q_f32(o.add(4 * i), v.1);
+            }
+        }
+        for j in n8 / 4 * 4..n8 {
             let v = vld2q_f32(src.add(8 * j));
             vst1q_f32(even.add(4 * j), v.0);
             vst1q_f32(odd.add(4 * j), v.1);
@@ -9329,6 +9556,67 @@ mod tests {
                     let (a, b) = (bits(a), bits(b));
                     let first = a.iter().zip(&b).position(|(a, b)| a != b);
                     assert!(first.is_none(), "{w}x{h} case {case}, matmul {i} differs first at {first:?}: {:?} {:?}", first.map(|f| f32::from_bits(a[f])), first.map(|f| f32::from_bits(b[f])));
+                }
+            }
+        }
+    }
+
+    /// The first conv on AMX and on NEON gives tract's own to the bit, at sizes whose rows end in
+    /// different places of the tiles. tract lowers it another way at some small sizes.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn fast_spatial_amx_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        for (w, h) in [(256usize, 144usize), (192, 112), (128, 80), (144, 256), (320, 176), (208, 256)] {
+            let mut sized = proto.clone();
+            retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (w, h)).unwrap();
+            let model = onnx_loader()
+                .model_for_proto_model(&sized)
+                .unwrap()
+                .with_input_fact(0, f32::fact([1, 3, h, w]).into())
+                .unwrap()
+                .into_optimized()
+                .unwrap();
+            let Some(conv) = model.nodes.iter().find(|n| n.op.name() == "DirectSpatialConv").map(|n| n.id) else {
+                assert!((w, h) != (256, 144), "tract runs the first conv another way");
+                continue;
+            };
+            let on_amx = model.nodes.iter().any(|n| n.op.info().unwrap().join(" ").contains("apple_amx_mmm_f32"));
+            let mut fast = model.clone();
+            assert_eq!(swap_in_fast_spatial(&sized, &mut fast).unwrap(), 1);
+            let mut amx = fast.clone();
+            let swapped = use_amx_in_fast_spatial(&mut amx).unwrap();
+            eprintln!("{w}x{h}: {swapped} first conv on AMX");
+            assert!(swapped == on_amx as usize, "{w}x{h}");
+            let plans = [model, fast, amx].map(|mut m| {
+                m.select_output_outlets(&[OutletId::new(conv, 0)]).unwrap();
+                m.into_runnable().unwrap()
+            });
+            let mut seed = 0x2545f4914f6cdd1du64;
+            for case in 0..5 {
+                let v: Vec<f32> = (0..3 * h * w)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        match case {
+                            0 => 0.0,
+                            1 => (seed % 1000) as f32 / 999.0,
+                            2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                            3 => (seed as i32) as f32 / 2.0e5,
+                            _ => f32::from_bits((seed as u32 & 0x807f_ffff) | 0x3c00_0000 | ((seed >> 40) as u32 & 0x0f80_0000)),
+                        }
+                    })
+                    .collect();
+                let input = tract_ndarray::Array4::from_shape_vec((1, 3, h, w), v).unwrap().into_tensor();
+                let [want, neon, amx] = [0, 1, 2].map(|i: usize| {
+                    let out = plans[i].run(tvec!(input.clone().into())).unwrap().remove(0);
+                    out.to_plain_array_view::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                });
+                for (name, got) in [("NEON", neon), ("AMX", amx)] {
+                    assert_eq!(got.len(), want.len());
+                    let first = want.iter().zip(&got).position(|(a, b)| a != b);
+                    assert!(first.is_none(), "{w}x{h} case {case}: {name} differs first at {first:?}");
                 }
             }
         }
