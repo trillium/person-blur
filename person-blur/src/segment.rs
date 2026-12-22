@@ -182,6 +182,10 @@ impl SelfieSegmenter {
             #[cfg(target_arch = "aarch64")]
             swap_in_amx_depthwise_chw(&proto, &mut model)?;
             #[cfg(target_arch = "aarch64")]
+            swap_in_leading_mean(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
+            swap_in_amx_add_scaled(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_amx_pointwise(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
@@ -1354,6 +1358,41 @@ unsafe fn unrolled_sum_of_sum_avx(a: *const f32, b: *const f32, n: usize) -> f32
     s
 }
 
+/// [`unrolled_sum`] over `a[i] + b[i]`: its eight partial sums are the lanes of two registers.
+#[cfg(target_arch = "aarch64")]
+unsafe fn unrolled_sum_of_sum_neon(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (mut p0, mut p4) = (vdupq_n_f32(0.0), vdupq_n_f32(0.0));
+        let v = |i: usize| vaddq_f32(vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+        let mut i = 0;
+        while i + 32 <= n {
+            let v: [float32x4_t; 8] = std::array::from_fn(|j| v(i + 4 * j));
+            for j in 0..4 {
+                p0 = vaddq_f32(p0, v[2 * j]);
+                p4 = vaddq_f32(p4, v[2 * j + 1]);
+            }
+            i += 32;
+        }
+        while i + 8 <= n {
+            p0 = vaddq_f32(p0, v(i));
+            p4 = vaddq_f32(p4, v(i + 4));
+            i += 8;
+        }
+        let mut pairs = [0.0f32; 4];
+        vst1q_f32(pairs.as_mut_ptr(), vaddq_f32(p0, p4));
+        let mut s = 0.0f32;
+        for q in pairs {
+            s += q;
+        }
+        while i < n {
+            s += *a.add(i) + *b.add(i);
+            i += 1;
+        }
+        s
+    }
+}
+
 impl Op for MeanOfSum {
     fn name(&self) -> StaticName {
         "MeanOfSum".into()
@@ -1369,7 +1408,8 @@ impl EvalOp for MeanOfSum {
         let (a, b) = args_2!(inputs);
         let bin = OwnedBin { kind: BinKind::Add, shape: self.shape.clone() };
         let m = &self.mean;
-        if !has_avx() || !bin.natural(&a) || !bin.natural(&b) || a.len() != m.rows * m.row {
+        let vectors = has_avx() || cfg!(target_arch = "aarch64");
+        if !vectors || !bin.natural(&a) || !bin.natural(&b) || a.len() != m.rows * m.row {
             let sum = bin.eval(&EvalContext::out_of_plan(), tvec!(a, b))?;
             return m.eval(&EvalContext::out_of_plan(), sum);
         }
@@ -1385,8 +1425,11 @@ impl EvalOp for MeanOfSum {
                 #[cfg(target_arch = "x86_64")]
                 // SAFETY: AVX is present; row `r` lies within both inputs.
                 let sum = unsafe { unrolled_sum_of_sum_avx(x.as_ptr().add(r * m.row), y.as_ptr().add(r * m.row), m.row) };
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: row `r` lies within both inputs.
+                let sum = unsafe { unrolled_sum_of_sum_neon(x.as_ptr().add(r * m.row), y.as_ptr().add(r * m.row), m.row) };
                 // Not reached: has_avx() is false off x86-64.
-                #[cfg(not(target_arch = "x86_64"))]
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                 let sum = {
                     let _ = r;
                     0.0f32
@@ -1569,6 +1612,9 @@ fn swap_in_suffix_bin(model: &mut TypedModel) -> Result<usize> {
         let kind = match model.nodes[id].op.name().as_ref() {
             "Add" => BinKind::Add,
             "Mul" => BinKind::Mul,
+            // The same operation; its loop calls tract's kernel once per repeat of `b`.
+            "OptAddUnicast" if cfg!(target_arch = "aarch64") => BinKind::Add,
+            "OptMulUnicast" if cfg!(target_arch = "aarch64") => BinKind::Mul,
             _ => continue,
         };
         let node = &model.nodes[id];
@@ -1610,6 +1656,40 @@ struct SuffixBin {
     b: Vec<usize>,
 }
 
+/// `out[i] = a[i] op b[i % b.len()]` for `i < n`, 16 values of `b` at a time over every repeat.
+///
+/// # Safety
+/// `out` (which may be `a`) and `a` hold `n` floats, `n` is a multiple of `b.len()`, and that is a
+/// multiple of 16.
+#[cfg(target_arch = "aarch64")]
+unsafe fn suffix_bin_neon(kind: BinKind, out: *mut f32, a: *const f32, b: &[f32], n: usize) {
+    use std::arch::aarch64::*;
+    #[inline(always)]
+    unsafe fn block<const MUL: bool>(out: *mut f32, a: *const f32, b: *const f32, period: usize, repeats: usize) {
+        unsafe {
+            let bv: [float32x4_t; 4] = std::array::from_fn(|v| vld1q_f32(b.add(4 * v)));
+            let (mut out, mut a) = (out, a);
+            for _ in 0..repeats {
+                let x: [float32x4_t; 4] = std::array::from_fn(|v| vld1q_f32(a.add(4 * v)));
+                for v in 0..4 {
+                    vst1q_f32(out.add(4 * v), if MUL { vmulq_f32(x[v], bv[v]) } else { vaddq_f32(x[v], bv[v]) });
+                }
+                a = a.wrapping_add(period);
+                out = out.wrapping_add(period);
+            }
+        }
+    }
+    let period = b.len();
+    for j in (0..period).step_by(16) {
+        unsafe {
+            match kind {
+                BinKind::Add => block::<false>(out.add(j), a.add(j), b.as_ptr().add(j), period, n / period),
+                BinKind::Mul => block::<true>(out.add(j), a.add(j), b.as_ptr().add(j), period, n / period),
+            }
+        }
+    }
+}
+
 impl Op for SuffixBin {
     fn name(&self) -> StaticName {
         "SuffixBin".into()
@@ -1642,6 +1722,15 @@ impl EvalOp for SuffixBin {
             let mut a = a.into_tensor();
             {
                 let mut av = a.try_as_plain_ram_mut()?;
+                #[cfg(target_arch = "aarch64")]
+                if period % 16 == 0 {
+                    let d = av.as_slice_mut::<f32>()?;
+                    let (p, n) = (d.as_mut_ptr(), d.len());
+                    // SAFETY: n floats at p, a whole number of periods (the shapes checked above).
+                    unsafe { suffix_bin_neon(k, p, p, bs, n) };
+                    drop(av);
+                    return Ok(tvec!(a.into_tvalue()));
+                }
                 for chunk in av.as_slice_mut::<f32>()?.chunks_exact_mut(period) {
                     for (d, y) in chunk.iter_mut().zip(bs) {
                         *d = k.apply(*d, *y);
@@ -1655,6 +1744,14 @@ impl EvalOp for SuffixBin {
         {
             let av = a.try_as_plain_ram()?;
             let mut ov = out.try_as_plain_ram_mut()?;
+            #[cfg(target_arch = "aarch64")]
+            if period % 16 == 0 {
+                let (o, x) = (ov.as_slice_mut::<f32>()?, av.as_slice::<f32>()?);
+                // SAFETY: both hold the same whole number of periods (the shapes checked above).
+                unsafe { suffix_bin_neon(k, o.as_mut_ptr(), x.as_ptr(), bs, x.len()) };
+                drop(ov);
+                return Ok(tvec!(out.into_tvalue()));
+            }
             for (o, x) in ov.as_slice_mut::<f32>()?.chunks_exact_mut(period).zip(av.as_slice::<f32>()?.chunks_exact(period)) {
                 for ((o, x), y) in o.iter_mut().zip(x).zip(bs) {
                     *o = k.apply(*x, *y);
@@ -1777,6 +1874,278 @@ fn tract_uses_amx(model: &TypedModel) -> bool {
     use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
     let on_amx = |op: &OptMatMul| op.mmm.len() == 1 && op.mmm[0].name().starts_with("apple_amx_mmm_f32");
     model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx))
+}
+
+/// Swaps tract's f32 `Reduce<Mean>` over the leading axes (the height and width of a channel-last
+/// tensor) for [`LeadingMean`]. Returns how many it swapped.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_leading_mean(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::nn::{Reduce, Reducer};
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        let Some(op) = node.op_as::<Reduce>() else { continue };
+        if op.reducer != Reducer::Mean || node.inputs.len() != 1 {
+            continue;
+        }
+        let (input, out) = (model.outlet_fact(node.inputs[0])?, &node.outputs[0].fact);
+        let Some(shape) = input.shape.as_concrete() else { continue };
+        let k = op.axes.len();
+        if input.datum_type != f32::datum_type() || out.datum_type != f32::datum_type() || k == 0 || k >= shape.len() || op.axes.iter().enumerate().any(|(i, &a)| i != a) {
+            continue;
+        }
+        let (rows, inner): (usize, usize) = (shape[..k].iter().product(), shape[k..].iter().product());
+        let output: Vec<usize> = shape.iter().enumerate().map(|(i, &d)| if i < k { 1 } else { d }).collect();
+        if rows == 0 || inner == 0 || inner % 16 != 0 || out.shape.as_concrete() != Some(&output[..]) {
+            continue;
+        }
+        model.nodes[id].op = Box::new(LeadingMean { rows, inner, output });
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// The mean over `rows` of each of `inner` columns, as tract computes it: running sums from 0.0
+/// over blocks of `32768 / inner` rows, their sum from 0.0 in order, then one multiply by
+/// `inner as f32 / (rows * inner) as f32`.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct LeadingMean {
+    rows: usize,
+    inner: usize,
+    output: Vec<usize>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Op for LeadingMean {
+    fn name(&self) -> StaticName {
+        "LeadingMean".into()
+    }
+
+    op_as_typed_op!();
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EvalOp for LeadingMean {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        use std::arch::aarch64::*;
+        let (rows, inner) = (self.rows, self.inner);
+        ensure!(inputs[0].strides() == &*Tensor::natural_strides(inputs[0].shape()), "LeadingMean input is not contiguous");
+        let xv = inputs[0].try_as_plain_ram()?;
+        let x = xv.as_slice::<f32>()?;
+        ensure!(x.len() == rows * inner && inner % 16 == 0, "LeadingMean input size changed");
+        let norm = inner as f32 / x.len() as f32;
+        let block = (32768 / inner).max(1);
+        // SAFETY: f32 has no invalid bit patterns, and every output is written below.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        {
+            let mut ov = out.try_as_plain_ram_mut()?;
+            let o = ov.as_slice_mut::<f32>()?;
+            for c in (0..inner).step_by(16) {
+                // SAFETY: row r < rows, columns c..c + 16 of inner, checked above.
+                unsafe {
+                    let mut total = [vdupq_n_f32(0.0); 4];
+                    for lo in (0..rows).step_by(block) {
+                        let mut sum = [vdupq_n_f32(0.0); 4];
+                        let mut p = x.as_ptr().add(lo * inner + c);
+                        for _ in lo..(lo + block).min(rows) {
+                            for (v, s) in sum.iter_mut().enumerate() {
+                                *s = vaddq_f32(*s, vld1q_f32(p.add(4 * v)));
+                            }
+                            p = p.wrapping_add(inner);
+                        }
+                        for (t, s) in total.iter_mut().zip(sum) {
+                            *t = vaddq_f32(*t, s);
+                        }
+                    }
+                    for (v, t) in total.iter().enumerate() {
+                        vst1q_f32(o.as_mut_ptr().add(c + 4 * v), vmulq_n_f32(*t, norm));
+                    }
+                }
+            }
+        }
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TypedOp for LeadingMean {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
+
+/// Folds a multiply of blocks of `x` by one scalar each (tract's `OptBinByScalar`), read only by
+/// an [`OwnedBin`] add of `p`, into one [`AmxAddScaled`], where tract uses AMX. Returns how many
+/// it folded.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_amx_add_scaled(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::binary::OptBinByScalar;
+    use tract_onnx::tract_core::tract_linalg::BinOp;
+    if !tract_uses_amx(model) {
+        return Ok(0);
+    }
+    let mut folded = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        if !node.op_as::<OptBinByScalar>().is_some_and(|op| matches!(op.linalg_op, BinOp::Mul)) || node.inputs.len() != 2 {
+            continue;
+        }
+        let product = OutletId::new(id, 0);
+        let readers = &node.outputs[0].successors;
+        if readers.len() != 1 || model.outputs.contains(&product) {
+            continue;
+        }
+        let add = readers[0].node;
+        let Some(op) = model.nodes[add].op_as::<OwnedBin>().filter(|op| op.kind == BinKind::Add) else { continue };
+        let shape = op.shape.clone();
+        let p = model.nodes[add].inputs[1 - readers[0].slot];
+        let (x, s) = (node.inputs[0], node.inputs[1]);
+        let len: usize = shape.iter().product();
+        let of_shape = |o: OutletId| model.outlet_fact(o).is_ok_and(|f| f.datum_type == f32::datum_type() && f.shape.as_concrete() == Some(&shape[..]));
+        // One scalar per block: the leading axes as x has them, then ones.
+        let s_fact = model.outlet_fact(s)?;
+        let Some(ss) = s_fact.shape.as_concrete() else { continue };
+        let blocks: usize = ss.iter().product();
+        let lead = ss.len() - ss.iter().rev().take_while(|&&d| d == 1).count();
+        if s_fact.datum_type != f32::datum_type()
+            || !of_shape(p)
+            || !of_shape(x)
+            || ss.len() != shape.len()
+            || ss[..lead] != shape[..lead]
+            || blocks == 0
+            || len / blocks % 64 != 0
+        {
+            continue;
+        }
+        for (slot, i) in [x, s].into_iter().enumerate() {
+            model.nodes[i.node].outputs[i.slot].successors.retain(|r| *r != InletId::new(id, slot));
+        }
+        model.nodes[id].inputs.clear();
+        model.nodes[id].outputs[0].successors.clear();
+        for (slot, i) in [p, x, s].into_iter().enumerate() {
+            model.add_edge(i, InletId::new(add, slot))?;
+        }
+        model.nodes[add].op = Box::new(AmxAddScaled { shape });
+        folded += 1;
+    }
+    if folded > 0 {
+        model.compact()?;
+    }
+    Ok(folded)
+}
+
+/// `p + x * s`, a multiply and then an add as tract does them one after the other, with one value
+/// of `s` per block of `x`, on AMX. Inputs are `[p, x, s]`; writes into `p` or `x` when it owns one.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct AmxAddScaled {
+    shape: Vec<usize>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl AmxAddScaled {
+    /// # Safety
+    /// The processor has AMX; `out`, `p` and `x` hold `block * s.len()` floats (`out` may be
+    /// either of the others) and `block` is a multiple of 64.
+    unsafe fn run(out: *mut f32, p: *const f32, x: *const f32, s: &[f32], block: usize) {
+        // 16 values on in memory and one register on.
+        let step = 64 + (1u64 << 56);
+        let fmas: [u64; 8] = std::hint::black_box(std::array::from_fn(|i| {
+            let v = (i % 4) as u64;
+            let product = amx::VECTOR | amx::SKIP_Z | v << 20 | (v * 64) << 10 | 7 * 64;
+            let sum = amx::VECTOR | amx::SKIP_X | v << 20 | v * 64;
+            if i < 4 { product } else { sum }
+        }));
+        unsafe {
+            amx::set();
+            for (b, s) in s.iter().enumerate() {
+                let scale = [*s; 16];
+                amx::op::<{ amx::LDY }>(scale.as_ptr() as u64 | 7 << 56);
+                for i in (b * block..(b + 1) * block).step_by(64) {
+                    let (mut xa, mut pa, mut oa) = (x.add(i) as u64, p.add(i) as u64, out.add(i) as u64);
+                    for _ in 0..4 {
+                        amx::op::<{ amx::LDX }>(xa);
+                        amx::op::<{ amx::LDY }>(pa);
+                        xa = xa.wrapping_add(step);
+                        pa = pa.wrapping_add(step);
+                    }
+                    for f in fmas {
+                        amx::fma32(f);
+                    }
+                    for _ in 0..4 {
+                        amx::op::<{ amx::STZ }>(oa);
+                        oa = oa.wrapping_add(step);
+                    }
+                }
+            }
+            amx::clr();
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Op for AmxAddScaled {
+    fn name(&self) -> StaticName {
+        "AmxAddScaled".into()
+    }
+
+    op_as_typed_op!();
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EvalOp for AmxAddScaled {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let (p, x, s) = args_3!(inputs);
+        let bin = OwnedBin { kind: BinKind::Add, shape: self.shape.clone() };
+        let n: usize = self.shape.iter().product();
+        ensure!(bin.natural(&p) && bin.natural(&x) && s.strides() == &*Tensor::natural_strides(s.shape()), "AmxAddScaled inputs changed");
+        let sv = s.try_as_plain_ram()?;
+        let ss = sv.as_slice::<f32>()?;
+        ensure!(!ss.is_empty() && n % ss.len() == 0 && n / ss.len() % 64 == 0, "AmxAddScaled scale changed");
+        let block = n / ss.len();
+        // The output buffer: `p` or `x` when owned (each value is read before it is written).
+        // SAFETY for the calls of run: only swapped in where tract runs AMX itself, and every
+        // buffer holds the n floats of `shape`. f32 has no invalid bit patterns.
+        let (mut dst, other, dst_is_p) = if p.is_exclusive() {
+            (p.into_tensor(), x, true)
+        } else if x.is_exclusive() {
+            (x.into_tensor(), p, false)
+        } else {
+            let mut out = unsafe { Tensor::uninitialized::<f32>(&self.shape)? };
+            {
+                let (pv, xv) = (p.try_as_plain_ram()?, x.try_as_plain_ram()?);
+                let (p, x) = (pv.as_slice::<f32>()?, xv.as_slice::<f32>()?);
+                let mut ov = out.try_as_plain_ram_mut()?;
+                unsafe { Self::run(ov.as_slice_mut::<f32>()?.as_mut_ptr(), p.as_ptr(), x.as_ptr(), ss, block) };
+            }
+            return Ok(tvec!(out.into_tvalue()));
+        };
+        {
+            let ov = other.try_as_plain_ram()?;
+            let o = ov.as_slice::<f32>()?.as_ptr();
+            let mut dv = dst.try_as_plain_ram_mut()?;
+            let d = dv.as_slice_mut::<f32>()?.as_mut_ptr();
+            let (p, x) = if dst_is_p { (d as *const f32, o) } else { (o, d as *const f32) };
+            unsafe { Self::run(d, p, x, ss, block) };
+        }
+        Ok(tvec!(dst.into_tvalue()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TypedOp for AmxAddScaled {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.shape)))
+    }
+
+    as_op!();
 }
 
 /// Swaps tract's channel-first 3x3 depthwise convolutions (stride 1, one pixel of padding all
@@ -10064,6 +10433,87 @@ mod tests {
                 assert!(bits(a) == bits(b), "case {case}, depthwise {i} differs");
                 assert!(bits(a) == bits(&c[i]), "case {case}, depthwise {i} differs on AMX");
             }
+        }
+    }
+
+    /// The element-wise passes written for arm64 give the values of tract's ops to the bit, with
+    /// inputs owned and shared.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm64_elementwise_passes_match_tract_to_the_bit() {
+        use tract_onnx::tract_core::ops::binary::BinMiniOp;
+        use tract_onnx::tract_core::ops::math::{Add, Mul};
+        use tract_onnx::tract_core::ops::nn::{Reduce, Reducer};
+        let mut seed = 0x9e3779b9u32;
+        let mut tensor = |shape: &[usize]| -> Tensor {
+            let v: Vec<f32> = (0..shape.iter().product())
+                .map(|_: usize| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    match seed % 5 {
+                        0 => -0.0,
+                        1 => 0.0,
+                        _ => (seed as i32) as f32 / 3.0e8,
+                    }
+                })
+                .collect();
+            Tensor::from_shape(shape, &v).unwrap()
+        };
+        let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        let ctx = EvalContext::out_of_plan();
+        let dt = f32::datum_type();
+        for shape in [[36usize, 64, 16], [9, 16, 96], [9, 16, 128], [3, 5, 32]] {
+            let (x, s) = (tensor(&shape), tensor(&[1, 1, shape[2]]));
+            for kind in [BinKind::Add, BinKind::Mul] {
+                let args = || (x.clone().into_tvalue(), s.clone().into_tvalue());
+                let (a, b) = args();
+                let want = if kind == BinKind::Add { Add.eval(a, b, dt) } else { Mul.eval(a, b, dt) }.unwrap();
+                let op = SuffixBin { kind, a: shape.to_vec(), b: vec![1, 1, shape[2]] };
+                let shared = x.clone().into_tvalue();
+                for (name, a) in [("owned", x.clone().into_tvalue()), ("shared", shared.clone())] {
+                    let got = op.eval(&ctx, tvec!(a, s.clone().into_tvalue())).unwrap();
+                    assert!(bits(&got[0]) == bits(&want), "{kind:?} {shape:?} {name}");
+                }
+                assert!(bits(&shared) == bits(&x), "a shared input was written to");
+            }
+            let reduce = Reduce::new(tvec![0, 1], Reducer::Mean);
+            let want = reduce.eval(&ctx, tvec!(x.clone().into_tvalue())).unwrap();
+            let op = LeadingMean { rows: shape[0] * shape[1], inner: shape[2], output: vec![1, 1, shape[2]] };
+            let got = op.eval(&ctx, tvec!(x.clone().into_tvalue())).unwrap();
+            assert_eq!(got[0].shape(), want[0].shape());
+            assert!(bits(&got[0]) == bits(&want[0]), "mean {shape:?}");
+        }
+        for shape in [[16usize, 72, 128], [24, 18, 32], [5, 3, 4], [3, 7, 5]] {
+            let (a, b) = (tensor(&shape), tensor(&shape));
+            let mean = FastMean { rows: shape[0], row: shape[1] * shape[2], output: vec![shape[0], 1, 1] };
+            let sum = Add.eval(a.clone().into_tvalue(), b.clone().into_tvalue(), dt).unwrap();
+            let want = Reduce::new(tvec![1, 2], Reducer::Mean).eval(&ctx, tvec!(sum.into_tvalue())).unwrap();
+            let got = MeanOfSum { mean, shape: shape.to_vec() }.eval(&ctx, tvec!(a.into_tvalue(), b.into_tvalue())).unwrap();
+            assert!(bits(&got[0]) == bits(&want[0]), "mean of a sum {shape:?}");
+        }
+        // The AMX pass, only where the model's own graph would use it.
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let mut model = onnx_loader().model_for_proto_model(&sized).unwrap().with_input_fact(0, f32::fact([1, 3, 144, 256]).into()).unwrap().into_optimized().unwrap();
+        if !tract_uses_amx(&model) {
+            return;
+        }
+        swap_in_owned_bin(&mut model).unwrap();
+        assert_eq!(swap_in_amx_add_scaled(&mut model).unwrap(), 3);
+        for (shape, scales) in [([16usize, 72, 128], [16usize, 1, 1]), ([24, 18, 32], [24, 1, 1]), ([2, 4, 64], [2, 4, 1])] {
+            let (p, x, s) = (tensor(&shape), tensor(&shape), tensor(&scales));
+            let v = |t: &Tensor| t.clone().into_tvalue();
+            let want = Add.eval(v(&p), Mul.eval(v(&x), v(&s), dt).unwrap().into_tvalue(), dt).unwrap();
+            let op = AmxAddScaled { shape: shape.to_vec() };
+            let (ps, xs) = (v(&p), v(&x));
+            for (name, p, x) in [("p owned", v(&p), xs.clone()), ("x owned", ps.clone(), v(&x)), ("shared", ps.clone(), xs.clone())] {
+                let got = op.eval(&ctx, tvec!(p, x, v(&s))).unwrap();
+                let first = bits(&got[0]).iter().zip(&bits(&want)).position(|(a, b)| a != b);
+                assert!(first.is_none(), "scaled add {shape:?} {name}: differs first at {first:?}");
+            }
+            assert!(bits(&ps) == bits(&p) && bits(&xs) == bits(&x), "a shared input was written to");
         }
     }
 
