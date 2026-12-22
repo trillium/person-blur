@@ -311,6 +311,12 @@ Masks and output frames hash the same as main's over the clip on this Mac (600 G
 frames, mask 256, 192 and 128), and over 30 frames on x86_64 and arm64 Linux with a software GPU,
 where none of the AMX code runs.
 
+Timed in turn with main (`scripts/bench-ab.mjs`), the GPU backend ran faster in all 60 pairs:
+the fastest frames took 42% less time on this Mac (the model 48% less, the median frame 3.88 to
+2.35 ms) and 44% less on the Studio's M1 Max. Both still read unsettled. The clock filter left out
+every pair, because AMX work lowers the cycles per CPU millisecond the filter reads (2.84 against
+3.01 GHz here). The CPU backend, where the model is a small share of the frame, read 6.0% faster.
+
 Most of the gain is Apple's AMX unit, the matrix coprocessor tract's own `apple_amx_mmm_f32` kernels
 use. Each AMX op is swapped in only where tract picks that kernel for the model (`tract_uses_amx`),
 so Linux arm64, a virtual Mac and qemu keep the NEON paths. AMX is undocumented: the instruction
