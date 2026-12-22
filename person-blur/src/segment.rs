@@ -6810,6 +6810,21 @@ impl Taps {
         fits.then_some([odd[0], odd[1], even[0], even[1]])
     }
 
+    /// `[near, far]` for an exact 2x upsample where outputs `2k` and `2k + 1` are both `near` times
+    /// input `k` plus `far` times its neighbour before or after, the neighbour of an end being the
+    /// end itself.
+    #[cfg(target_arch = "aarch64")]
+    fn mirrored(&self, len_in: usize) -> Option<[f32; 2]> {
+        let [o0, o1, e0, e1] = self.doubling?;
+        let bits = |x: usize| {
+            let ((i0, w0), (i1, w1)) = self.pair(x);
+            (i0, w0.to_bits(), i1, w1.to_bits())
+        };
+        let last = len_in - 1;
+        let fits = o0 == e1 && o1 == e0 && bits(0) == (0, e0, 0, e1) && bits(2 * last + 1) == (last, o0, last, o1);
+        fits.then_some([f32::from_bits(o0), f32::from_bits(o1)])
+    }
+
     /// Both taps of output `x`, for taps where [`Taps::pairs`] is `Some`.
     fn pair(&self, x: usize) -> ((usize, f32), (usize, f32)) {
         let w = |k: usize| f32::from_bits(self.weight_bits[k]);
@@ -6955,6 +6970,35 @@ impl EvalOp for FastResize {
                 return Ok(tvec!(out.into_tvalue()));
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if let (Some(ht), Some(wt)) = (&self.h, &self.w) {
+            let n_w = w_in / inner;
+            let shapes_fit = w_in > 0
+                && if inner == 1 { w_in % 4 == 0 } else { inner % 8 == 0 && n_w % 2 == 0 };
+            if let (true, Some([p, q])) = (shapes_fit, ht.mirrored(h_in).filter(|w| wt.mirrored(n_w) == Some(*w))) {
+                let (from, to) = (h_in * w_in, h_out * w_out_n);
+                assert!(h_out == 2 * h_in && w_out_n == 2 * w_in);
+                assert!(src.len() % from == 0 && dst.len() == src.len() / from * to);
+                for (plane, out_plane) in src.chunks_exact(from).zip(dst.chunks_exact_mut(to)) {
+                    for i in 0..h_in {
+                        let at = |r: usize| plane[r * w_in..][..w_in].as_ptr();
+                        let rows = [at(i.saturating_sub(1)), at(i), at((i + 1).min(h_in - 1))];
+                        let d = out_plane[2 * i * w_out_n..][..2 * w_out_n].as_mut_ptr();
+                        // SAFETY: NEON is always there on aarch64; each row holds w_in values,
+                        // the two output rows 2 * w_in each, and the shapes were checked above.
+                        unsafe {
+                            if inner == 1 {
+                                double_rows_chw_neon(rows, d, w_in, p, q)
+                            } else {
+                                double_rows_hwc_neon(rows, d, n_w, inner, p, q)
+                            }
+                        };
+                    }
+                }
+                drop(out_view);
+                return Ok(tvec!(out.into_tvalue()));
+            }
+        }
         // The two edge outputs of an exact 2x W pass, looked up once rather than per row.
         let edges: Vec<(usize, (usize, f32), (usize, f32))> = match &self.w {
             Some(taps) if inner == 1 && taps.doubling.is_some() => {
@@ -7040,6 +7084,109 @@ impl EvalOp for FastResize {
         }
         drop(out_view);
         Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+/// Two output rows of an exact 2x [`FastResize`] in both directions, from the input row they sit on
+/// and the rows before and after it. Every output is `(0.0 + w0 * a) + w1 * b` with one near and
+/// one far weight, so each value's two products are worked out once and shared by both outputs
+/// that read them. The 0.0 only turns a sum of two negative zeros into a positive one, which
+/// adding it to the near product does as well, whichever of the two comes first.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn double_h_neon(
+    [a, b, c]: [*const f32; 3],
+    at: usize,
+    p: std::arch::aarch64::float32x4_t,
+    q: std::arch::aarch64::float32x4_t,
+) -> [std::arch::aarch64::float32x4_t; 2] {
+    use std::arch::aarch64::*;
+    unsafe {
+        let near = vaddq_f32(vdupq_n_f32(0.0), vmulq_f32(p, vld1q_f32(b.add(at))));
+        [
+            vaddq_f32(vmulq_f32(q, vld1q_f32(a.add(at))), near),
+            vaddq_f32(near, vmulq_f32(q, vld1q_f32(c.add(at)))),
+        ]
+    }
+}
+
+/// [`double_h_neon`] and then the W pass, for rows of `w` single values (a multiple of 4).
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn double_rows_chw_neon(rows: [*const f32; 3], out: *mut f32, w: usize, p: f32, q: f32) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (vp, vq, zero) = (vdupq_n_f32(p), vdupq_n_f32(q), vdupq_n_f32(0.0));
+        let line = |k: usize| {
+            let l = double_h_neon(rows, k, vp, vq);
+            let near = |x| vaddq_f32(zero, vmulq_f32(vp, x));
+            ([near(l[0]), near(l[1])], [vmulq_f32(vq, l[0]), vmulq_f32(vq, l[1])])
+        };
+        let put = |k: usize, r: usize, before, near, far, after| {
+            let even = vaddq_f32(vextq_f32::<3>(before, far), near);
+            let odd = vaddq_f32(near, vextq_f32::<1>(far, after));
+            vst2q_f32(out.add(2 * k + r * 2 * w), float32x4x2_t(even, odd));
+        };
+        let (mut near, mut far) = line(0);
+        let mut before = [vdupq_laneq_f32::<0>(far[0]), vdupq_laneq_f32::<0>(far[1])];
+        let mut k = 0;
+        while k + 4 < w {
+            let (next_near, next_far) = line(k + 4);
+            put(k, 0, before[0], near[0], far[0], next_far[0]);
+            put(k, 1, before[1], near[1], far[1], next_far[1]);
+            (before, near, far) = (far, next_near, next_far);
+            k += 4;
+        }
+        put(k, 0, before[0], near[0], far[0], vdupq_laneq_f32::<3>(far[0]));
+        put(k, 1, before[1], near[1], far[1], vdupq_laneq_f32::<3>(far[1]));
+    }
+}
+
+/// [`double_h_neon`] and then the W pass, for rows of `w` positions (an even count) of `inner`
+/// channels (a multiple of 8), eight channels at a time.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn double_rows_hwc_neon(rows: [*const f32; 3], out: *mut f32, w: usize, inner: usize, p: f32, q: f32) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let (vp, vq, zero) = (vdupq_n_f32(p), vdupq_n_f32(q), vdupq_n_f32(0.0));
+        let row = 2 * w * inner;
+        for c in (0..inner).step_by(8) {
+            // Near and far products of one position: channels 0..4 and 4..8 of the upper output
+            // row, then of the lower one.
+            let line = |k: usize| {
+                let l = double_h_neon(rows, k * inner + c, vp, vq);
+                let h = double_h_neon(rows, k * inner + c + 4, vp, vq);
+                let x = [l[0], h[0], l[1], h[1]];
+                (x.map(|x| vaddq_f32(zero, vmulq_f32(vp, x))), x.map(|x| vmulq_f32(vq, x)))
+            };
+            let put = |x: usize, a: [float32x4_t; 4], b: [float32x4_t; 4]| {
+                let d = out.add(x * inner + c);
+                let (d0, d1) = (vaddq_f32(a[0], b[0]), vaddq_f32(a[1], b[1]));
+                let (d2, d3) = (vaddq_f32(a[2], b[2]), vaddq_f32(a[3], b[3]));
+                vst1q_f32(d, d0);
+                vst1q_f32(d.add(4), d1);
+                vst1q_f32(d.add(row), d2);
+                vst1q_f32(d.add(row + 4), d3);
+            };
+            let (mut near, mut far) = line(0);
+            put(0, far, near);
+            let mut k = 1;
+            // Two positions a turn, so the carried products change registers without copies.
+            while k + 1 < w {
+                let (near1, far1) = line(k);
+                put(2 * k - 1, near, far1);
+                put(2 * k, far, near1);
+                (near, far) = line(k + 1);
+                put(2 * k + 1, near1, far);
+                put(2 * k + 2, far1, near);
+                k += 2;
+            }
+            let (near1, far1) = line(k);
+            put(2 * k - 1, near, far1);
+            put(2 * k, far, near1);
+            put(2 * k + 1, near1, far1);
+        }
     }
 }
 
@@ -7555,6 +7702,63 @@ mod tests {
             let got = fast.eval(&EvalContext::out_of_plan(), tvec!(input.into())).unwrap();
             let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
             assert_eq!(bits(&got[0]), bits(&expected[0]), "{c}x{hi}x{wi} to {ho}x{wo}");
+        }
+    }
+
+    /// The NEON 2x path gives tract's own Resize to the bit, channel first and channel last, on
+    /// values that include negative zeros, subnormals, infinities and values that overflow.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn double_rows_neon_matches_tract_to_the_bit() {
+        let op = linear_resize(&pb::NodeProto {
+            attribute: vec![pb::AttributeProto { name: "mode".into(), s: b"linear".to_vec(), ..Default::default() }],
+            ..Default::default()
+        })
+        .unwrap();
+        let shapes: &[(usize, [usize; 3])] = &[
+            (1, [3, 9, 16]),
+            (1, [2, 2, 4]),
+            (1, [1, 7, 12]),
+            (0, [36, 64, 16]),
+            (0, [18, 32, 24]),
+            (0, [3, 2, 8]),
+            (0, [2, 6, 40]),
+        ];
+        for &(axis, shape) in shapes {
+            for zeros in [false, true] {
+                let mut seed = 0x2545f491u32;
+                let values: Vec<f32> = (0..shape.iter().product::<usize>())
+                    .map(|k| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        match seed % 97 {
+                            _ if zeros && seed % 3 != 0 => -0.0,
+                            0 if k % 2 == 0 => f32::INFINITY,
+                            5 => f32::MAX,
+                            7..=20 => f32::from_bits(0x8000_0000 | (seed >> 24)),
+                            21..=40 => -0.0,
+                            _ => (seed as f32 / u32::MAX as f32 - 0.5) * 7.0,
+                        }
+                    })
+                    .collect();
+                let mut to = shape;
+                to[axis] *= 2;
+                to[axis + 1] *= 2;
+                let input = Tensor::from_shape(&shape, &values).unwrap();
+                let sizes = tract_ndarray::arr1(&to.map(|d| d as i64)).into_tensor();
+                let expected = op.eval(&EvalContext::out_of_plan(), tvec!(input.clone().into(), sizes.into())).unwrap();
+                let fast = FastResize::new(&op, &shape, &to).unwrap().unwrap();
+                assert_eq!(fast.axis, axis);
+                assert_eq!(fast.h.as_ref().unwrap().mirrored(shape[axis]), Some([0.75, 0.25]));
+                assert_eq!(fast.w.as_ref().unwrap().mirrored(shape[axis + 1]), Some([0.75, 0.25]));
+                let got = fast.eval(&EvalContext::out_of_plan(), tvec!(input.into())).unwrap();
+                assert_eq!(got[0].shape(), expected[0].shape());
+                let values = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().to_vec();
+                for (i, (g, e)) in values(&got[0]).iter().zip(values(&expected[0])).enumerate() {
+                    assert!(g.to_bits() == e.to_bits() || (g.is_nan() && e.is_nan()), "{shape:?} at {i}: {g} for {e}");
+                }
+            }
         }
     }
 
