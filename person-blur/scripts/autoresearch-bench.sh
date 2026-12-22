@@ -76,9 +76,10 @@ else
   LOAD_ADDS=${LOAD_ADDS:-1.01} COUNTS_NEEDED=${COUNTS_NEEDED:-2}
 fi
 COUNT_ROUNDS=${COUNT_ROUNDS:-12}
-# Repeat runs of one build read within 0.06% under emulation, and two builds of the same code within
-# 0.03% (README). 0.1% sits above both, so only a rise past repeat noise rejects a change.
-ARM64_MARGIN_PCT=${ARM64_MARGIN_PCT:-0.1}
+# Repeats of one build under emulation lay 0.2% apart at most in 15 of 20 measured (README), most within
+# 0.07%, and noise moves a count either way. So a rejection needs the lowest of up to three counts of
+# the change to sit above the kept code's lowest of two by more than 0.2%.
+ARM64_MARGIN_PCT=${ARM64_MARGIN_PCT:-0.2}
 ARM64_EMU_DIR=${ARM64_EMU_DIR:-$HOME/.cache/person-blur-arm64}
 case ${ARM64_FILTER:-auto} in
   0) arm64_filter= ;;
@@ -169,6 +170,18 @@ best_kept() {
     | (map(.segment // 0) | max) as $s | map(select((.segment // 0) == $s) | .metric) | min // empty' "$LOG"
 }
 
+# The lowest of N arm64 counts of the code in this folder, or of ARM64_ROOT's: sets arm64.
+arm64_lowest() {
+  local lowest_count n=$1 i
+  arm64_once
+  lowest_count=$arm64
+  for ((i = 1; i < n; i++)); do
+    arm64_once
+    lowest_count=$(lowest "$lowest_count $arm64")
+  done
+  arm64=$lowest_count
+}
+
 # One arm64 count of the code in this folder, or of ARM64_ROOT's: sets arm64.
 arm64_once() {
   guarded_run arm64 scripts/arm64-count.sh >"$bench_log" 2>&1 \
@@ -206,11 +219,18 @@ if [ -n "$arm64_filter" ]; then
     # Counted once per kept commit; the same machine and plugin give the same count again.
     if [ "$(cut -f1 "$KEPT_DIR.arm64" 2>/dev/null)" != "$(cat "$KEPT_DIR.commit")" ]; then
       change_arm64=$arm64
-      ARM64_ROOT=$(pwd)/$KEPT_DIR arm64_once
+      ARM64_ROOT=$(pwd)/$KEPT_DIR arm64_lowest 2
       printf '%s\t%s\n' "$(cat "$KEPT_DIR.commit")" "$arm64" >"$KEPT_DIR.arm64"
       arm64=$change_arm64
     fi
     kept_arm64=$(cut -f2 "$KEPT_DIR.arm64")
+    # A first count over the margin is counted again before it rejects anything.
+    for recount in 1 2; do
+      awk -v c="$arm64" -v k="$kept_arm64" -v m="$ARM64_MARGIN_PCT" 'BEGIN { exit !(c > k * (1 + m / 100)) }' || break
+      first=$arm64
+      arm64_once
+      arm64=$(lowest "$first $arm64")
+    done
     echo "arm64 filter: change $arm64, kept code $kept_arm64 (million instructions per frame)" >&2
     if awk -v c="$arm64" -v k="$kept_arm64" -v m="$ARM64_MARGIN_PCT" 'BEGIN { exit !(c > k * (1 + m / 100)) }'; then
       echo "arm64 filter: not kept, the arm64 count rose from $kept_arm64 to $arm64, past the $ARM64_MARGIN_PCT% margin though x86 fell" >&2

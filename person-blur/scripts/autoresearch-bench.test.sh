@@ -154,7 +154,7 @@ expect "and the bench does not run" "^order=$" "$out"
 expect_not "or print a metric" "^METRIC" "$out"
 
 # The arm64 filter, with arm64 counts as the emulation reads them: 42.12 for the kept code (README's
-# main of 2026-12-15), 41.28 for PR 19. Repeats of one build lie within 0.06%, so the margin is 0.1%.
+# main of 2026-12-15), 41.28 for PR 19. Repeats of one build lie up to 0.2% apart.
 arm64() { # arm64 <count...>: the bench's counts of the change, then the kept code's; X86 holds quoted x86 readings
   rm -f "$work/arm64calls" "$work/arm64order" "$work/.auto/kept.arm64"
   printf '%s\n' "$@" > "$work/arm64readings"
@@ -162,16 +162,19 @@ arm64() { # arm64 <count...>: the bench's counts of the change, then the kept co
 }
 log 53.20
 X86='"52.54 $floor" "53.20 $floor" "52.53 $floor"'
-out=$(arm64 41.50 41.28)
+out=$(arm64 41.50 41.28 41.29 41.51 41.50)
 expect "a change that helps only x86 is not kept" "^exit=1$" "$out"
 expect "the bench says why" "arm64 filter: not kept, the arm64 count rose from 41.28 to 41.50" "$out"
 expect_not "and prints no metric" "^METRIC" "$out"
-out=$(arm64 41.30 41.28)
+expect "after counting the change three times and the kept code twice" "^arm64 order=change,kept,kept,change,change$" "$out"
+out=$(arm64 41.30 41.28 41.29)
 expect "a rise within repeat noise (0.05%) is kept" "^METRIC arm64_instructions_m_per_frame=41.30$" "$out"
+out=$(arm64 41.50 41.28 41.29 41.29)
+expect "a noisy first count is counted again and the lowest decides" "^METRIC arm64_instructions_m_per_frame=41.29$" "$out"
 expect "the x86 count is printed beside it" "^METRIC instructions_m_per_frame=52.530$" "$out"
-out=$(arm64 40.90 41.28)
+out=$(arm64 40.90 41.28 41.29)
 expect "a change that helps arm64 is kept" "^exit=0$" "$out"
-expect "and counted against the kept code" "^arm64 order=change,kept$" "$out"
+expect "and counted against the kept code" "^arm64 order=change,kept,kept$" "$out"
 X86='"53.19 $floor"'
 out=$(arm64 99.0 41.28)
 expect "a change that misses the x86 margin is not counted against the kept code" "^arm64 order=change$" "$out"

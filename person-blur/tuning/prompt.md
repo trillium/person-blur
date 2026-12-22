@@ -42,7 +42,7 @@ On Linux, `cycles_m_per_frame` and `cpu_mw` have no source and are not printed.
   `segmentation.every_n_frames` change CPU cost beyond noise; the blur levers change GPU time.
 
 On a cloud box with the arm64 emulation set up, the bench also prints `arm64_instructions_m_per_frame` and
-rejects a change that raises it by more than 0.1% over the last kept code, though its x86 count fell. That
+rejects a change that raises it by more than 0.2% over the last kept code, though its x86 count fell. That
 count is a filter only: it cannot see the matrix unit or Metal, and it read one change as 2.0% less work
 where the Studio read 6.5%. The Studio comparison confirms a kept change before it merges.
 
