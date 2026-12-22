@@ -31,6 +31,13 @@
 #   reverted.
 # cpu_ms_per_frame, peak_rss_mb and wall_s move with the load, which is why they decide nothing.
 #
+# arm64 filter (README, "arm64 under emulation"): where scripts/arm64-emulation-setup.sh has been run
+# (or ARM64_FILTER=1), the bench also prints arm64_instructions_m_per_frame, the change's count under
+# qemu's arm64 emulation, beside the x86 one. A change that would be kept on x86 but raises the arm64
+# count of the last kept code by more than ARM64_MARGIN_PCT exits 1, like a broken floor, so the loop
+# does not keep it. The count is a filter and never the score: the Studio's comparison confirms a
+# kept change before it merges. ARM64_FILTER=0 turns it off.
+#
 # Run from anywhere. When the Infinitary load line is present and no hold is inherited it re-runs
 # itself inside `infinitary-load-axi run`, declaring the processors it uses (JOBS), so that it takes
 # its turn among other heavy runs. Inside a hold (INFINITARY_LOAD_HOLD set, as in a night run) it
@@ -69,6 +76,15 @@ else
   LOAD_ADDS=${LOAD_ADDS:-1.01} COUNTS_NEEDED=${COUNTS_NEEDED:-2}
 fi
 COUNT_ROUNDS=${COUNT_ROUNDS:-12}
+# Repeat runs of one build read within 0.06% under emulation, and two builds of the same code within
+# 0.03% (README). 0.1% sits above both, so only a rise past repeat noise rejects a change.
+ARM64_MARGIN_PCT=${ARM64_MARGIN_PCT:-0.1}
+ARM64_EMU_DIR=${ARM64_EMU_DIR:-$HOME/.cache/person-blur-arm64}
+case ${ARM64_FILTER:-auto} in
+  0) arm64_filter= ;;
+  1) arm64_filter=1 ;;
+  *) [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] && [ -x "$ARM64_EMU_DIR/qemu-aarch64" ] && arm64_filter=1 || arm64_filter= ;;
+esac
 LOG=${AUTORESEARCH_LOG:-.auto/log.jsonl}
 KEPT_DIR=.auto/kept
 
@@ -153,6 +169,13 @@ best_kept() {
     | (map(.segment // 0) | max) as $s | map(select((.segment // 0) == $s) | .metric) | min // empty' "$LOG"
 }
 
+# One arm64 count of the code in this folder, or of ARM64_ROOT's: sets arm64.
+arm64_once() {
+  guarded_run arm64 scripts/arm64-count.sh >"$bench_log" 2>&1 \
+    && arm64=$(sed -n 's/^METRIC arm64_instructions_m_per_frame=//p' "$bench_log") && [ -n "$arm64" ] \
+    || { tail -n 20 "$bench_log" >&2; echo "arm64 count failed (scripts/arm64-emulation-setup.sh run?)" >&2; exit 1; }
+}
+
 take_reading
 best=$(best_kept)
 if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" -v l="$LOAD_ADDS" 'BEGIN { exit !(b / v * l >= r) }'; then
@@ -175,7 +198,29 @@ if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" -v l="$L
   metric=$(awk -v m="$(lowest "$changed")" -v k="$(lowest "$kept")" -v b="$best" 'BEGIN { printf "%.3f", b * m / k }')
 fi
 
+arm64=
+if [ -n "$arm64_filter" ]; then
+  arm64_once
+  if [ -n "$best" ] && awk -v b="$best" -v v="$metric" -v r="$KEEP_RATIO" 'BEGIN { exit !(b / v >= r) }'; then
+    build_kept
+    # Counted once per kept commit; the same machine and plugin give the same count again.
+    if [ "$(cut -f1 "$KEPT_DIR.arm64" 2>/dev/null)" != "$(cat "$KEPT_DIR.commit")" ]; then
+      change_arm64=$arm64
+      ARM64_ROOT=$(pwd)/$KEPT_DIR arm64_once
+      printf '%s\t%s\n' "$(cat "$KEPT_DIR.commit")" "$arm64" >"$KEPT_DIR.arm64"
+      arm64=$change_arm64
+    fi
+    kept_arm64=$(cut -f2 "$KEPT_DIR.arm64")
+    echo "arm64 filter: change $arm64, kept code $kept_arm64 (million instructions per frame)" >&2
+    if awk -v c="$arm64" -v k="$kept_arm64" -v m="$ARM64_MARGIN_PCT" 'BEGIN { exit !(c > k * (1 + m / 100)) }'; then
+      echo "arm64 filter: not kept, the arm64 count rose from $kept_arm64 to $arm64, past the $ARM64_MARGIN_PCT% margin though x86 fell" >&2
+      exit 1
+    fi
+  fi
+fi
+
 echo "METRIC instructions_m_per_frame=$metric"
+[ -z "$arm64" ] || echo "METRIC arm64_instructions_m_per_frame=$arm64"
 echo "METRIC quality_loss=$quality"
 [ -z "$cpu" ] || echo "METRIC cpu_ms_per_frame=$cpu"
 echo "METRIC peak_rss_mb=$peak_rss"

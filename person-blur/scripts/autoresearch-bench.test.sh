@@ -26,6 +26,16 @@ printf 'METRIC instructions_m_per_frame=%s\nMETRIC mask_flicker_pct=%s\nMETRIC q
 # As the bench prints them on a machine whose GPU is a software renderer.
 [ -z "$sw" ] || printf 'METRIC software_gpu=1\nMETRIC software_gpu_instructions_m_per_frame=%s\n' "$sw"
 M
+# Stands in for scripts/arm64-count.sh, which needs an x86_64 box with qemu: prints the next of
+# $ARM64_READINGS's counts, in the order the bench asks (the change's, then the kept code's).
+cat > "$work/scripts/arm64-count.sh" <<'M'
+#!/bin/bash
+dir=$(dirname "$0")/..
+n=$(cat "$dir/arm64calls" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$dir/arm64calls"
+[ -n "${ARM64_ROOT:-}" ] && echo kept >> "$dir/arm64order" || echo change >> "$dir/arm64order"
+echo "METRIC arm64_instructions_m_per_frame=$(sed -n "$((n + 1))p" "$dir/arm64readings")"
+M
 chmod +x "$work/bin/cargo" "$work/tuning/measure.sh" "$work/scripts/"*.sh
 (cd "$work" && git init -q && git add scripts && git -c user.name=t -c user.email=t@example.com commit -q -m start)
 
@@ -142,4 +152,30 @@ out=$(FREE=999999999 run "55.5 4.97 0.010 -16")
 expect "a machine without memory is not measured" "^exit=75$" "$out"
 expect "and the bench does not run" "^order=$" "$out"
 expect_not "or print a metric" "^METRIC" "$out"
+
+# The arm64 filter, with arm64 counts as the emulation reads them: 42.12 for the kept code (README's
+# main of 2026-12-15), 41.28 for PR 19. Repeats of one build lie within 0.06%, so the margin is 0.1%.
+arm64() { # arm64 <count...>: the bench's counts of the change, then the kept code's; X86 holds quoted x86 readings
+  rm -f "$work/arm64calls" "$work/arm64order" "$work/.auto/kept.arm64"
+  printf '%s\n' "$@" > "$work/arm64readings"
+  eval "ARM64_FILTER=1 on_linux $X86" ; echo "arm64 order=$(paste -sd, "$work/arm64order" 2>/dev/null)"
+}
+log 53.20
+X86='"52.54 $floor" "53.20 $floor" "52.53 $floor"'
+out=$(arm64 41.50 41.28)
+expect "a change that helps only x86 is not kept" "^exit=1$" "$out"
+expect "the bench says why" "arm64 filter: not kept, the arm64 count rose from 41.28 to 41.50" "$out"
+expect_not "and prints no metric" "^METRIC" "$out"
+out=$(arm64 41.30 41.28)
+expect "a rise within repeat noise (0.05%) is kept" "^METRIC arm64_instructions_m_per_frame=41.30$" "$out"
+expect "the x86 count is printed beside it" "^METRIC instructions_m_per_frame=52.530$" "$out"
+out=$(arm64 40.90 41.28)
+expect "a change that helps arm64 is kept" "^exit=0$" "$out"
+expect "and counted against the kept code" "^arm64 order=change,kept$" "$out"
+X86='"53.19 $floor"'
+out=$(arm64 99.0 41.28)
+expect "a change that misses the x86 margin is not counted against the kept code" "^arm64 order=change$" "$out"
+expect "but its arm64 count is still reported" "^METRIC arm64_instructions_m_per_frame=99.0$" "$out"
+out=$(ARM64_FILTER=0 on_linux "52.54 $floor" "53.20 $floor" "52.53 $floor")
+expect_not "ARM64_FILTER=0 turns it off" "arm64" "$out"
 exit $fail

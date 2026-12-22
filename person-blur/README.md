@@ -205,6 +205,20 @@ arm64, where its callgrind count on x86 read 53% fewer. With PR 19's x86-only ga
 `FastDepthWise` taken out, `--tests` fails: `fast_depthwise_matches_tract_to_the_bit`, depthwise 10
 differs, the mismatch PR 19 found on an arm64 machine.
 
+#### The arm64 filter in the tuning loop
+
+Where the setup script has been run, `scripts/autoresearch-bench.sh` also prints
+`METRIC arm64_instructions_m_per_frame`, the change's count under emulation, beside the x86 one. A
+change whose x86 count would be kept, but whose arm64 count is more than `ARM64_MARGIN_PCT` (0.1%)
+above the last kept code's, exits 1 with `arm64 filter: not kept`, so the cloud loop does not keep a
+change that helps only x86. The margin sits above the 0.06% spread of repeat runs and the 0.03% of
+two builds of the same code. `ARM64_FILTER=0` turns the filter off and `ARM64_FILTER=1` makes a box
+without the setup fail instead of skipping it.
+
+The count is a filter, not the score of record. It read PR 19 as 2.0% less work where the Studio
+read 6.5%, and it cannot model the matrix unit or Metal. The Studio comparison (Studio bench)
+confirms a kept change before it merges.
+
 ## Tuning kit for pi-autoresearch
 
 `tuning/` holds what a [pi-autoresearch](https://github.com/davebcn87/pi-autoresearch) loop
