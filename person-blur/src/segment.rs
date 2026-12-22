@@ -2682,9 +2682,9 @@ impl TypedOp for FastDepthWiseHwc {
     as_op!();
 }
 
-/// Swaps the f32 matmuls of the 1x1 convolutions that tract runs on its NEON kernels for
-/// [`AmxPointwise`], on Apple processors where tract runs others of the same model on its AMX
-/// kernel. Both kernels, and this op, compute an output as +0.0 plus one fused multiply-add per k
+/// Swaps the f32 matmuls of the 1x1 convolutions for [`AmxPointwise`], on Apple processors where
+/// tract runs some of the model's on its AMX kernel: those, whose activation then needs no pack,
+/// and the ones it runs on its NEON kernels. Both kernels, and this op, compute an output as +0.0 plus one fused multiply-add per k
 /// in order, then the fused ops in order. tract keeps the narrow and the scattered outputs off
 /// AMX because its tile is 32x32 and stores them lane by lane. Returns how many it swapped.
 #[cfg(target_arch = "aarch64")]
@@ -2701,7 +2701,7 @@ fn swap_in_amx_pointwise(model: &mut TypedModel) -> Result<usize> {
     for id in 0..model.nodes.len() {
         let node = &model.nodes[id];
         let Some(op) = node.op_as::<OptMatMul>() else { continue };
-        if !runs_on(op, "arm64simd_mmm_f32") || !op.trivial_path || op.c_fact.datum_type != f32_dt {
+        if !(runs_on(op, "arm64simd_mmm_f32") || runs_on(op, "apple_amx_mmm_f32")) || !op.trivial_path || op.c_fact.datum_type != f32_dt {
             continue;
         }
         let (Some(c_shape), Some(cm), Some(cn)) = (op.c_fact.shape.as_concrete(), op.c_m_axis, op.c_n_axis) else { continue };
@@ -2841,6 +2841,10 @@ mod amx {
     pub const SKIP_X: u64 = 1 << 29;
     /// `fma32` on one row of Z rather than on a 16x16 tile.
     pub const VECTOR: u64 = 1 << 63;
+    /// `fma32` on a tile: only the column of one lane of X, lane 0 here, is written.
+    pub const ONE_X_LANE: u64 = 1 << 46;
+    /// Added to an operand with [`ONE_X_LANE`]: the lane after.
+    pub const NEXT_X_LANE: u64 = 1 << 41;
     /// `vecfp`: `z = max(x, z)` on f32 lanes.
     pub const MAX_F32: u64 = 7 << 47 | 1 << 44;
 
@@ -3014,6 +3018,39 @@ unsafe fn transpose_rows8(src: *const f32, k: usize, dst: *mut f32, blocks: usiz
     }
 }
 
+/// Transposes 16 rows of `k` floats, `k` apart, into `k` rows of 16 floats, 32 floats apart: row
+/// `p` is written down column `p` of a tile, then the tile is stored by rows. A last block of
+/// fewer than 16 columns is taken with the ones before it. Uses Y0 and tile 0 of Z.
+///
+/// # Safety
+/// AMX is on, `k` is at least 16, `src` holds `16 * k` floats and `dst` `32 * k - 16`.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn transpose16(src: *const f32, k: usize, dst: *mut f32) {
+    let mut c = 0;
+    loop {
+        unsafe {
+            let (mut from, mut column) = (src.add(c) as u64, amx::SKIP_X | amx::SKIP_Z | amx::ONE_X_LANE);
+            for _ in 0..16 {
+                amx::op::<{ amx::LDY }>(from);
+                amx::fma32(column);
+                from = from.wrapping_add(4 * k as u64);
+                column += amx::NEXT_X_LANE;
+            }
+            let mut to = dst.add(32 * c) as u64;
+            for _ in 0..16 {
+                amx::op::<{ amx::STZ }>(to);
+                // 32 floats on in memory and one row of the tile on.
+                to = to.wrapping_add(128 + (4 << 56));
+            }
+        }
+        if c + 16 >= k {
+            break;
+        }
+        c = (c + 16).min(k - 16);
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 impl AmxPointwise {
     /// The whole product. `add` is there when the op has one, of the output's length.
@@ -3039,7 +3076,10 @@ impl AmxPointwise {
                 if self.hwc_in {
                     stride = 128;
                     pixels = [panels.as_ptr(); 4];
-                    for i in (0..tiles * 16).step_by(8) {
+                    for v in 0..if k >= 16 { tiles } else { 0 } {
+                        transpose16(x.as_ptr().add((p0 + 16 * v) * k), k, panels.as_mut_ptr().add(v / 2 * 32 * k + v % 2 * 16));
+                    }
+                    for i in (0..if k >= 16 { 0 } else { tiles * 16 }).step_by(8) {
                         transpose_rows8(x.as_ptr().add((p0 + i) * k), k, panels.as_mut_ptr().add(i / 32 * 32 * k + i % 32), k / 8);
                     }
                 }
@@ -10260,6 +10300,50 @@ mod tests {
                     let got = op.eval(&EvalContext::out_of_plan(), tvec!(input, b.clone().into_tvalue())).unwrap().remove(0);
                     assert_eq!(bits(&got), bits(&expect), "{kind:?} {sb:?} shared {shared}");
                     assert!(keep.is_none_or(|k| bits(&k) == bits(&a)), "a shared input was written to");
+                }
+            }
+        }
+    }
+
+    /// The AMX transpose moves every bit pattern where it belongs, NaNs, infinities and negative
+    /// zeros too, and writes nothing between the rows.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn amx_transpose_moves_every_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let model = onnx_loader().model_for_proto_model(&sized).unwrap().with_input_fact(0, f32::fact([1, 3, 144, 256]).into()).unwrap().into_optimized().unwrap();
+        if !tract_uses_amx(&model) {
+            return;
+        }
+        for k in [16usize, 24, 40, 72, 128] {
+            let mut seed = 0x9e3779b9u32;
+            let src: Vec<f32> = (0..16 * k)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    match i % 11 {
+                        0 => -0.0,
+                        1 => f32::INFINITY,
+                        2 => f32::NAN,
+                        3 => f32::from_bits(seed & 0xffff),
+                        _ => (seed as i32) as f32 / 1.0e8,
+                    }
+                })
+                .collect();
+            let mut dst = vec![7.5f32; 32 * k];
+            // SAFETY: tract runs AMX here; the lengths are the ones transpose16 asks for.
+            unsafe {
+                amx::set();
+                transpose16(src.as_ptr(), k, dst.as_mut_ptr());
+                amx::clr();
+            }
+            for (c, row) in dst.chunks_exact(32).enumerate() {
+                for (p, v) in row.iter().enumerate() {
+                    let want = if p < 16 { src[p * k + c] } else { 7.5 };
+                    assert_eq!(v.to_bits(), want.to_bits(), "k {k}: row {c} at {p}");
                 }
             }
         }
