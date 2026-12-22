@@ -182,6 +182,8 @@ impl SelfieSegmenter {
             #[cfg(target_arch = "aarch64")]
             swap_in_amx_depthwise_chw(&proto, &mut model)?;
             #[cfg(target_arch = "aarch64")]
+            fold_into_amx_depthwise(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_leading_mean(&mut model)?;
             #[cfg(target_arch = "aarch64")]
             swap_in_amx_add_scaled(&mut model)?;
@@ -1946,7 +1948,7 @@ fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) ->
         {
             continue;
         }
-        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow, amx: false };
+        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow, amx: false, tail: AmxTail::default() };
         model.nodes[id].op = Box::new(op);
         swapped += 1;
     }
@@ -1983,6 +1985,8 @@ struct FastDepthWiseHwc {
     ow: usize,
     /// Run on Apple's AMX unit (see [`use_amx_in_depthwise_hwc`]).
     amx: bool,
+    /// What follows the sums; only the AMX tiles do it.
+    tail: AmxTail,
 }
 
 /// Whether tract runs a matmul of the model on its Apple AMX kernel.
@@ -2029,6 +2033,177 @@ macro_rules! amx_dw_rows {
             options(nostack),
         );
     }};
+}
+
+/// The element-wise ops folded into an AMX depthwise convolution by [`fold_into_amx_depthwise`]:
+/// a max with a scalar (as f32 bits), then an add of the convolution's own input.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+struct AmxTail {
+    max: Option<u32>,
+    residual: bool,
+}
+
+/// What the asm of a depthwise tile's first and last steps reads: the scalar of the max, and the
+/// operands for row 0 of Z with the step from row to row where it is no immediate.
+#[cfg(target_arch = "aarch64")]
+#[repr(C)]
+struct AmxTailTable {
+    /// The load of `floor` to X7 and the max with X7.
+    max: [u64; 2],
+    /// The add of Y0, and one row and one register on.
+    sum: [u64; 2],
+    /// Y7 to a row.
+    bias: u64,
+    floor: [f32; 16],
+}
+
+#[cfg(target_arch = "aarch64")]
+impl AmxTail {
+    /// Fills `table`, which must stay where it is while [`AmxTail::start`] and
+    /// [`AmxTail::store`] read it.
+    fn fill(&self, table: &mut AmxTailTable) {
+        table.floor = [f32::from_bits(self.max.unwrap_or(0)); 16];
+        table.max = [table.floor.as_ptr() as u64 | 7 << 56, amx::MAX_F32 | (7 * 64) << 10];
+        table.sum = [amx::VECTOR | amx::SKIP_X, (1 << 20) + 64];
+        table.bias = amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | 7 * 64;
+        std::hint::black_box(table);
+    }
+
+    /// Sets rows `0..P` of Z to Y7.
+    ///
+    /// # Safety
+    /// AMX is on.
+    #[inline(always)]
+    unsafe fn start<const P: usize>(table: &AmxTailTable) {
+        unsafe {
+            std::arch::asm!(
+                ".rept {p}",
+                ".word (0x201180 + 0{f} - ((0{f} >> 4) * 6))",
+                "add {f}, {f}, #256, lsl #12",
+                ".endr",
+                p = const P,
+                f = inout(reg) table.bias => _,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Does the ops on rows `0..P` of Z and stores them from `out`. `same` is the input at the
+    /// place of the first row, `step` leads from one row's place to the next and one register on.
+    ///
+    /// # Safety
+    /// AMX is on, `table` is as [`AmxTail::fill`] left it, `P` is at most 7, and `out` and (for a
+    /// residual) `same` have 16 floats at each of the `P` places. Overwrites X7, and Y0 to
+    /// `Y(P - 1)` for a residual.
+    #[inline(always)]
+    unsafe fn store<const P: usize>(&self, table: &AmxTailTable, same: *const f32, step: u64, out: *mut f32) {
+        unsafe {
+            if self.max.is_some() {
+                std::arch::asm!(
+                    "ldp {a}, {f}, [{t}]",
+                    ".word (0x201000 + 0{a} - ((0{a} >> 4) * 6))",
+                    ".rept {p}",
+                    ".word (0x201260 + 0{f} - ((0{f} >> 4) * 6))",
+                    "add {f}, {f}, #256, lsl #12",
+                    ".endr",
+                    p = const P,
+                    t = in(reg) table.max.as_ptr(),
+                    a = out(reg) _,
+                    f = out(reg) _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            if self.residual {
+                std::arch::asm!(
+                    "ldp {f}, {next}, [{t}]",
+                    ".rept {p}",
+                    ".word (0x201020 + 0{x} - ((0{x} >> 4) * 6))",
+                    "add {x}, {x}, {step}",
+                    ".endr",
+                    ".rept {p}",
+                    ".word (0x201180 + 0{f} - ((0{f} >> 4) * 6))",
+                    "add {f}, {f}, {next}",
+                    ".endr",
+                    p = const P,
+                    t = in(reg) table.sum.as_ptr(),
+                    x = inout(reg) same => _,
+                    step = in(reg) step,
+                    f = out(reg) _,
+                    next = out(reg) _,
+                    options(nostack, preserves_flags),
+                );
+            }
+            let mut at = out as u64;
+            for _ in 0..P {
+                amx::op::<{ amx::STZ }>(at);
+                at = at.wrapping_add(step);
+            }
+        }
+    }
+}
+
+/// Folds into each depthwise convolution on AMX the max by one constant scalar that alone reads
+/// it, and then the [`OwnedBin`] add of the convolution's own input that alone reads the max.
+/// Returns how many nodes it folded.
+#[cfg(target_arch = "aarch64")]
+fn fold_into_amx_depthwise(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::binary::OptBinByScalar;
+    use tract_onnx::tract_core::tract_linalg::BinOp;
+    let f32_dt = f32::datum_type();
+    let mut folded = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        let on_amx = node.op_as::<FastDepthWiseHwc>().is_some_and(|op| op.amx && op.tail == AmxTail::default())
+            || node.op_as::<AmxDepthWiseChw>().is_some_and(|op| op.tail == AmxTail::default());
+        if !on_amx {
+            continue;
+        }
+        let conv = OutletId::new(id, 0);
+        let input = node.inputs[0];
+        let shape = node.outputs[0].fact.shape.as_concrete().map(|s| s.to_vec());
+        // The one node reading the convolution so far, when it gives the same shape.
+        let reader = |model: &TypedModel| -> Option<usize> {
+            let succ = &model.nodes[id].outputs[0].successors;
+            let r = (succ.len() == 1 && !model.outputs.contains(&conv)).then(|| succ[0].node)?;
+            let out = &model.nodes[r].outputs;
+            (out.len() == 1 && out[0].fact.datum_type == f32_dt && out[0].fact.shape.as_concrete().map(|s| s.to_vec()) == shape && model.nodes[r].inputs.len() == 2).then_some(r)
+        };
+        let Some(r) = reader(model) else { continue };
+        let node = &model.nodes[r];
+        if !node.op_as::<OptBinByScalar>().is_some_and(|op| matches!(op.linalg_op, BinOp::Max)) || node.inputs[0] != conv {
+            continue;
+        }
+        let Some(scalar) = model.outlet_fact(node.inputs[1])?.konst.clone().filter(|s| s.datum_type() == f32_dt && s.len() == 1) else { continue };
+        let scalar = scalar.try_as_plain_ram()?.as_slice::<f32>()?[0];
+        if scalar.is_nan() {
+            continue;
+        }
+        let mut tail = AmxTail { max: Some(scalar.to_bits()), residual: false };
+        absorb_reader(model, conv, r)?;
+        folded += 1;
+        let same_shape = model.outlet_fact(input)?.shape.as_concrete().map(|s| s.to_vec()) == shape;
+        if let Some(r) = reader(model).filter(|_| same_shape) {
+            let node = &model.nodes[r];
+            let adds = node.op_as::<OwnedBin>().is_some_and(|op| op.kind == BinKind::Add);
+            if adds && (node.inputs[..] == [input, conv] || node.inputs[..] == [conv, input]) {
+                tail.residual = true;
+                absorb_reader(model, conv, r)?;
+                folded += 1;
+            }
+        }
+        if let Some(mut op) = model.nodes[id].op_as::<FastDepthWiseHwc>().cloned() {
+            op.tail = tail;
+            model.nodes[id].op = Box::new(op);
+        } else if let Some(mut op) = model.nodes[id].op_as::<AmxDepthWiseChw>().cloned() {
+            op.tail = tail;
+            model.nodes[id].op = Box::new(op);
+        }
+    }
+    if folded > 0 {
+        model.compact()?;
+    }
+    Ok(folded)
 }
 
 /// Swaps tract's f32 `Reduce<Mean>` over the leading axes (the height and width of a channel-last
@@ -2345,7 +2520,7 @@ fn swap_in_amx_depthwise_chw(proto: &pb::ModelProto, model: &mut TypedModel) -> 
             continue;
         }
         let table = (0..c).flat_map(|ch| std::iter::once(b[ch]).chain(k[9 * ch..9 * ch + 9].iter().copied())).flat_map(|v| [v.to_bits(); 16]).collect();
-        model.nodes[id].op = Box::new(AmxDepthWiseChw { output: o.to_vec(), c, h, w, table });
+        model.nodes[id].op = Box::new(AmxDepthWiseChw { output: o.to_vec(), c, h, w, table, tail: AmxTail::default() });
         swapped += 1;
     }
     Ok(swapped)
@@ -2363,6 +2538,7 @@ struct AmxDepthWiseChw {
     w: usize,
     /// Per channel its bias and nine weights, each 16 times over, as f32 bits.
     table: Vec<u32>,
+    tail: AmxTail,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2378,6 +2554,8 @@ impl AmxDepthWiseChw {
         // 16 values on in memory and one register on.
         let step = 64 + (1u64 << 56);
         let mut end = [0f32; 240];
+        let mut tail = AmxTailTable { max: [0; 2], sum: [0; 2], bias: 0, floor: [0.0; 16] };
+        self.tail.fill(&mut tail);
         // SAFETY: the op is only swapped in where tract runs AMX itself. Reads stay in x (the ones
         // that would pass its end go through `end`), writes in the plane of their channel; the
         // lengths are asserted above. Nothing between set and clr returns or unwinds.
@@ -2393,9 +2571,7 @@ impl AmxDepthWiseChw {
                 let mut s = 1;
                 loop {
                     for oy in 0..h {
-                        for v in 0..4u64 {
-                            amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | v << 20 | 7 * 64);
-                        }
+                        AmxTail::start::<4>(&tail);
                         let ky0 = (oy == 0) as usize;
                         let rows = 3 - ky0 - (oy == h - 1) as usize;
                         let (mut from, mut stride) = (xp.add((oy + ky0 - 1) * w + s - 1), w);
@@ -2408,11 +2584,7 @@ impl AmxDepthWiseChw {
                         let x_next = ((4 * stride) as u64).wrapping_sub(step.wrapping_mul(5));
                         let at = (from as u64, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
                         amx_dw_rows!(at, fmas, [0 1 2 3 4], [0 1 2], [f0 0 f1 1 f2 2 f3 3 f4 4 f5 5 f6 6 f7 7 f8 8 f9 9 f10 10 f11 11]);
-                        let mut to = o.add(oy * w + s) as u64;
-                        for _ in 0..4 {
-                            amx::op::<{ amx::STZ }>(to);
-                            to = to.wrapping_add(step);
-                        }
+                        self.tail.store::<4>(&tail, xp.add(oy * w + s), step, o.add(oy * w + s));
                     }
                     // Tiles of 64 columns; the last one ends at column w - 4.
                     if s + 63 >= w - 4 {
@@ -2449,6 +2621,12 @@ impl AmxDepthWiseChw {
                     for (kx, v) in row.iter().enumerate() {
                         acc = vaddq_f32(acc, vmulq_f32(k[3 * r + kx], *v));
                     }
+                }
+                if let Some(max) = self.tail.max {
+                    acc = vmaxq_f32(acc, vdupq_n_f32(f32::from_bits(max)));
+                }
+                if self.tail.residual {
+                    acc = vaddq_f32(acc, here[1]);
                 }
                 let o = out.add(y * w);
                 vst1q_f32(o.add(w - 4), acc);
@@ -2609,6 +2787,9 @@ impl FastDepthWiseHwc {
     fn run_amx(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
         let (c, ow) = (self.c, self.ow);
         assert!(self.fits_amx() && x.len() == self.ih * self.iw * c && k.len() == self.kh * self.kw * c && b.len() == c && out.len() == self.oh * ow * c);
+        assert!(!self.tail.residual || (self.ih, self.iw) == (self.oh, ow));
+        let mut tail = AmxTailTable { max: [0; 2], sum: [0; 2], bias: 0, floor: [0.0; 16] };
+        self.tail.fill(&mut tail);
         let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
         let lo = (0..ow).find(|&ox| full(ox)).unwrap_or(ow);
         let hi = (lo..ow).find(|&ox| !full(ox)).unwrap_or(ow);
@@ -2628,14 +2809,15 @@ impl FastDepthWiseHwc {
                     let kp = k.as_ptr().add(ky.0 * self.kw * c + cb);
                     let o = out.as_mut_ptr().add(oy * ow * c + cb);
                     let rows = ky.1 - ky.0;
+                    let same = x.as_ptr().wrapping_add(oy * self.iw * c + cb);
                     for ox in (0..lo).chain(hi..ow) {
-                        self.amx_edge(from, kp, o.add(ox * c), ox, rows);
+                        self.amx_edge(&tail, from, kp, same, o.add(ox * c), ox, rows);
                     }
                     match (self.kw, self.sw) {
-                        (3, 1) => self.amx_row::<3, 1, 6, 8, 18>(from, kp, o, rows, (lo, hi)),
-                        (5, 1) => self.amx_row::<5, 1, 4, 8, 20>(from, kp, o, rows, (lo, hi)),
-                        (3, _) => self.amx_row::<3, 2, 3, 7, 9>(from, kp, o, rows, (lo, hi)),
-                        _ => self.amx_row::<5, 2, 2, 7, 10>(from, kp, o, rows, (lo, hi)),
+                        (3, 1) => self.amx_row::<3, 1, 6, 8, 18>(&tail, from, kp, same, o, rows, (lo, hi)),
+                        (5, 1) => self.amx_row::<5, 1, 4, 8, 20>(&tail, from, kp, same, o, rows, (lo, hi)),
+                        (3, _) => self.amx_row::<3, 2, 3, 7, 9>(&tail, from, kp, same, o, rows, (lo, hi)),
+                        _ => self.amx_row::<5, 2, 2, 7, 10>(&tail, from, kp, same, o, rows, (lo, hi)),
                     }
                 }
                 if cb + 16 >= c {
@@ -2648,13 +2830,15 @@ impl FastDepthWiseHwc {
     }
 
     /// 16 channels of output column `ox`, from the kernel columns that land inside the input.
-    /// `from` is column 0 of the first input row, `k` the kernel row that reads it.
+    /// `from` is column 0 of the first input row, `k` the kernel row that reads it, and `same`
+    /// column 0 of the input row the tail adds, when it adds one.
     #[inline(always)]
-    unsafe fn amx_edge(&self, from: *const f32, k: *const f32, out: *mut f32, ox: usize, rows: usize) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn amx_edge(&self, tail: &AmxTailTable, from: *const f32, k: *const f32, same: *const f32, out: *mut f32, ox: usize, rows: usize) {
         unsafe {
             let (kx0, kx1) = self.kx_range(ox);
             let ix = (ox * self.sw + kx0).wrapping_sub(self.pl);
-            amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | 7 * 64);
+            AmxTail::start::<1>(tail);
             for ky in 0..rows {
                 let xp = from.add((ky * self.iw).wrapping_add(ix).wrapping_mul(self.c) * (kx1 > kx0) as usize);
                 let kp = k.add((ky * self.kw + kx0) * self.c);
@@ -2664,7 +2848,7 @@ impl FastDepthWiseHwc {
                     amx::op::<{ amx::FMA32 }>(amx::VECTOR);
                 }
             }
-            amx::op::<{ amx::STZ }>(out as u64);
+            self.tail.store::<1>(tail, same.wrapping_add(ox * self.c), 0, out);
         }
     }
 
@@ -2672,10 +2856,13 @@ impl FastDepthWiseHwc {
     /// of `P` columns: per kernel row the `NX` input columns they read go to X, the `KW` weights
     /// to Y, and then `NF = P * KW` multiply-adds follow, kernel column by kernel column.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     unsafe fn amx_row<const KW: usize, const SW: usize, const P: usize, const NX: usize, const NF: usize>(
         &self,
+        tail: &AmxTailTable,
         from: *const f32,
         k: *const f32,
+        same: *const f32,
         out: *mut f32,
         rows: usize,
         (lo, hi): (usize, usize),
@@ -2685,7 +2872,7 @@ impl FastDepthWiseHwc {
             let c = self.c;
             if hi - lo < P {
                 for ox in lo..hi {
-                    self.amx_edge(from, k, out.add(ox * c), ox, rows);
+                    self.amx_edge(tail, from, k, same, out.add(ox * c), ox, rows);
                 }
                 return;
             }
@@ -2701,9 +2888,7 @@ impl FastDepthWiseHwc {
             let k_next = ((4 * KW * c) as u64).wrapping_sub(step.wrapping_mul(KW as u64));
             let mut ox = lo;
             loop {
-                for p in 0..P as u64 {
-                    amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | p << 20 | 7 * 64);
-                }
+                AmxTail::start::<P>(tail);
                 if rows > 0 {
                     let at = (from.add((ox * SW - self.pl) * c) as u64, k as u64, step, x_next, k_next, rows);
                     match NF {
@@ -2714,11 +2899,7 @@ impl FastDepthWiseHwc {
                         _ => unreachable!("no AMX depthwise tile of this size"),
                     }
                 }
-                let mut at = out.add(ox * c) as u64;
-                for _ in 0..P {
-                    amx::op::<{ amx::STZ }>(at);
-                    at = at.wrapping_add(step);
-                }
+                self.tail.store::<P>(tail, same.wrapping_add(ox * c), step, out.add(ox * c));
                 if ox + P >= hi {
                     break;
                 }
@@ -10799,9 +10980,15 @@ mod tests {
         let mut sized = proto.clone();
         retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
         let model = onnx_loader().model_for_proto_model(&sized).unwrap().with_input_fact(0, f32::fact([1, 3, 144, 256]).into()).unwrap().into_optimized().unwrap();
+        let on_amx = tract_uses_amx(&model);
         let tract_plan = model.into_runnable().unwrap();
         let mut seg = SelfieSegmenter::load(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
         let plan = seg.plan(256, 144).unwrap().clone();
+        let nodes = &plan.model().nodes;
+        let tails: Vec<AmxTail> =
+            nodes.iter().filter_map(|n| n.op_as::<FastDepthWiseHwc>().map(|op| op.tail).or(n.op_as::<AmxDepthWiseChw>().map(|op| op.tail))).collect();
+        let count = |f: fn(&AmxTail) -> bool| tails.iter().filter(|t| f(t)).count();
+        assert_eq!((count(|t| t.max.is_some()), count(|t| t.residual)), if on_amx { (6, 3) } else { (0, 0) });
         assert_eq!(plan.model().nodes.iter().filter(|n| n.op_as::<FastHardSwish>().is_some()).count(), 11);
         let mut seed = 0x9e3779b9u32;
         for case in 0..4 {
@@ -10880,6 +11067,19 @@ mod tests {
                     let (want, got) = (run(&model), run(&fast));
                     let first = want.iter().zip(&got).position(|(a, b)| a != b);
                     assert!(first.is_none(), "{shape:?} case {case}: differs first at {first:?}");
+                    // And with a max, then an add of the input, done in the tiles.
+                    for residual in [false, true] {
+                        let mut op = fast.nodes[outlet.node].op_as::<AmxDepthWiseChw>().unwrap().clone();
+                        op.tail = AmxTail { max: Some(0), residual };
+                        let mut got = vec![f32::NAN; v.len()];
+                        op.run(&v, &mut got);
+                        let want = want.iter().zip(&v).map(|(w, x)| {
+                            let m = f32::from_bits(*w).max(0.0);
+                            if residual { m + x } else { m }
+                        });
+                        let first = want.zip(&got).position(|(a, b)| a.to_bits() != b.to_bits());
+                        assert!(first.is_none(), "{shape:?} case {case}, residual {residual}: differs first at {first:?}");
+                    }
                 }
             }
         }
@@ -10918,7 +11118,7 @@ mod tests {
             for c in [16, 24, 40, 64, 100] {
                 for (ih, iw) in [(9, 16), (6, 5), (11, 33), (7, 7)] {
                     let (oh, ow) = ((ih + 2 * pad - kh) / s + 1, (iw + 2 * pad - kw) / s + 1);
-                    let mut op = FastDepthWiseHwc { output: vec![oh, ow, c], c, ih, iw, kh, kw, sh: s, sw: s, pt: pad, pl: pad, oh, ow, amx: false };
+                    let mut op = FastDepthWiseHwc { output: vec![oh, ow, c], c, ih, iw, kh, kw, sh: s, sw: s, pt: pad, pl: pad, oh, ow, amx: false, tail: AmxTail::default() };
                     assert!(op.fits_amx());
                     let (x, k, b) = (values(ih * iw * c), values(kh * kw * c), values(c));
                     let (mut neon, mut amx) = (vec![0f32; oh * ow * c], vec![f32::NAN; oh * ow * c]);
@@ -10927,6 +11127,17 @@ mod tests {
                     op.run(&x, &k, &b, &mut amx);
                     let first = neon.iter().zip(&amx).position(|(a, b)| a.to_bits() != b.to_bits());
                     assert!(first.is_none(), "{kh}x{kw} stride {s} pad {pad}, {ih}x{iw}x{c}: differs first at {first:?}");
+                    // And with a max, then an add of the input, done in the tiles.
+                    for residual in [false, true] {
+                        if residual && (oh, ow) != (ih, iw) {
+                            continue;
+                        }
+                        op.tail = AmxTail { max: Some(0.25f32.to_bits()), residual };
+                        op.run(&x, &k, &b, &mut amx);
+                        let want = neon.iter().enumerate().map(|(i, v)| if residual { v.max(0.25) + x[i] } else { v.max(0.25) });
+                        let first = want.zip(&amx).position(|(a, b)| a.to_bits() != b.to_bits());
+                        assert!(first.is_none(), "{kh}x{kw} stride {s} pad {pad}, {ih}x{iw}x{c}, residual {residual}: differs first at {first:?}");
+                    }
                 }
             }
         }
