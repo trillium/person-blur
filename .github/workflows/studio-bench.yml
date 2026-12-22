@@ -113,7 +113,7 @@ jobs:
           uptime | sed 's/.*load averages*: //' > "$RUNNER_TEMP/load"
           mkdir -p results
           if [ "$QUICK" = true ]; then
-            ab=(--only baseline --frames 150 --work "$CACHE/ab")
+            ab=(--only baseline --frames 150 --minutes 8 --work "$CACHE/ab")
           else
             ab=()
             sandboxed cargo build --release --locked --bin person-blur-bench

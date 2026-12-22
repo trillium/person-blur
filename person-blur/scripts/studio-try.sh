@@ -81,7 +81,7 @@ quality=$(reading quality_loss)
 awk -v v="$flicker" -v m="$FLICKER_MAX" 'BEGIN { exit !(v > m) }' && fail floor "mask_flicker_pct $flicker is above $FLICKER_MAX"
 awk -v v="$quality" -v m="$QUALITY_MAX" 'BEGIN { exit !(v > m) }' && fail floor "quality_loss $quality is above $QUALITY_MAX"
 
-if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out "$scratch/ab" --only baseline --frames 150 --work "$CACHE/ab" > results/ab.log 2>&1; then
+if sandboxed node scripts/bench-ab.mjs --base "$BASE" --head "$TRY" --out "$scratch/ab" --only baseline --frames 150 --minutes 8 --work "$CACHE/ab" > results/ab.log 2>&1; then
   cp "$scratch/ab/ab.json" "$scratch/ab/ab.md" results/
   { echo "Timed in turn with $BASE in $(( (SECONDS - started + 30) / 60 )) min (tests and floor included): flicker $flicker, quality loss $quality."; echo; cat results/ab.md; } > results/change.md
 else

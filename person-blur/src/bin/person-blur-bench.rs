@@ -384,8 +384,9 @@ fn fastest_frames(laps: &[Option<Lap>], cycle: usize) -> Option<Fastest> {
     Some(Fastest { frame_ms: fastest.last()?.ms, clock_ghz: cycles.map(|c| c as f64 / 1e6 / cpu_ms) })
 }
 
-/// A run waited when its threads spent more than this per frame runnable without running. Set from
-/// readings on the M1 Studio (measurements/m1-studio/README.md, "Disturbance").
+/// A run waited when its threads spent more than this per frame runnable without running. Provisional:
+/// set from quiet runs on an M4 (0.02 to 0.12 ms for the GPU backend). No loaded reading separates yet,
+/// since busy loops at default priority did not disturb the bench there; the Studio's are still to be taken.
 const WAITED_MS_PER_FRAME_MAX: f64 = 0.5;
 /// A run left the performance cores when less than this share of its cycles ran on them.
 const P_CORE_PCT_MIN: f64 = 80.0;

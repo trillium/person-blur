@@ -347,8 +347,10 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
   performance cores, or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
   twice, and never waits for a quiet Mac. A pair with a run still disturbed is left out of the frame
   times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
-  use every run, since load only adds to them. Only unpaced runs are compared. The thresholds are set
-  from readings on the M4 this was written on and are confirmed on the M1 Studio in the same pull request's checks.
+  use every run, since load only adds to them. Only unpaced runs are compared. The two limits are
+  provisional: they come from quiet runs on an M4, and no loaded reading has separated from them yet
+  (busy loops at ordinary priority did not disturb the bench there), so they are to be set from the M1
+  Studio's quiet and loaded readings.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then

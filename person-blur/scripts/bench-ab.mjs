@@ -18,7 +18,8 @@
 // The bench marks a run disturbed when it waited for a core, ran off the performance cores or the Mac's
 // heat level rose (`disturbed`, person-blur-bench). Such a run is played again straight away, up to
 // MAX_REPLAYS times; a pair with a run still disturbed then is left out of the frame times and counted
-// as disturbed, and a comparison too few pairs are left of ends unsettled. Only unpaced runs are timed.
+// as disturbed. A variant ends early, unsettled, once so many pairs are disturbed that the pairs left up to
+// MAX_PAIRS could not reach MIN_PAIRS clean ones. Only unpaced runs are timed.
 //
 // Each commit runs in a checkout of its own, with its own variants.toml, model and clip, so a
 // changed setting is compared like changed code. Writes results/ab.json and results/ab.md.
@@ -112,16 +113,21 @@ export function compare(pairs) {
   return result;
 }
 
-/** Plays one variant until its pairs agree; `measure(side, pair)` plays the clip once and returns its run. */
-export function playInPairs(measureOnce, now = Date.now) {
+/**
+ * Plays one variant until its pairs agree, at most `minutes` long (the quick and try jobs pass less than
+ * MAX_MINUTES, to end inside their own timeout); `measureOnce(side, pair)` plays the clip once and returns
+ * its run.
+ */
+export function playInPairs(measureOnce, now = Date.now, minutes = MAX_MINUTES) {
   const measure = (side, pair) => {
     let run = measureOnce(side, pair);
     for (let replay = 0; disturbed(run) && replay < MAX_REPLAYS; replay++) run = { ...measureOnce(side, pair), replays: replay + 1 };
     return run;
   };
   const pairs = [];
-  const end = now() + MAX_MINUTES * 60_000;
+  const end = now() + minutes * 60_000;
   while (pairs.length < MAX_PAIRS && now() < end) {
+    if (MAX_PAIRS - pairs.filter((pair) => SIDES.some((side) => disturbed(pair[side]))).length < MIN_PAIRS) break;
     const n = pairs.length;
     const runs = {};
     for (const side of n % 2 ? SIDES.toReversed() : SIDES) runs[side] = measure(side, n);
@@ -162,10 +168,11 @@ function main() {
       variants: { type: "string", default: "variants.toml" },
       frames: { type: "string", default: "300" },
       work: { type: "string" },
+      minutes: { type: "string", default: String(MAX_MINUTES) },
     },
   });
   if (!args.base || !args.out) {
-    console.error("usage: bench-ab.mjs --base <commit> --out <folder> [--head <commit>] [--only a,b] [--variants file.toml] [--frames N] [--work folder]");
+    console.error("usage: bench-ab.mjs --base <commit> --out <folder> [--head <commit>] [--only a,b] [--variants file.toml] [--frames N] [--work folder] [--minutes N]");
     process.exit(2);
   }
   const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -200,7 +207,7 @@ function main() {
             `heat ${run.thermal_before ?? "-"} to ${run.thermal_after ?? "-"}${disturbed(run) ? `, DISTURBED: ${run.disturbed.join(", ")}` : ""}`,
         );
         return run;
-      });
+      }, Date.now, Number(args.minutes));
       return { variant, ...compare(runs), runs };
     });
     const out = resolve(args.out);

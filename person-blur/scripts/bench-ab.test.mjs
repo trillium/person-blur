@@ -117,6 +117,7 @@ test("the two sides take turns at going first, and equal runs end at the first l
 // wait for a quiet machine and never fail on load." And: frame times are compared between unpaced runs only.
 const DISTURBED = { ...HIGH_CLOCK, disturbed: ["waited for a core"] };
 const CLEAN = { ...HIGH_CLOCK, disturbed: [] };
+const CLEAN_SLOW = { ...CLEAN, fastest: { ...CLEAN.fastest, frame_ms: CLEAN.fastest.frame_ms * 1.5 } };
 
 test("a disturbed run is played again at once, and the replay that is clean is the one that counts", () => {
   const plays = [];
@@ -129,28 +130,40 @@ test("a disturbed run is played again at once, and the replay that is clean is t
   assert.equal(compare(played).disturbed, 0);
 });
 
-test("a run that stays disturbed is replayed MAX_REPLAYS times and no more, and its pair is left out", () => {
+test("a run that stays disturbed is replayed MAX_REPLAYS times and no more, its pair is left out, and too many such pairs end the variant early", () => {
   let plays = 0;
   const played = playInPairs(() => (plays++, DISTURBED));
-  assert.equal(plays, MAX_PAIRS * 2 * (1 + MAX_REPLAYS));
+  // It ends once the pairs left up to MAX_PAIRS could not reach MIN_PAIRS clean ones.
+  const tried = MAX_PAIRS - MIN_PAIRS + 1;
+  assert.equal(plays, 2 * tried * (1 + MAX_REPLAYS));
   const result = compare(played);
   assert.equal(result.verdict, "unsettled");
-  assert.equal(result.disturbed, MAX_PAIRS);
+  assert.equal(result.disturbed, tried);
   assert.equal(result.time, null);
 });
 
-test("disturbed pairs among clean ones are left out while the clean ones still decide", () => {
-  const pairs = Array.from({ length: MAX_PAIRS }, (_, n) => (n % 3 === 0 ? { base: DISTURBED, head: CLEAN } : { base: CLEAN, head: CLEAN }));
+test("disturbed pairs among clean ones are left out, and the clean ones decide", () => {
+  // A disturbed head that reads 10% faster would turn the verdict to faster if its pairs were counted.
+  const quick = { ...CLEAN, disturbed: ["waited for a core"], fastest: { ...HIGH_CLOCK.fastest, frame_ms: HIGH_CLOCK.fastest.frame_ms * 0.9 } };
+  const pairs = Array.from({ length: MAX_PAIRS }, (_, n) => (n % 3 === 0 ? { base: CLEAN, head: quick } : { base: CLEAN, head: CLEAN }));
   const result = compare(pairs);
   assert.equal(result.verdict, "same");
   assert.equal(result.disturbed, 20);
+  assert.equal(result.time.change_pct, 0);
 });
 
-test("replaying does not wait: no time passes between a disturbed run and its replay", () => {
-  const stamps = [];
-  let clock = 0;
-  playInPairs(() => (stamps.push(clock), DISTURBED), () => clock);
-  assert.equal(new Set(stamps).size, 1);
+test("the time given to a variant ends it", () => {
+  let minutes = 0;
+  const played = playInPairs(
+    () => {
+      minutes += 1;
+      return CLEAN_SLOW;
+    },
+    () => minutes * 60_000,
+    5,
+  );
+  // Two one-minute runs a pair: the third pair ends the five minutes.
+  assert.equal(played.length, 3);
 });
 
 test("a paced run is never timed, however its frames read", () => {

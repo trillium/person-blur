@@ -300,23 +300,37 @@ mod tests {
         (a, read().unwrap())
     }
 
-    /// Intent: a run is marked disturbed when it waited for a core or ran off the performance cores,
-    /// so the readings must separate a thread that has a core from threads that queue for one.
+    /// Intent: a run is marked disturbed when it waited for a core, so the wait must grow when threads
+    /// outnumber cores, and the time units that the 0.5 ms limit rests on must be right. Nothing here
+    /// bounds what a busy Mac does to the lone thread, so load cannot fail it.
     #[cfg(target_os = "macos")]
     #[test]
-    fn waiting_and_performance_core_share_follow_oversubscription() {
+    fn waiting_follows_oversubscription_and_times_are_in_milliseconds() {
         let cores = std::thread::available_parallelism().unwrap().get();
-        let share = |(a, b): &(Usage, Usage)| {
-            let waited = (b.runnable_ms.unwrap() - a.runnable_ms.unwrap()) - (b.cpu_ms.unwrap() - a.cpu_ms.unwrap());
-            (waited / (b.runnable_ms.unwrap() - a.runnable_ms.unwrap()), (b.pcycles.unwrap() - a.pcycles.unwrap()) as f64 / (b.cycles.unwrap() - a.cycles.unwrap()) as f64)
+        let rusage_cpu_ms = || {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: getrusage only writes into the struct we pass.
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+            let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+            tv(usage.ru_utime) + tv(usage.ru_stime)
         };
-        let (alone_wait, alone_p) = share(&spin(1, 1.5));
-        let (crowd_wait, crowd_p) = share(&spin(cores * 3, 1.5));
+        let before = rusage_cpu_ms();
+        let (a, b) = spin(1, 1.5);
+        let kernel_ms = rusage_cpu_ms() - before;
+        let counted_ms = b.cpu_ms.unwrap() - a.cpu_ms.unwrap();
+        // getrusage counts in microseconds, the mach unit is 125/3 ns: an unconverted count is 40 times off.
+        assert!((counted_ms - kernel_ms).abs() < 0.1 * kernel_ms + 100.0, "{counted_ms} ms counted, {kernel_ms} ms by getrusage");
+        // The thread was runnable for the whole spin, whatever else the Mac was doing.
+        let runnable_ms = b.runnable_ms.unwrap() - a.runnable_ms.unwrap();
+        assert!(runnable_ms >= 1400.0, "runnable for only {runnable_ms} ms of a 1500 ms spin");
+
+        let (a, b) = spin(cores * 3, 1.5);
+        let runnable = b.runnable_ms.unwrap() - a.runnable_ms.unwrap();
+        let waited = runnable - (b.cpu_ms.unwrap() - a.cpu_ms.unwrap());
         // Three threads for every core: at most a third of each thread's time can be on a core.
-        assert!(crowd_wait > 0.5, "the crowd waited only {crowd_wait:.2} of its runnable time");
-        assert!(alone_wait < 0.25, "a thread alone waited {alone_wait:.2} of its runnable time");
-        assert!((0.0..=1.0).contains(&alone_p) && (0.0..=1.0).contains(&crowd_p));
-        assert!(crowd_p < alone_p, "the crowd ran {crowd_p:.2} on performance cores, the lone thread {alone_p:.2}");
+        assert!(waited / runnable > 0.5, "the crowd waited only {waited} of {runnable} ms");
+        let p = (b.pcycles.unwrap() - a.pcycles.unwrap()) as f64 / (b.cycles.unwrap() - a.cycles.unwrap()) as f64;
+        assert!((0.0..=1.0).contains(&p), "performance-core share {p}");
     }
 
     /// Intent: the bench reads the heat level before and after each run; 0 is normal on a cool Mac.
