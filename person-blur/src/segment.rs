@@ -1847,7 +1847,6 @@ impl EvalOp for SuffixBin {
                     let (p, n) = (d.as_mut_ptr(), d.len());
                     // SAFETY: n floats at p, a whole number of periods (the shapes checked above).
                     unsafe { suffix_bin_neon(k, p, p, bs, n) };
-                    drop(av);
                     return Ok(tvec!(a.into_tvalue()));
                 }
                 for chunk in av.as_slice_mut::<f32>()?.chunks_exact_mut(period) {
@@ -1868,7 +1867,6 @@ impl EvalOp for SuffixBin {
                 let (o, x) = (ov.as_slice_mut::<f32>()?, av.as_slice::<f32>()?);
                 // SAFETY: both hold the same whole number of periods (the shapes checked above).
                 unsafe { suffix_bin_neon(k, o.as_mut_ptr(), x.as_ptr(), bs, x.len()) };
-                drop(ov);
                 return Ok(tvec!(out.into_tvalue()));
             }
             for (o, x) in ov.as_slice_mut::<f32>()?.chunks_exact_mut(period).zip(av.as_slice::<f32>()?.chunks_exact(period)) {
@@ -2097,7 +2095,7 @@ impl AmxTail {
         table.floor = [f32::from_bits(self.max.unwrap_or(0)); 16];
         table.max = [table.floor.as_ptr() as u64 | 7 << 56, amx::MAX_F32 | (7 * 64) << 10];
         table.sum = [amx::VECTOR | amx::SKIP_X, (1 << 20) + 64];
-        table.bias = amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | 7 * 64;
+        table.bias = amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | (7 * 64);
         std::hint::black_box(table);
     }
 
@@ -2379,7 +2377,7 @@ fn swap_in_amx_add_scaled(model: &mut TypedModel) -> Result<usize> {
             || ss.len() != shape.len()
             || ss[..lead] != shape[..lead]
             || blocks == 0
-            || len / blocks % 64 != 0
+            || !(len / blocks).is_multiple_of(64)
         {
             continue;
         }
@@ -2418,8 +2416,8 @@ impl AmxAddScaled {
         let step = 64 + (1u64 << 56);
         let fmas: [u64; 8] = std::hint::black_box(std::array::from_fn(|i| {
             let v = (i % 4) as u64;
-            let product = amx::VECTOR | amx::SKIP_Z | v << 20 | (v * 64) << 10 | 7 * 64;
-            let sum = amx::VECTOR | amx::SKIP_X | v << 20 | v * 64;
+            let product = amx::VECTOR | amx::SKIP_Z | (v << 20) | ((v * 64) << 10) | (7 * 64);
+            let sum = amx::VECTOR | amx::SKIP_X | (v << 20) | (v * 64);
             if i < 4 { product } else { sum }
         }));
         unsafe {
@@ -2427,7 +2425,7 @@ impl AmxAddScaled {
             for (b, s) in s.iter().enumerate() {
                 let scale = [*s; 16];
                 amx::op::<{ amx::LDY }>(scale.as_ptr() as u64 | 7 << 56);
-                if block > 0 && (out as usize | p as usize | x as usize) % amx::PAIR_ALIGN == 0 {
+                if block > 0 && (out as usize | p as usize | x as usize).is_multiple_of(amx::PAIR_ALIGN) {
                     // Two registers per load and store: a block is a multiple of 256 bytes.
                     std::arch::asm!(
                         "2:",
@@ -2508,7 +2506,7 @@ impl EvalOp for AmxAddScaled {
         ensure!(bin.natural(&p) && bin.natural(&x) && s.strides() == &*Tensor::natural_strides(s.shape()), "AmxAddScaled inputs changed");
         let sv = s.try_as_plain_ram()?;
         let ss = sv.as_slice::<f32>()?;
-        ensure!(!ss.is_empty() && n % ss.len() == 0 && n / ss.len() % 64 == 0, "AmxAddScaled scale changed");
+        ensure!(!ss.is_empty() && n.is_multiple_of(ss.len()) && (n / ss.len()).is_multiple_of(64), "AmxAddScaled scale changed");
         let block = n / ss.len();
         // The output buffer: `p` or `x` when owned (each value is read before it is written).
         // SAFETY for the calls of run: only swapped in where tract runs AMX itself, and every
@@ -2619,7 +2617,7 @@ impl AmxDepthWiseChw {
         // Operands the compiler keeps in registers: kernel column by kernel column, four blocks.
         let fmas: [u64; 12] = std::hint::black_box(std::array::from_fn(|i| {
             let (kx, v) = ((i / 4) as u64, (i % 4) as u64);
-            amx::VECTOR | v << 20 | (v * 64 + kx * 4) << 10 | kx * 64
+            amx::VECTOR | (v << 20) | ((v * 64 + kx * 4) << 10) | (kx * 64)
         }));
         // 16 values on in memory and one register on.
         let step = 64 + (1u64 << 56);
@@ -2653,7 +2651,7 @@ impl AmxDepthWiseChw {
                         }
                         // Three loads of two registers read 16 floats past the five a tile needs,
                         // which are in the plane or the one after it.
-                        if ch + 1 < c && (from as usize | 4 * stride) % amx::PAIR_ALIGN == 0 {
+                        if ch + 1 < c && (from as usize | (4 * stride)).is_multiple_of(amx::PAIR_ALIGN) {
                             let x_step = 128 + (2u64 << 56);
                             let x_next = ((4 * stride) as u64).wrapping_sub(x_step.wrapping_mul(3));
                             let at = (from as u64 | amx::PAIR, table.add(16 + ky0 * 48) as u64, step, x_next, 0u64.wrapping_sub(3 << 56), rows);
@@ -2958,7 +2956,7 @@ impl FastDepthWiseHwc {
             // Operands the compiler keeps in registers rather than building again per use.
             let fmas: [u64; NF] = std::hint::black_box(std::array::from_fn(|i| {
                 let (kx, p) = ((i / P) as u64, i % P);
-                amx::VECTOR | (p as u64) << 20 | (((p * SW) as u64 + kx) * 64) << 10 | kx * 64
+                amx::VECTOR | ((p as u64) << 20) | ((((p * SW) as u64 + kx) * 64) << 10) | (kx * 64)
             }));
             // One pixel on in memory and one register on.
             let step = (4 * c) as u64 + (1 << 56);
@@ -3307,7 +3305,7 @@ mod amx {
 #[inline(always)]
 unsafe fn amx_tiles<const COEF: u32, const PIX: u32>(weights: *const f32, pixels: [*const f32; 4], stride: usize, fma: [u64; 4], k: usize, whole: bool) {
     let p = |v: usize| pixels[v] as u64 | (v as u64) << 56;
-    if whole && k % 4 == 0 && k > 0 && (pixels[0] as usize | pixels[2] as usize | stride) % amx::PAIR_ALIGN == 0 {
+    if whole && k.is_multiple_of(4) && k > 0 && (pixels[0] as usize | pixels[2] as usize | stride).is_multiple_of(amx::PAIR_ALIGN) {
         // Two registers per load, and four of the k a turn.
         unsafe {
             std::arch::asm!(
@@ -3661,7 +3659,7 @@ impl AmxPointwise {
                     pixels = [panels.as_ptr(); 4];
                     for v in (0..if k >= 16 { tiles } else { 0 }).step_by(2) {
                         let (from, to) = (x.as_ptr().add((p0 + 16 * v) * k), panels.as_mut_ptr().add(v / 2 * 32 * k));
-                        if v + 1 < tiles && to as usize % amx::PAIR_ALIGN == 0 {
+                        if v + 1 < tiles && (to as usize).is_multiple_of(amx::PAIR_ALIGN) {
                             transpose32(from, k, to);
                             continue;
                         }
@@ -3731,16 +3729,16 @@ impl AmxPointwise {
             amx_tiles::<{ amx::LDY }, { amx::LDX }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 16), self.k, tiles == 4);
             if let Some(bias) = &self.bias {
                 amx::op::<{ amx::LDY }>(bias.as_ptr().add(c0) as u64 | 4 << 56);
-                fma_four_tiles(amx::SKIP_X | 4 * 64);
+                fma_four_tiles(amx::SKIP_X | (4 * 64));
             }
             let rows = (self.n - c0).min(16);
             let first = out.add(c0 * self.m + p0);
-            let pairs = tiles == 4 && (first as usize | 4 * self.m) % amx::PAIR_ALIGN == 0;
+            let pairs = tiles == 4 && (first as usize | (4 * self.m)).is_multiple_of(amx::PAIR_ALIGN);
             for v in 0..tiles {
                 let at = c0 * self.m + p0 + 16 * v;
                 if let Some(add) = add {
                     let mut from = add.add(at) as u64 | 5 << 56;
-                    let mut sum = amx::VECTOR | amx::SKIP_X | (v as u64) << 20 | 5 * 64;
+                    let mut sum = amx::VECTOR | amx::SKIP_X | ((v as u64) << 20) | (5 * 64);
                     for _ in 0..rows {
                         amx::op::<{ amx::LDY }>(from);
                         amx::fma32(sum);
@@ -6970,7 +6968,7 @@ impl FastSpatialConv {
     fn with_amx(mut self, k: &[f32], b: &[f32]) -> Option<Self> {
         let runs_fit = self.runs.iter().all(|r| r.fma_end == 0 || (r.fast && r.fma_end >= 16));
         if !runs_fit
-            || self.oc % 16 != 0
+            || !self.oc.is_multiple_of(16)
             || self.hard_swish
             || k.len() != self.oc * self.ic * self.kvol
             || b.len() != self.oc
@@ -6998,7 +6996,7 @@ impl FastSpatialConv {
     /// points take tract's separate multiply and add, 16 channels at a time.
     fn compute_amx(&self, x: &[f32], b: &[f32]) -> TractResult<Tensor> {
         let in_len = self.ic * self.plane_i;
-        ensure!(x.len() == in_len && b.len() == self.oc && self.oc % 16 == 0, "FastSpatialConv input sizes changed");
+        ensure!(x.len() == in_len && b.len() == self.oc && self.oc.is_multiple_of(16), "FastSpatialConv input sizes changed");
         assert!(self.output.iter().product::<usize>() == self.oc * self.plane_o && self.amx_starts.len() == self.zone_off.len());
         // SAFETY: f32 has no invalid bit patterns; every output point is written by one run
         // (checked when the op was built), every split element just below.
@@ -7077,7 +7075,7 @@ impl FastSpatialConv {
     unsafe fn tile16(&self, from: *const f32, off: &[isize], w: *const f32, at: [usize; 4], tiles: usize, out: *mut f32) {
         unsafe {
             for v in 0..4u64 {
-                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Z | v << 20 | 7 * 64);
+                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Z | (v << 20) | (7 * 64));
             }
             // Added to a tap's address: the block's place and its X register.
             let place: [u64; 4] = std::array::from_fn(|v| (4 * at[v]) as u64 | (v as u64) << 56);
@@ -8590,7 +8588,7 @@ impl EvalOp for FastResize {
         if let (Some(ht), Some(wt)) = (&self.h, &self.w) {
             let n_w = w_in / inner;
             let shapes_fit = w_in > 0
-                && if inner == 1 { w_in % 4 == 0 } else { inner % 8 == 0 && n_w % 2 == 0 };
+                && if inner == 1 { w_in.is_multiple_of(4) } else { inner.is_multiple_of(8) && n_w.is_multiple_of(2) };
             if let (true, Some([p, q])) = (shapes_fit, ht.mirrored(h_in).filter(|w| w[0] > 0.5 && wt.mirrored(n_w) == Some(*w))) {
                 let (from, to) = (h_in * w_in, h_out * w_out_n);
                 assert!(h_out == 2 * h_in && w_out_n == 2 * w_in);
@@ -8611,7 +8609,6 @@ impl EvalOp for FastResize {
                         };
                     }
                 }
-                drop(out_view);
                 return Ok(tvec!(out.into_tvalue()));
             }
         }
@@ -9364,7 +9361,7 @@ mod tests {
                         seed ^= seed >> 17;
                         seed ^= seed << 5;
                         match seed % 97 {
-                            _ if zeros && seed % 3 != 0 => -0.0,
+                            _ if zeros && !seed.is_multiple_of(3) => -0.0,
                             0 if k % 2 == 0 => f32::INFINITY,
                             5 => f32::MAX,
                             7..=20 => f32::from_bits(0x8000_0000 | (seed >> 24)),
@@ -10948,7 +10945,7 @@ mod tests {
                 transpose16(src.as_ptr(), k, dst.as_mut_ptr());
                 amx::clr();
             }
-            for (c, row) in dst.chunks_exact(32).enumerate() {
+            for (c, row) in dst.as_chunks::<32>().0.iter().enumerate() {
                 for (p, v) in row.iter().enumerate() {
                     let want = if p < 16 { src[p * k + c] } else { 7.5 };
                     assert_eq!(v.to_bits(), want.to_bits(), "k {k}: row {c} at {p}");
@@ -10965,7 +10962,7 @@ mod tests {
                 transpose32(both.as_ptr(), k, dst.as_mut_ptr());
                 amx::clr();
             }
-            for (c, row) in dst.chunks_exact(32).enumerate() {
+            for (c, row) in dst.as_chunks::<32>().0.iter().enumerate() {
                 for (p, v) in row.iter().enumerate() {
                     assert_eq!(v.to_bits(), both[p * k + c].to_bits(), "32 rows, k {k}: row {c} at {p}");
                 }
@@ -11363,7 +11360,7 @@ mod tests {
                     seed ^= seed << 13;
                     seed ^= seed >> 17;
                     seed ^= seed << 5;
-                    if seed % 11 == 0 { 0.0 } else { (seed as f32 / u32::MAX as f32 - 0.5) * 7.0 }
+                    if seed.is_multiple_of(11) { 0.0 } else { (seed as f32 / u32::MAX as f32 - 0.5) * 7.0 }
                 })
                 .collect()
         };
