@@ -187,6 +187,8 @@ impl SelfieSegmenter {
             swap_in_amx_add_scaled(&mut model)?;
             #[cfg(target_arch = "aarch64")]
             swap_in_amx_pointwise(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
+            swap_in_neon_hard_swish(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
             let plan = model.into_runnable()?;
@@ -698,6 +700,114 @@ unsafe fn hard_swish_v(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m25
     hard_swish_v_with(v, _mm256_set1_ps(3.0), _mm256_set1_ps(6.0), _mm256_setzero_ps(), _mm256_set1_ps(1.0 / 6.0))
 }
 
+/// The operations of tract's `arm64simd_hardswish_f32_8n`, 32 floats a turn rather than 8.
+///
+/// # Safety
+/// `x` is a multiple of 32 long.
+#[cfg(target_arch = "aarch64")]
+unsafe fn hard_swish_neon(x: &mut [f32]) {
+    let turns = x.len() / 32;
+    if turns == 0 {
+        return;
+    }
+    unsafe {
+        std::arch::asm!(
+            "dup v0.4s, {three:v}.s[0]",
+            "dup v1.4s, {six:v}.s[0]",
+            "dup v2.4s, {inv6:v}.s[0]",
+            "movi v3.4s, #0",
+            "2:",
+            "ldp q4, q5, [{p}]",
+            "ldp q6, q7, [{p}, #32]",
+            "ldp q16, q17, [{p}, #64]",
+            "ldp q18, q19, [{p}, #96]",
+            "fadd v20.4s, v4.4s, v0.4s",
+            "fadd v21.4s, v5.4s, v0.4s",
+            "fadd v22.4s, v6.4s, v0.4s",
+            "fadd v23.4s, v7.4s, v0.4s",
+            "fadd v24.4s, v16.4s, v0.4s",
+            "fadd v25.4s, v17.4s, v0.4s",
+            "fadd v26.4s, v18.4s, v0.4s",
+            "fadd v27.4s, v19.4s, v0.4s",
+            "fmin v20.4s, v20.4s, v1.4s",
+            "fmin v21.4s, v21.4s, v1.4s",
+            "fmin v22.4s, v22.4s, v1.4s",
+            "fmin v23.4s, v23.4s, v1.4s",
+            "fmin v24.4s, v24.4s, v1.4s",
+            "fmin v25.4s, v25.4s, v1.4s",
+            "fmin v26.4s, v26.4s, v1.4s",
+            "fmin v27.4s, v27.4s, v1.4s",
+            "fmax v20.4s, v20.4s, v3.4s",
+            "fmax v21.4s, v21.4s, v3.4s",
+            "fmax v22.4s, v22.4s, v3.4s",
+            "fmax v23.4s, v23.4s, v3.4s",
+            "fmax v24.4s, v24.4s, v3.4s",
+            "fmax v25.4s, v25.4s, v3.4s",
+            "fmax v26.4s, v26.4s, v3.4s",
+            "fmax v27.4s, v27.4s, v3.4s",
+            "fmul v20.4s, v20.4s, v4.4s",
+            "fmul v21.4s, v21.4s, v5.4s",
+            "fmul v22.4s, v22.4s, v6.4s",
+            "fmul v23.4s, v23.4s, v7.4s",
+            "fmul v24.4s, v24.4s, v16.4s",
+            "fmul v25.4s, v25.4s, v17.4s",
+            "fmul v26.4s, v26.4s, v18.4s",
+            "fmul v27.4s, v27.4s, v19.4s",
+            "fmul v20.4s, v20.4s, v2.4s",
+            "fmul v21.4s, v21.4s, v2.4s",
+            "fmul v22.4s, v22.4s, v2.4s",
+            "fmul v23.4s, v23.4s, v2.4s",
+            "fmul v24.4s, v24.4s, v2.4s",
+            "fmul v25.4s, v25.4s, v2.4s",
+            "fmul v26.4s, v26.4s, v2.4s",
+            "fmul v27.4s, v27.4s, v2.4s",
+            "stp q22, q23, [{p}, #32]",
+            "stp q24, q25, [{p}, #64]",
+            "stp q26, q27, [{p}, #96]",
+            "stp q20, q21, [{p}], #128",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            three = in(vreg) 3.0f32,
+            six = in(vreg) 6.0f32,
+            inv6 = in(vreg) 1.0f32 / 6.0f32,
+            n = inout(reg) turns => _,
+            p = inout(reg) x.as_mut_ptr() => _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack),
+        );
+    }
+}
+
+/// Swaps the f32 `HardSwish` nodes left in the plan for [`FastHardSwish`] where tract runs its
+/// NEON kernel. Last of the swaps, so that none of the folds made for x86 takes them. Returns how
+/// many it swapped.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_neon_hard_swish(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::element_wise::ElementWiseOp;
+    use tract_onnx::tract_core::ops::nn::HardSwish;
+    use tract_onnx::tract_core::tract_linalg::routines::Func;
+    if Func::Hardswish.ew_f32()?.name() != "arm64simd_hardswish_f32_8n" {
+        return Ok(0);
+    }
+    let f32_dt = f32::datum_type();
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        let Some(ew) = node.op_as::<ElementWiseOp>() else { continue };
+        if ew.0.downcast_ref::<HardSwish>().is_none() || ew.1.is_some() || node.inputs.len() != 1 {
+            continue;
+        }
+        if model.outlet_fact(node.inputs[0])?.datum_type != f32_dt || node.outputs[0].fact.datum_type != f32_dt {
+            continue;
+        }
+        model.nodes[id].op = Box::new(FastHardSwish);
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
 fn hard_swish_in_place(x: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     if has_avx() {
@@ -705,6 +815,13 @@ fn hard_swish_in_place(x: &mut [f32]) {
         unsafe { hard_swish_avx(x) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    let x = {
+        let (blocks, rest) = x.split_at_mut(x.len() / 32 * 32);
+        // SAFETY: NEON is always there on aarch64, and `blocks` is a multiple of 32 long.
+        unsafe { hard_swish_neon(blocks) };
+        rest
+    };
     for v in x {
         *v = hard_swish_scalar(*v);
     }
@@ -6546,20 +6663,22 @@ impl FastSpatialConv {
             }
             // Added to a tap's address: the block's place and its X register.
             let place: [u64; 4] = std::array::from_fn(|v| (4 * at[v]) as u64 | (v as u64) << 56);
-            for (t, &o) in off.iter().enumerate() {
-                amx::op::<{ amx::LDY }>(w.add(16 * t) as u64);
+            // Operands kept in registers, where the compiler would build them again for every tap.
+            let fmas: [u64; 4] = std::hint::black_box(std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 16));
+            let mut w = w as u64;
+            for &o in off {
+                amx::op::<{ amx::LDY }>(w);
+                w += 64;
                 let p = from.offset(o) as u64;
                 for place in place {
                     amx::op::<{ amx::LDX }>(p + place);
                 }
-                for v in 0..4u64 {
-                    amx::op::<{ amx::FMA32 }>(v << 20 | v << 16);
+                for f in fmas {
+                    amx::fma32(f);
                 }
             }
             for (v, at) in at.iter().enumerate().take(tiles) {
-                for j in 0..16 {
-                    amx::op::<{ amx::STZ }>(out.add(j * self.plane_o + at) as u64 | ((4 * j + v) as u64) << 56);
-                }
+                store_tile(out.add(*at), self.plane_o, v, 16, false);
             }
         }
     }
@@ -8054,7 +8173,7 @@ impl EvalOp for FastResize {
             let n_w = w_in / inner;
             let shapes_fit = w_in > 0
                 && if inner == 1 { w_in % 4 == 0 } else { inner % 8 == 0 && n_w % 2 == 0 };
-            if let (true, Some([p, q])) = (shapes_fit, ht.mirrored(h_in).filter(|w| wt.mirrored(n_w) == Some(*w))) {
+            if let (true, Some([p, q])) = (shapes_fit, ht.mirrored(h_in).filter(|w| w[0] > 0.5 && wt.mirrored(n_w) == Some(*w))) {
                 let (from, to) = (h_in * w_in, h_out * w_out_n);
                 assert!(h_out == 2 * h_in && w_out_n == 2 * w_in);
                 assert!(src.len() % from == 0 && dst.len() == src.len() / from * to);
@@ -8170,7 +8289,9 @@ impl EvalOp for FastResize {
 /// and the rows before and after it. Every output is `(0.0 + w0 * a) + w1 * b` with one near and
 /// one far weight, so each value's two products are worked out once and shared by both outputs
 /// that read them. The 0.0 only turns a sum of two negative zeros into a positive one, which
-/// adding it to the near product does as well, whichever of the two comes first.
+/// adding it to the near product does as well, whichever of the two comes first. The W pass can
+/// leave it out: no value of the H pass is a negative zero, and a near weight above one half
+/// rounds none of them to zero.
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn double_h_neon(
@@ -8195,29 +8316,42 @@ unsafe fn double_h_neon(
 unsafe fn double_rows_chw_neon(rows: [*const f32; 3], out: *mut f32, w: usize, p: f32, q: f32) {
     use std::arch::aarch64::*;
     unsafe {
-        let (vp, vq, zero) = (vdupq_n_f32(p), vdupq_n_f32(q), vdupq_n_f32(0.0));
+        let (vp, vq) = (vdupq_n_f32(p), vdupq_n_f32(q));
         let line = |k: usize| {
             let l = double_h_neon(rows, k, vp, vq);
-            let near = |x| vaddq_f32(zero, vmulq_f32(vp, x));
-            ([near(l[0]), near(l[1])], [vmulq_f32(vq, l[0]), vmulq_f32(vq, l[1])])
+            (l.map(|x| vmulq_f32(vp, x)), l.map(|x| vmulq_f32(vq, x)))
         };
-        let put = |k: usize, r: usize, before, near, far, after| {
-            let even = vaddq_f32(vextq_f32::<3>(before, far), near);
-            let odd = vaddq_f32(near, vextq_f32::<1>(far, after));
-            vst2q_f32(out.add(2 * k + r * 2 * w), float32x4x2_t(even, odd));
+        let put = |k: usize, even: [float32x4_t; 2], near: [float32x4_t; 2], after: [float32x4_t; 2]| {
+            vst2q_f32(out.add(2 * k), float32x4x2_t(even[0], vaddq_f32(near[0], after[0])));
+            vst2q_f32(out.add(2 * k + 2 * w), float32x4x2_t(even[1], vaddq_f32(near[1], after[1])));
         };
-        let (mut near, mut far) = line(0);
-        let mut before = [vdupq_laneq_f32::<0>(far[0]), vdupq_laneq_f32::<0>(far[1])];
+        // Stores the outputs of inputs `k..k + 4` and works out those of the next four as far as
+        // they go: their even outputs, near and far products. No far product outlives the next.
+        let step = |k: usize, (even, near, far): ([float32x4_t; 2], [float32x4_t; 2], [float32x4_t; 2])| {
+            let (near1, far1) = line(k + 4);
+            put(k, even, near, [vextq_f32::<1>(far[0], far1[0]), vextq_f32::<1>(far[1], far1[1])]);
+            let even1 = [
+                vaddq_f32(vextq_f32::<3>(far[0], far1[0]), near1[0]),
+                vaddq_f32(vextq_f32::<3>(far[1], far1[1]), near1[1]),
+            ];
+            (even1, near1, far1)
+        };
+        let (near, far) = line(0);
+        let first = |far| vextq_f32::<3>(vdupq_laneq_f32::<0>(far), far);
+        let mut carried = ([vaddq_f32(first(far[0]), near[0]), vaddq_f32(first(far[1]), near[1])], near, far);
         let mut k = 0;
-        while k + 4 < w {
-            let (next_near, next_far) = line(k + 4);
-            put(k, 0, before[0], near[0], far[0], next_far[0]);
-            put(k, 1, before[1], near[1], far[1], next_far[1]);
-            (before, near, far) = (far, next_near, next_far);
+        // Two steps a turn, so the carried values change registers without copies.
+        while k + 8 < w {
+            carried = step(k + 4, step(k, carried));
+            k += 8;
+        }
+        if k + 4 < w {
+            carried = step(k, carried);
             k += 4;
         }
-        put(k, 0, before[0], near[0], far[0], vdupq_laneq_f32::<3>(far[0]));
-        put(k, 1, before[1], near[1], far[1], vdupq_laneq_f32::<3>(far[1]));
+        let (even, near, far) = carried;
+        let last = |far| vextq_f32::<1>(far, vdupq_laneq_f32::<3>(far));
+        put(k, even, near, [last(far[0]), last(far[1])]);
     }
 }
 
@@ -8228,7 +8362,7 @@ unsafe fn double_rows_chw_neon(rows: [*const f32; 3], out: *mut f32, w: usize, p
 unsafe fn double_rows_hwc_neon(rows: [*const f32; 3], out: *mut f32, w: usize, inner: usize, p: f32, q: f32) {
     use std::arch::aarch64::*;
     unsafe {
-        let (vp, vq, zero) = (vdupq_n_f32(p), vdupq_n_f32(q), vdupq_n_f32(0.0));
+        let (vp, vq) = (vdupq_n_f32(p), vdupq_n_f32(q));
         let row = 2 * w * inner;
         for c in (0..inner).step_by(8) {
             // Near and far products of one position: channels 0..4 and 4..8 of the upper output
@@ -8237,7 +8371,7 @@ unsafe fn double_rows_hwc_neon(rows: [*const f32; 3], out: *mut f32, w: usize, i
                 let l = double_h_neon(rows, k * inner + c, vp, vq);
                 let h = double_h_neon(rows, k * inner + c + 4, vp, vq);
                 let x = [l[0], h[0], l[1], h[1]];
-                (x.map(|x| vaddq_f32(zero, vmulq_f32(vp, x))), x.map(|x| vmulq_f32(vq, x)))
+                (x.map(|x| vmulq_f32(vp, x)), x.map(|x| vmulq_f32(vq, x)))
             };
             let put = |x: usize, a: [float32x4_t; 4], b: [float32x4_t; 4]| {
                 let d = out.add(x * inner + c);
@@ -10654,6 +10788,41 @@ mod tests {
                 assert!(first.is_none(), "scaled add {shape:?} {name}: differs first at {first:?}");
             }
             assert!(bits(&ps) == bits(&p) && bits(&xs) == bits(&x), "a shared input was written to");
+        }
+    }
+
+    /// The plan as built, every swap in it, gives the output of tract's own model to the bit.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn whole_plan_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let model = onnx_loader().model_for_proto_model(&sized).unwrap().with_input_fact(0, f32::fact([1, 3, 144, 256]).into()).unwrap().into_optimized().unwrap();
+        let tract_plan = model.into_runnable().unwrap();
+        let mut seg = SelfieSegmenter::load(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let plan = seg.plan(256, 144).unwrap().clone();
+        assert_eq!(plan.model().nodes.iter().filter(|n| n.op_as::<FastHardSwish>().is_some()).count(), 11);
+        let mut seed = 0x9e3779b9u32;
+        for case in 0..4 {
+            let v: Vec<f32> = (0..3 * 144 * 256)
+                .map(|i| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    match case {
+                        0 => 0.0,
+                        1 => (seed % 256) as f32 / 255.0,
+                        2 => (i % 256) as f32 / 255.0,
+                        _ => ((i / 256 % 144) as f32 / 143.0 + (seed % 16) as f32 / 255.0).min(1.0),
+                    }
+                })
+                .collect();
+            let x = Tensor::from_shape(&[1, 3, 144, 256], &v).unwrap();
+            let run = |p: &Plan| p.run(tvec!(x.clone().into_tvalue())).unwrap()[0].to_plain_array_view::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+            let (want, got) = (run(&tract_plan), run(&plan));
+            let first = want.iter().zip(&got).position(|(a, b)| a != b);
+            assert!(want.len() == got.len() && first.is_none(), "case {case}: differs first at {first:?}");
         }
     }
 
