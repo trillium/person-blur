@@ -66,7 +66,12 @@ impl GpuContext {
             )
         })?;
         let timestamps = adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY);
-        let required_features = if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+        let mut required_features = if timestamps { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() };
+        // Where the GPU shares memory with the CPU, shaders can write the buffers the CPU maps,
+        // which saves a copy per readback. On a discrete GPU such buffers would be slow.
+        if matches!(adapter.get_info().device_type, wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu) {
+            required_features |= adapter.features() & wgpu::Features::MAPPABLE_PRIMARY_BUFFERS;
+        }
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("person-blur"),
             required_features,
@@ -333,6 +338,9 @@ pub struct GpuRenderer {
     last_gpu_ms: Option<f64>,
     mask_scratch: MaskScratch,
     read_flag: Arc<AtomicU8>,
+    /// The GPU writes the readback buffers itself: `seg_buf` and `seg_read` are one buffer, and
+    /// so are the timestamps' `resolve` and `read`.
+    direct_read: bool,
 }
 
 struct Timing {
@@ -488,25 +496,35 @@ impl GpuRenderer {
         });
         ctx.queue.write_buffer(&weights, 0, bytemuck::cast_slice(&kernel));
 
-        let timing = ctx.timestamps.then(|| Timing {
-            queries: device.create_query_set(&wgpu::QuerySetDescriptor {
-                label: Some("frame timestamps"),
-                ty: wgpu::QueryType::Timestamp,
-                count: 2,
-            }),
-            resolve: device.create_buffer(&wgpu::BufferDescriptor {
+        let direct_read = device.features().contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS);
+        let timing = ctx.timestamps.then(|| {
+            let resolve = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("timestamp resolve"),
                 size: 16,
-                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE
+                    | if direct_read { wgpu::BufferUsages::MAP_READ } else { wgpu::BufferUsages::COPY_SRC },
                 mapped_at_creation: false,
-            }),
-            read: device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("timestamp read"),
-                size: 16,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            }),
-            period_ns: ctx.queue.get_timestamp_period(),
+            });
+            let read = if direct_read {
+                resolve.clone()
+            } else {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("timestamp read"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            };
+            Timing {
+                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("frame timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 2,
+                }),
+                resolve,
+                read,
+                period_ns: ctx.queue.get_timestamp_period(),
+            }
         });
 
         Ok(GpuRenderer {
@@ -526,6 +544,7 @@ impl GpuRenderer {
             last_gpu_ms: None,
             mask_scratch: MaskScratch::default(),
             read_flag: Arc::new(AtomicU8::new(MAPPED)),
+            direct_read,
         })
     }
 
@@ -574,7 +593,13 @@ impl GpuRenderer {
         let acc_b = tex("accum b", blur_size, wgpu::TextureFormat::Rgba16Float, U::TEXTURE_BINDING | U::STORAGE_BINDING);
         let out_tex =
             tex("output", frame, wgpu::TextureFormat::Rgba8Unorm, U::STORAGE_BINDING | U::COPY_SRC | U::TEXTURE_BINDING);
-        let seg_buf = buffer("seg input", seg_bytes, wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC);
+        let seg_use = if self.direct_read { wgpu::BufferUsages::MAP_READ } else { wgpu::BufferUsages::COPY_SRC };
+        let seg_buf = buffer("seg input", seg_bytes, wgpu::BufferUsages::STORAGE | seg_use);
+        let seg_read = if self.direct_read {
+            seg_buf.clone()
+        } else {
+            buffer("seg read", seg_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST)
+        };
         let downscale_params = uniform(device, "downscale params", std::mem::size_of::<DownscaleParams>());
         let blur_h = uniform(device, "blur h params", std::mem::size_of::<BlurParams>());
         let blur_v = uniform(device, "blur v params", std::mem::size_of::<BlurParams>());
@@ -632,7 +657,7 @@ impl GpuRenderer {
             mask_tex,
             out_tex,
             seg_buf,
-            seg_read: buffer("seg read", seg_bytes, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
+            seg_read,
             out_read: buffer(
                 "output read",
                 (out_row_bytes * frame.1) as u64,
@@ -868,7 +893,9 @@ impl GpuRenderer {
             let (gx, gy) = groups(s.seg);
             pass.dispatch_workgroups(gx, gy, 1);
         }
-        enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
+        if !self.direct_read {
+            enc.copy_buffer_to_buffer(&s.seg_buf, 0, &s.seg_read, 0, s.seg_read.size());
+        }
         self.ctx.queue.submit([enc.finish()]);
         Self::remap_upload(s, copied);
         Ok(())
@@ -1047,7 +1074,9 @@ impl GpuRenderer {
         }
         if let Some(t) = &self.timing {
             enc.resolve_query_set(&t.queries, 0..2, &t.resolve, 0);
-            enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+            if !self.direct_read {
+                enc.copy_buffer_to_buffer(&t.resolve, 0, &t.read, 0, 16);
+            }
         }
         if read_back {
             enc.copy_texture_to_buffer(
