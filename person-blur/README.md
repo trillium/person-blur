@@ -354,7 +354,7 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
-  more pairs follow, up to 60 pairs or 20 minutes, and after that it is `unsettled`, which decides
+  more pairs follow, up to 60 pairs or 20 minutes (`--minutes`; pull request quick runs and autoresearch tries pass 8, to end inside their 15-minute job), and after that it is `unsettled`, which decides
   nothing.
 
 So load costs pairs rather than the answer. Each row is 4,000 comparisons drawn from 24 recorded rounds

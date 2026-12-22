@@ -143,7 +143,7 @@ test("a run that stays disturbed is replayed MAX_REPLAYS times and no more, its 
 });
 
 test("disturbed pairs among clean ones are left out, and the clean ones decide", () => {
-  // A disturbed head that reads 10% faster would turn the verdict to faster if its pairs were counted.
+  // A disturbed head that reads 10% faster would stop the verdict reading same if its pairs were counted.
   const quick = { ...CLEAN, disturbed: ["waited for a core"], fastest: { ...HIGH_CLOCK.fastest, frame_ms: HIGH_CLOCK.fastest.frame_ms * 0.9 } };
   const pairs = Array.from({ length: MAX_PAIRS }, (_, n) => (n % 3 === 0 ? { base: CLEAN, head: quick } : { base: CLEAN, head: CLEAN }));
   const result = compare(pairs);

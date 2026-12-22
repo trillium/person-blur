@@ -3,11 +3,13 @@
 // (README, "Measuring on a busy machine"):
 //
 //   node scripts/bench-ab.mjs --base main --head HEAD --out results [--only baseline,cpu] [--work folder]
+//                          [--minutes N]
 //
 // It plays the clip to base and to head in pairs, one right after the other, the order alternating,
 // and looks only at the change within each pair: load that lasts longer than the few seconds of a
 // pair falls on both. The answer is the median over the pairs, given only once the pairs agree on it;
-// a comparison still open after MAX_PAIRS or MAX_MINUTES is "unsettled" and decides nothing.
+// a comparison still open after MAX_PAIRS or --minutes (default MAX_MINUTES; the quick and try jobs pass 8,
+// to end inside their 15-minute job) is "unsettled" and decides nothing.
 //
 // Within a run it reads the fastest twentieth of the frames: under load most frames wait for a
 // processor, and how long says nothing of the code. That holds only without pauses (--unpaced). Between
