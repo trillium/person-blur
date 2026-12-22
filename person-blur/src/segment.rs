@@ -180,6 +180,8 @@ impl SelfieSegmenter {
             #[cfg(target_arch = "aarch64")]
             use_amx_in_depthwise_hwc(&mut model)?;
             #[cfg(target_arch = "aarch64")]
+            swap_in_amx_depthwise_chw(&proto, &mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_amx_pointwise(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
@@ -1775,6 +1777,207 @@ fn tract_uses_amx(model: &TypedModel) -> bool {
     use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
     let on_amx = |op: &OptMatMul| op.mmm.len() == 1 && op.mmm[0].name().starts_with("apple_amx_mmm_f32");
     model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx))
+}
+
+/// Swaps tract's channel-first 3x3 depthwise convolutions (stride 1, one pixel of padding all
+/// round) for [`AmxDepthWiseChw`], where tract uses AMX. Only for planes at least as wide as high,
+/// whose rows tract walks along W, and a multiple of 4 wide. Returns how many it swapped.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_amx_depthwise_chw(proto: &pb::ModelProto, model: &mut TypedModel) -> Result<usize> {
+    if !tract_uses_amx(model) {
+        return Ok(0);
+    }
+    let graph = proto.graph.as_ref().context("model has no graph")?;
+    let f32_dt = f32::datum_type();
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        if node.op.name() != "DepthWiseConv" || node.inputs.len() != 3 || !depthwise_is_channel_first(&node.op.info()?) {
+            continue;
+        }
+        let Some(onnx) = graph.node.iter().find(|n| n.op_type == "Conv" && n.name == node.name) else { continue };
+        if dw_geometry(onnx) != Some(((3, 3), (1, 1), (1, 1), (1, 1))) {
+            continue;
+        }
+        let (input, kernel, bias) = (model.outlet_fact(node.inputs[0])?, model.outlet_fact(node.inputs[1])?, model.outlet_fact(node.inputs[2])?);
+        let output = &node.outputs[0].fact;
+        if [input, kernel, bias, output].iter().any(|f| f.datum_type != f32_dt) {
+            continue;
+        }
+        let (Some(i), Some(o), Some(k), Some(b)) = (input.shape.as_concrete(), output.shape.as_concrete(), &kernel.konst, &bias.konst) else { continue };
+        let r = i.len();
+        if r < 3 || i != o || i[..r - 3].iter().any(|&d| d != 1) {
+            continue;
+        }
+        let (c, h, w) = (i[r - 3], i[r - 2], i[r - 1]);
+        if k.shape() != [c, 1, 9] || b.len() != c || h < 3 || w < h || w < 68 || w % 4 != 0 {
+            continue;
+        }
+        let (kv, bv) = (k.try_as_plain_ram()?, b.try_as_plain_ram()?);
+        let (k, b) = (kv.as_slice::<f32>()?, bv.as_slice::<f32>()?);
+        // Padding is read as 0.0 rather than skipped, which changes nothing as long as a sum is
+        // never -0.0 and a product with 0.0 is a zero.
+        if k.iter().any(|k| !k.is_finite()) || b.iter().any(|b| b.to_bits() == (-0.0f32).to_bits()) {
+            continue;
+        }
+        let table = (0..c).flat_map(|ch| std::iter::once(b[ch]).chain(k[9 * ch..9 * ch + 9].iter().copied())).flat_map(|v| [v.to_bits(); 16]).collect();
+        model.nodes[id].op = Box::new(AmxDepthWiseChw { output: o.to_vec(), c, h, w, table });
+        swapped += 1;
+    }
+    Ok(swapped)
+}
+
+/// tract's channel-first 3x3 depthwise convolution, see [`swap_in_amx_depthwise_chw`]. Along a row
+/// of `w`, tract computes the columns `1..=w - 4` with fused multiply-adds and the first one and
+/// the last three with a separate multiply and add; either way from the bias, tap by tap.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct AmxDepthWiseChw {
+    output: Vec<usize>,
+    c: usize,
+    h: usize,
+    w: usize,
+    /// Per channel its bias and nine weights, each 16 times over, as f32 bits.
+    table: Vec<u32>,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl AmxDepthWiseChw {
+    fn run(&self, x: &[f32], out: &mut [f32]) {
+        let (c, h, w) = (self.c, self.h, self.w);
+        assert!(x.len() == c * h * w && out.len() == x.len() && self.table.len() == c * 160 && h >= 3 && w >= 68 && w % 4 == 0);
+        // Operands the compiler keeps in registers: kernel column by kernel column, four blocks.
+        let fmas: [u64; 12] = std::hint::black_box(std::array::from_fn(|i| {
+            let (kx, v) = ((i / 4) as u64, (i % 4) as u64);
+            amx::VECTOR | v << 20 | (v * 64 + kx * 4) << 10 | kx * 64
+        }));
+        // 16 values on in memory and one register on.
+        let step = 64 + (1u64 << 56);
+        let mut end = [0f32; 80];
+        // SAFETY: the op is only swapped in where tract runs AMX itself. Reads stay in x (the ones
+        // that would pass its end go through `end`), writes in the plane of their channel; the
+        // lengths are asserted above. Nothing between set and clr returns or unwinds.
+        unsafe {
+            amx::set();
+            for ch in 0..c {
+                let (xp, o) = (x.as_ptr().add(ch * h * w), out.as_mut_ptr().add(ch * h * w));
+                let table = self.table.as_ptr().cast::<f32>().add(ch * 160);
+                // This writes column w - 4 too; the tiles below then put the right value there.
+                self.ends(xp, table, o);
+                // Y7 holds the bias throughout.
+                amx::op::<{ amx::LDY }>(table as u64 | 7 << 56);
+                let mut s = 1;
+                loop {
+                    for oy in 0..h {
+                        for v in 0..4u64 {
+                            amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | v << 20 | 7 * 64);
+                        }
+                        let ky0 = (oy == 0) as usize;
+                        let rows = 3 - ky0 - (oy == h - 1) as usize;
+                        let mut from = xp.add((oy + ky0 - 1) * w + s - 1);
+                        let mut at = table.add(16 + ky0 * 48) as u64;
+                        for _ in 0..rows {
+                            let mut px = from as u64;
+                            if ch == c - 1 && from.offset_from(x.as_ptr()) as usize + 80 > x.len() {
+                                std::ptr::copy_nonoverlapping(from, end.as_mut_ptr(), 66);
+                                px = end.as_ptr() as u64;
+                            }
+                            for _ in 0..5 {
+                                amx::op::<{ amx::LDX }>(px);
+                                px = px.wrapping_add(step);
+                            }
+                            for y in 0..3u64 {
+                                amx::op::<{ amx::LDY }>(at | y << 56);
+                                at += 64;
+                            }
+                            for f in fmas {
+                                amx::fma32(f);
+                            }
+                            from = from.wrapping_add(w);
+                        }
+                        let mut to = o.add(oy * w + s) as u64;
+                        for _ in 0..4 {
+                            amx::op::<{ amx::STZ }>(to);
+                            to = to.wrapping_add(step);
+                        }
+                    }
+                    // Tiles of 64 columns; the last one ends at column w - 4.
+                    if s + 63 >= w - 4 {
+                        break;
+                    }
+                    s = (s + 64).min(w - 67);
+                }
+            }
+            amx::clr();
+        }
+    }
+
+    /// Columns 0 and `w - 3..w` of every row of a plane (and column `w - 4`, not as tract has it),
+    /// as the four lanes of one vector.
+    #[inline(always)]
+    unsafe fn ends(&self, x: *const f32, table: *const f32, out: *mut f32) {
+        use std::arch::aarch64::*;
+        unsafe {
+            let w = self.w;
+            let zero = vdupq_n_f32(0.0);
+            let bias = vld1q_f32(table);
+            let k: [float32x4_t; 9] = std::array::from_fn(|t| vld1q_f32(table.add(16 + 16 * t)));
+            // The inputs left of, at and right of each lane's column, 0.0 outside the plane.
+            let line = |y: usize| {
+                let p = x.add(y * w);
+                let (first, last) = (vld1q_f32(p), vld1q_f32(p.add(w - 4)));
+                [vextq_f32::<3>(zero, last), vcopyq_laneq_f32::<0, 0>(last, first), vcopyq_laneq_f32::<0, 1>(vextq_f32::<1>(last, zero), first)]
+            };
+            let (mut above, mut here) = ([zero; 3], line(0));
+            for y in 0..self.h {
+                let below = if y + 1 < self.h { line(y + 1) } else { [zero; 3] };
+                let mut acc = bias;
+                for (r, row) in [above, here, below].iter().enumerate() {
+                    for (kx, v) in row.iter().enumerate() {
+                        acc = vaddq_f32(acc, vmulq_f32(k[3 * r + kx], *v));
+                    }
+                }
+                let o = out.add(y * w);
+                vst1q_f32(o.add(w - 4), acc);
+                vst1q_lane_f32::<0>(o, acc);
+                (above, here) = (here, below);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Op for AmxDepthWiseChw {
+    fn name(&self) -> StaticName {
+        "AmxDepthWiseChw".into()
+    }
+
+    op_as_typed_op!();
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EvalOp for AmxDepthWiseChw {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        ensure!(inputs[0].strides() == &*Tensor::natural_strides(inputs[0].shape()), "AmxDepthWiseChw input is not contiguous");
+        let xv = inputs[0].try_as_plain_ram()?;
+        let x = xv.as_slice::<f32>()?;
+        ensure!(x.len() == self.c * self.h * self.w, "AmxDepthWiseChw input size changed");
+        // SAFETY: f32 has no invalid bit patterns, and every output is written by run.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        self.run(x, out.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?);
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TypedOp for AmxDepthWiseChw {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
 }
 
 /// Moves the [`FastDepthWiseHwc`] nodes to AMX where tract uses it and the kernel has a tile
@@ -9860,6 +10063,65 @@ mod tests {
                 let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert!(bits(a) == bits(b), "case {case}, depthwise {i} differs");
                 assert!(bits(a) == bits(&c[i]), "case {case}, depthwise {i} differs on AMX");
+            }
+        }
+    }
+
+    /// The channel-first depthwise convs on AMX give tract's own to the bit.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn amx_depthwise_chw_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        for (w, h) in [(256usize, 144usize), (320, 176), (208, 144), (144, 256)] {
+            let mut sized = proto.clone();
+            retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (w, h)).unwrap();
+            let model = onnx_loader()
+                .model_for_proto_model(&sized)
+                .unwrap()
+                .with_input_fact(0, f32::fact([1, 3, h, w]).into())
+                .unwrap()
+                .into_optimized()
+                .unwrap();
+            let on_amx = tract_uses_amx(&model);
+            let mut fast = model.clone();
+            let swapped = swap_in_amx_depthwise_chw(&sized, &mut fast).unwrap();
+            eprintln!("{w}x{h}: {swapped} channel-first depthwise convs on AMX");
+            assert!((w, h) != (256, 144) || (swapped > 0) == on_amx);
+            let outlets: Vec<OutletId> = fast.nodes.iter().filter(|n| n.op.name() == "AmxDepthWiseChw").map(|n| OutletId::new(n.id, 0)).collect();
+            if outlets.is_empty() {
+                continue;
+            }
+            // The convs alone, on inputs of their own.
+            for outlet in outlets {
+                let inputs = &model.nodes[outlet.node].inputs;
+                let shape = model.outlet_fact(inputs[0]).unwrap().shape.as_concrete().unwrap().to_vec();
+                let konst = |i: usize| model.outlet_fact(inputs[i]).unwrap().konst.clone().unwrap().into_tvalue();
+                let mut seed = 0x2545f491u32;
+                for case in 0..5 {
+                    let v: Vec<f32> = (0..shape.iter().product::<usize>())
+                        .map(|i| {
+                            seed ^= seed << 13;
+                            seed ^= seed >> 17;
+                            seed ^= seed << 5;
+                            match case {
+                                0 => 0.0,
+                                1 => -0.0,
+                                2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e8 },
+                                3 => (seed as i32) as f32 / 2.0e5,
+                                _ => f32::from_bits((seed & 0x807f_ffff) | 0x3c00_0000 | (seed.rotate_left(9) & 0x0f80_0000)),
+                            }
+                        })
+                        .collect();
+                    let x = Tensor::from_shape(&shape, &v).unwrap();
+                    let run = |m: &TypedModel| {
+                        let out = m.nodes[outlet.node].op.eval(&EvalContext::out_of_plan(), tvec!(x.clone().into(), konst(1), konst(2))).unwrap().remove(0);
+                        assert_eq!(out.shape(), &shape[..]);
+                        out.to_plain_array_view::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+                    };
+                    let (want, got) = (run(&model), run(&fast));
+                    let first = want.iter().zip(&got).position(|(a, b)| a != b);
+                    assert!(first.is_none(), "{shape:?} case {case}: differs first at {first:?}");
+                }
             }
         }
     }
