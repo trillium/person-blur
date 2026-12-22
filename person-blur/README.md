@@ -195,10 +195,11 @@ tract's to the bit, so a change that matches tract on x86 but not on arm64 fails
 
 The emulated CPU is `neoverse-n1` (`QEMU_CPU`): NEON, fp16 and dot product, no SVE, like an M1.
 qemu's default CPU has SVE, and tract then runs SVE matrix kernels that no Mac has. What the
-emulation cannot copy: on macOS tract runs its f32 matrix multiplies on Apple's AMX unit, and the
-GPU work runs on Metal. So a change to person-blur's own code or to tract's NEON paths (depthwise,
-resize, element-wise ops) reads true to arm64 here; a change that mainly saves matrix-multiply
-work still needs a run on the Mac.
+emulation cannot copy: on macOS tract runs its f32 matrix multiplies on Apple's AMX unit, and
+wherever it does, person-blur runs its own AMX versions of the 1x1, first and depthwise
+convolutions; the GPU work runs on Metal. So a change to person-blur's NEON code or to tract's NEON
+paths (resize, element-wise ops) reads true to arm64 here; a change to the convolutions or one that
+mainly saves matrix-multiply work still needs a run on the Mac.
 
 On 2026-12-15, main (44d8fd0) read 42.12 and PR 19's branch (9c1ceae) 41.28: 2.0% fewer on
 arm64, where its callgrind count on x86 read 53% fewer. With PR 19's x86-only gate on

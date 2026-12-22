@@ -299,3 +299,59 @@ Ideas not done, and why:
   its consumer (redoes work), pre-broadcast pointwise weights (register limits), wider intrinsic
   depthwise tiles (spills), smoother/packing fused into the blur (about 5K).
 - Changes that are not bit-identical need the owner's call.
+
+### 2026-12-22, M1 Ultra (Metal), $19 budget
+
+From main with PR #35's arm64 resize fix (the library code of 127a6f7): 31.24 to 13.40
+instructions_m per frame (57% fewer) in 22 experiments: the baseline, 13 kept, 4 discarded, 4
+crashed (3 were tests that fail on purpose to print each graph node's instructions; 1 was a first
+conv test that covered sizes tract does not run as a direct conv, fixed in the next run). $19.30
+over two Claude processes on Opus 5.6: `segment-input` for 20 experiments, then `gpu-encode` for 2.
+Masks and output frames hash the same as main's over the clip on this Mac (600 GPU and 200 CPU
+frames, mask 256, 192 and 128), and over 30 frames on x86_64 and arm64 Linux with a software GPU,
+where none of the AMX code runs.
+
+Timed in turn with main (`scripts/bench-ab.mjs`), the GPU backend ran faster in all 60 pairs:
+the fastest frames took 42% less time on this Mac (the model 48% less, the median frame 3.88 to
+2.35 ms) and 44% less on the Studio's M1 Max. Both still read unsettled. The clock filter left out
+every pair, because AMX work lowers the cycles per CPU millisecond the filter reads (2.84 against
+3.01 GHz here). The CPU backend, where the model is a small share of the frame, read 6.0% faster.
+
+Most of the gain is Apple's AMX unit, the matrix coprocessor tract's own `apple_amx_mmm_f32` kernels
+use. Each AMX op is swapped in only where tract picks that kernel for the model (`tract_uses_amx`),
+so Linux arm64, a virtual Mac and qemu keep the NEON paths. AMX is undocumented: the instruction
+encodings are written by hand, as in tract (`amx::op`, `amx::set`, `amx::clr`).
+
+- Kept, 31.24 to 20.65: `AmxPointwise`. The 1x1 convs tract runs on NEON tiles go to 64 pixel by
+  16 channel AMX tiles that read the activation in place; the same fused sums in the same k order.
+- Kept, 20.65 to 19.30: `FastResize` exact 2x in both directions as one NEON pass that shares each
+  near and far product between the two outputs reading it.
+- Kept, 19.30 to 17.53: the first conv on AMX (the fused points in 64 by 16 tiles, the separate
+  multiply and add points 16 channels at a time on NEON).
+- Kept, 17.53 to 16.50 and 16.50 to 15.52: the channel-last depthwise convs on AMX (one vector
+  multiply-add per tap for 16 channels), then the channel-first 3x3 depthwise conv in 64 column tiles.
+- Kept, 15.52 to 14.72: element-wise passes left on scalar fallbacks on arm64 (broadcast multiplies,
+  channel-last means, scale then add) in NEON blocks or one AMX pass.
+- Kept, 14.72 to 14.44: channel-last activations transposed on AMX, and the matmuls tract
+  already runs on AMX taken without its pack.
+- Kept, 14.44 to 13.50 in four steps: tighter AMX and NEON loops (one asm block per tile, operands
+  in registers, ReLUs and residual adds folded into the depthwise tiles, register pairs for aligned
+  loads and stores).
+- Kept, 13.50 to 13.40: where the GPU shares memory with the CPU (wgpu `IntegratedGpu` or `Cpu`),
+  `MAPPABLE_PRIMARY_BUFFERS`: the GPU writes the segmentation input and the timestamps straight into
+  the buffers the CPU maps, so two copies a frame go.
+- Discarded: 8x8 activation packs for channel-last inputs (31.16, under the margin); folding the
+  ReLUs and residual adds with more operands built in registers than a tile has room for (14.25
+  twice, before the leaner version was kept); no Metal debug labels in release builds (13.40).
+
+How to profile the model here: a throwaway test that runs the plan one node at a time and reads
+`usage.rs`'s instruction counter around each node, then panics with the list, largest first. The
+run did this three times, and the next tries went after the largest nodes.
+
+Ideas not done, and why:
+- Hard swish on AMX would lower the count, but is expected to run slower than the NEON version.
+- wgpu splits each frame into about nine Metal command buffers. Merging them means encoding through
+  `wgpu::hal`, where wgpu no longer tracks what the GPU still reads.
+- `gpu-upload` and `mask-smoothing` were not reached: the budget ended in `gpu-encode`. The CPU copy
+  of each 3.7 MB frame in `upload` is about 3% of the count.
+- The model input still gets a fresh tensor every frame (`segment_filled`).
