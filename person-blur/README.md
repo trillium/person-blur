@@ -102,10 +102,12 @@ them only with runs on the same machine.
 ### Timings from a real M1 on GitHub
 
 [`.github/workflows/studio-bench.yml`](../.github/workflows/studio-bench.yml) runs the harness on a
-self-hosted Mac Studio (`runs-on: studio`) for every pull request from a branch of this repository,
-and on demand from the Actions page. It plays the clip three times to `baseline` (GPU, Metal) and
-`cpu` from `variants.toml` and posts the tables to the job summary, an artifact (`studio-bench`,
-with `results.json` and the stills) and one comment on the pull request, which later runs update.
+self-hosted Mac Studio (`runs-on: studio`) for every pull request from a branch of this repository
+(in quick mode, below), weekly on `main`, and on demand from the Actions page. The full bench, which
+the weekly run and a dispatch without `quick` do, plays the clip three times to `baseline` (GPU, Metal)
+and `cpu` from `variants.toml` and posts the tables to the job summary and an artifact (`studio-bench`,
+with `results.json` and the stills); a pull request's quick run posts the timing comment, which later
+runs update.
 Other work on that Mac moves the times in those tables (see [Noise](#noise)), so the summary gives the
 load average before the build.
 
@@ -115,7 +117,7 @@ decide: the job times the commit in turn with the code it changes
 `main` it started from, and `main` with its commit before. A change to nothing that the bench builds or
 plays is not timed. The verdict is a report, not a check: the job passes whatever it says.
 
-A pull request from an `autoresearch/` branch gets quick mode, which an autoresearch run waits on: only
+Every pull request gets quick mode, which keeps the job to a few minutes and is what an autoresearch run waits on: only
 the in-turn timing of the GPU backend, at 150 frames a run, with no report tables. Its builds and crates
 stay between jobs in `studio-bench-cache` beside the checkout, so a later run compiles only person-blur.
 The verdict and the M1's own instruction count per frame come as before. Quick mode, and a commit to

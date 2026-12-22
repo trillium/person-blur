@@ -3,9 +3,10 @@
 # however busy the Mac is (person-blur/README.md, "Measuring on a busy machine"). The timings go to the
 # job summary, an artifact and, on a pull request, one comment that each later run updates.
 #
-# Quick mode, for autoresearch branches (autoresearch/...) and on demand: only the in-turn timing of the
-# GPU backend, 150 frames a run, no report tables, and builds and crates kept between jobs, so a verdict
-# comes in minutes. Every other pull request gets the full bench.
+# Quick mode, for every pull request and on demand: only the in-turn timing of the GPU backend,
+# 150 frames a run, no report tables, and builds and crates kept between jobs, so a verdict comes in
+# minutes (the full bench took 17 to 37). The full bench (GPU and CPU backends, 3 repeats, then the
+# in-turn timing) runs weekly on main and on a manual dispatch.
 #
 # With `try` (the autoresearch loop's request, scripts/claude-experiment.ts): the dispatched commit, on
 # main, is only the harness, and the commit named by `try` is judged against `base`: its tests, the
@@ -30,6 +31,8 @@ on:
         type: string
         default: ""
   pull_request:
+  schedule:
+    - cron: "0 9 * * 1" # Mondays, 09:00 UTC; the full bench of main
 
 # The Mac takes one job at a time, so a newer push replaces the run it makes stale.
 concurrency:
@@ -50,10 +53,12 @@ jobs:
     # refuses those jobs too.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: studio
-    timeout-minutes: 90 # about 10 on an idle Mac, 60 when it is overloaded and the pairs never agree
+    # A quick run is a few minutes; the full bench is about 10 on an idle Mac, 60 when it is overloaded
+    # and the pairs never agree.
+    timeout-minutes: ${{ (github.event_name == 'pull_request' || inputs.quick == true || inputs.try != '') && 15 || 90 }}
     env:
       COMMIT: ${{ inputs.try || github.event.pull_request.head.sha || github.sha }}
-      QUICK: ${{ (github.event_name == 'pull_request' && startsWith(github.head_ref, 'autoresearch/')) || inputs.quick == true || inputs.try != '' }}
+      QUICK: ${{ github.event_name == 'pull_request' || inputs.quick == true || inputs.try != '' }}
       BASE: ${{ inputs.base }}
       TRY: ${{ inputs.try }}
     steps:
