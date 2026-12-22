@@ -343,8 +343,9 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
   (`waited_ms_per_frame`: `ri_runnable_time` minus CPU time, in mach time units, which the kernel counts
   in steps of a few milliseconds, so it is read over a whole run), and the heat level before and after
   (`thermal_before`, `thermal_after`, the notify key `com.apple.system.thermalpressurelevel`, 0 normal).
-  A run is disturbed when it waited more than 0.5 ms a frame, kept under 80% of its cycles on
-  performance cores, or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
+  A run is disturbed when its threads waited for more than a quarter of their CPU time, kept under 80% of
+  its cycles on performance cores (checked only for a run that kept under 1.5 cores busy: the cpu
+  variant uses every core, efficiency cores included, by design), or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
   twice, and never waits for a quiet Mac. A pair with a run still disturbed is left out of the frame
   times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
   use every run, since load only adds to them. Only unpaced runs are compared. The two limits are
