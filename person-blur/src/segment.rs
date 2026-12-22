@@ -175,6 +175,8 @@ impl SelfieSegmenter {
                 fold_reshapes_into_producers(&mut model)?;
             }
             swap_in_suffix_bin(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
+            swap_in_amx_pointwise(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
             let plan = model.into_runnable()?;
@@ -1928,6 +1930,475 @@ impl EvalOp for FastDepthWiseHwc {
 
 #[cfg(target_arch = "aarch64")]
 impl TypedOp for FastDepthWiseHwc {
+    fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
+        Ok(tvec!(f32::fact(&self.output)))
+    }
+
+    as_op!();
+}
+
+/// Swaps the f32 matmuls of the 1x1 convolutions that tract runs on its NEON kernels for
+/// [`AmxPointwise`], on Apple processors where tract runs others of the same model on its AMX
+/// kernel. Both kernels, and this op, compute an output as +0.0 plus one fused multiply-add per k
+/// in order, then the fused ops in order. tract keeps the narrow and the scattered outputs off
+/// AMX because its tile is 32x32 and stores them lane by lane. Returns how many it swapped.
+#[cfg(target_arch = "aarch64")]
+fn swap_in_amx_pointwise(model: &mut TypedModel) -> Result<usize> {
+    use tract_onnx::tract_core::ops::matmul::optimized::{MatMulOperand, OptMatMul, ProtoFusedSpec};
+    use tract_onnx::tract_core::tract_linalg::mmm::OutputStoreSpec;
+    use tract_onnx::tract_core::tract_linalg::BinOp;
+    let runs_on = |op: &OptMatMul, prefix: &str| op.mmm.len() == 1 && op.mmm[0].name().starts_with(prefix);
+    if !model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(|op| runs_on(op, "apple_amx_mmm_f32"))) {
+        return Ok(0);
+    }
+    let f32_dt = f32::datum_type();
+    let mut swapped = 0;
+    for id in 0..model.nodes.len() {
+        let node = &model.nodes[id];
+        let Some(op) = node.op_as::<OptMatMul>() else { continue };
+        if !runs_on(op, "arm64simd_mmm_f32") || !op.trivial_path || op.c_fact.datum_type != f32_dt {
+            continue;
+        }
+        let (Some(c_shape), Some(cm), Some(cn)) = (op.c_fact.shape.as_concrete(), op.c_m_axis, op.c_n_axis) else { continue };
+        if cm == cn || c_shape.iter().enumerate().any(|(i, &d)| i != cm && i != cn && d != 1) {
+            continue;
+        }
+        let (m, n, hwc_out) = (c_shape[cm], c_shape[cn], cm < cn);
+        if m < 16 || m % 16 != 0 || n < 2 || (hwc_out && n % 8 != 0) {
+            continue;
+        }
+        let [ProtoFusedSpec::AddMatMul { geo, a: MatMulOperand::Input(act), b: MatMulOperand::Const(w), .. }, epilogue @ .., ProtoFusedSpec::Store(oss)] = &op.micro_ops[..] else {
+            continue;
+        };
+        let Some(k) = geo.k.as_i64().map(|k| k as usize) else { continue };
+        if k == 0 || w.k() != k || w.mn() != n || !matches!(oss[..], [OutputStoreSpec::View { m_axis: Some(a), n_axis: Some(b), .. }] if a == cm && b == cn) {
+            continue;
+        }
+        let konst = |slot: usize| -> Option<Vec<f32>> {
+            let t = model.outlet_fact(*node.inputs.get(slot)?).ok()?.konst.clone()?;
+            if t.datum_type() != f32_dt {
+                return None;
+            }
+            Some(t.try_as_plain_ram().ok()?.as_slice::<f32>().ok()?.to_vec())
+        };
+        // A bias per channel, then at most one of a scalar max and a matrix of the output's shape.
+        let (mut bias, mut max, mut add, mut fits) = (None, None, None, true);
+        for (i, o) in epilogue.iter().enumerate() {
+            match o {
+                ProtoFusedSpec::BinPerCol(v, BinOp::Add, _) if i == 0 => {
+                    bias = konst(*v).filter(|b| b.len() == n).map(|b| b.iter().map(|v| v.to_bits()).chain(std::iter::repeat(0)).take(n.next_multiple_of(16)).collect::<Vec<u32>>());
+                    fits &= bias.is_some();
+                }
+                ProtoFusedSpec::BinScalar(v, BinOp::Max) if i + 1 == epilogue.len() => {
+                    max = konst(*v).filter(|s| s.len() == 1).map(|s| s[0].to_bits());
+                    fits &= max.is_some();
+                }
+                ProtoFusedSpec::AddUnicast(OutputStoreSpec::View { m_axis: Some(ma), n_axis: Some(na), .. }, v, _) if i + 1 == epilogue.len() && !hwc_out => {
+                    let fact = node.inputs.get(*v).and_then(|o| model.outlet_fact(*o).ok());
+                    let shape = fact.filter(|f| f.datum_type == f32_dt).and_then(|f| f.shape.as_concrete());
+                    fits &= na < ma && shape.is_some_and(|s| s.get(*ma) == Some(&m) && s.get(*na) == Some(&n) && s.iter().product::<usize>() == m * n);
+                    add = Some(*v);
+                }
+                _ => fits = false,
+            }
+        }
+        if !fits {
+            continue;
+        }
+        // The activation's pack: read what it packs instead.
+        let pack_outlet = node.inputs[*act];
+        let pack = &model.nodes[pack_outlet.node];
+        if pack.op.name() != "OptMatMulPack" || pack.inputs.len() != 1 || pack.outputs[0].successors.len() != 1 {
+            continue;
+        }
+        let info = pack.op.info()?.join(" ");
+        let axis = |key: &str| info.split(key).nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok());
+        let (Some(k_axis), Some(m_axis)) = (axis("k axis: "), axis("mn axis: ")) else { continue };
+        let mut src = pack.inputs[0];
+        let src_fact = model.outlet_fact(src)?;
+        let Some(s) = src_fact.shape.as_concrete() else { continue };
+        let hwc_in = m_axis < k_axis;
+        if src_fact.datum_type != f32_dt
+            || s.get(k_axis) != Some(&k)
+            || s.get(m_axis) != Some(&m)
+            || s.iter().product::<usize>() != k * m
+            || (hwc_in && k % 8 != 0)
+        {
+            continue;
+        }
+        // A reshape that only feeds the pack keeps the values in order: read its input.
+        while model.nodes[src.node].op.name() == "IntoShape" && model.nodes[src.node].inputs.len() == 1 && model.nodes[src.node].outputs[0].successors.len() == 1 {
+            let before = model.nodes[src.node].inputs[0];
+            let f = model.outlet_fact(before)?;
+            if f.datum_type != f32_dt || f.shape.as_concrete().map(|s| s.iter().product::<usize>()) != Some(k * m) {
+                break;
+            }
+            src = before;
+        }
+        // Weights in blocks of 16 channels, k by k; channels past n are zero.
+        let blocks = n.div_ceil(16);
+        let mut weights = vec![0u32; blocks * k * 16];
+        let mut row = vec![0.0f32; k];
+        for j in 0..n {
+            w.extract_at_mn_f32(j, &mut row)?;
+            for (kk, v) in row.iter().enumerate() {
+                weights[(j / 16 * k + kk) * 16 + j % 16] = v.to_bits();
+            }
+        }
+        let act = *act;
+        let fast = AmxPointwise { output: c_shape.to_vec(), act, k, m, n, hwc_in, hwc_out, weights, bias, max, add };
+        model.nodes[id].op = Box::new(fast);
+        model.add_edge(src, InletId::new(id, act))?;
+        swapped += 1;
+    }
+    if swapped > 0 {
+        // The packs now feed nothing; drop them from the graph.
+        model.compact()?;
+    }
+    Ok(swapped)
+}
+
+/// A 1x1 convolution of `m` pixels from `k` to `n` channels on Apple's AMX unit, in tiles of 64
+/// pixels by 16 channels. See [`swap_in_amx_pointwise`] for the arithmetic it repeats.
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct AmxPointwise {
+    output: Vec<usize>,
+    /// Input slot of the activation.
+    act: usize,
+    k: usize,
+    m: usize,
+    n: usize,
+    /// The activation holds each pixel's channels together (else each channel's pixels).
+    hwc_in: bool,
+    /// The same for the output.
+    hwc_out: bool,
+    /// `weights[(block * k + kk) * 16 + channel % 16]`, as bits.
+    weights: Vec<u32>,
+    /// One value per channel, padded to whole blocks, as bits.
+    bias: Option<Vec<u32>>,
+    max: Option<u32>,
+    /// Input slot of a matrix added to the output (channel first, as the output then is).
+    add: Option<usize>,
+}
+
+/// AMX instruction numbers and operand bits, as tract's `build.rs` and its AMX kernel use them.
+#[cfg(target_arch = "aarch64")]
+mod amx {
+    pub const LDX: u32 = 0;
+    pub const LDY: u32 = 1;
+    pub const STZ: u32 = 5;
+    pub const FMA32: u32 = 12;
+    pub const VECFP: u32 = 19;
+    /// `fma32`: leave Z, Y or X out of `z + x * y`.
+    pub const SKIP_Z: u64 = 1 << 27;
+    pub const SKIP_Y: u64 = 1 << 28;
+    pub const SKIP_X: u64 = 1 << 29;
+    /// `fma32` on one row of Z rather than on a 16x16 tile.
+    pub const VECTOR: u64 = 1 << 63;
+    /// `vecfp`: `z = max(x, z)` on f32 lanes.
+    pub const MAX_F32: u64 = 7 << 47 | 1 << 44;
+
+    /// One AMX instruction on `operand`.
+    ///
+    /// # Safety
+    /// The processor has AMX and it is switched on; a load or store operand points at 64 bytes.
+    #[inline(always)]
+    pub unsafe fn op<const OP: u32>(operand: u64) {
+        unsafe {
+            std::arch::asm!(
+                ".word (0x201000 + ({op} << 5) + 0{x} - ((0{x} >> 4) * 6))",
+                op = const OP,
+                x = in(reg) operand,
+                options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// Switches AMX on for this thread, all its registers zero.
+    ///
+    /// # Safety
+    /// The processor has AMX.
+    pub unsafe fn set() {
+        unsafe { std::arch::asm!("nop", "nop", "nop", ".word 0x201220", options(nostack, preserves_flags)) }
+    }
+
+    /// Switches AMX off again.
+    ///
+    /// # Safety
+    /// AMX is on.
+    pub unsafe fn clr() {
+        unsafe { std::arch::asm!("nop", "nop", "nop", ".word 0x201221", options(nostack, preserves_flags)) }
+    }
+}
+
+/// `Z[v] += pixels[v] (x) weights` for the four 16x16 tiles `v` and every k: `COEF` loads 16
+/// weights to register 0 of its file, `PIX` loads 16 pixels per tile to registers 0 to 3 of the
+/// other. `fma` holds the four tile operands; `stride` is the bytes from one k's pixels to the next.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn amx_tiles<const COEF: u32, const PIX: u32>(weights: *const f32, pixels: [*const f32; 4], stride: usize, fma: [u64; 4], k: usize) {
+    let p = |v: usize| pixels[v] as u64 | (v as u64) << 56;
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            ".word (0x201000 + ({coef} << 5) + 0{w} - ((0{w} >> 4) * 6))",
+            ".word (0x201000 + ({pix} << 5) + 0{p0} - ((0{p0} >> 4) * 6))",
+            ".word (0x201000 + ({pix} << 5) + 0{p1} - ((0{p1} >> 4) * 6))",
+            ".word (0x201000 + ({pix} << 5) + 0{p2} - ((0{p2} >> 4) * 6))",
+            ".word (0x201000 + ({pix} << 5) + 0{p3} - ((0{p3} >> 4) * 6))",
+            "add {w}, {w}, #64",
+            "add {p0}, {p0}, {s}",
+            "add {p1}, {p1}, {s}",
+            "add {p2}, {p2}, {s}",
+            "add {p3}, {p3}, {s}",
+            ".word (0x201000 + (12 << 5) + 0{f0} - ((0{f0} >> 4) * 6))",
+            ".word (0x201000 + (12 << 5) + 0{f1} - ((0{f1} >> 4) * 6))",
+            ".word (0x201000 + (12 << 5) + 0{f2} - ((0{f2} >> 4) * 6))",
+            ".word (0x201000 + (12 << 5) + 0{f3} - ((0{f3} >> 4) * 6))",
+            "subs {k}, {k}, #1",
+            "b.ne 2b",
+            coef = const COEF,
+            pix = const PIX,
+            w = inout(reg) weights => _,
+            p0 = inout(reg) p(0) => _,
+            p1 = inout(reg) p(1) => _,
+            p2 = inout(reg) p(2) => _,
+            p3 = inout(reg) p(3) => _,
+            s = in(reg) stride,
+            f0 = in(reg) fma[0],
+            f1 = in(reg) fma[1],
+            f2 = in(reg) fma[2],
+            f3 = in(reg) fma[3],
+            k = inout(reg) k => _,
+            options(nostack),
+        );
+    }
+}
+
+/// Transposes `blocks` 8x8 blocks: eight rows of `8 * blocks` floats, `k` apart, into `8 * blocks`
+/// rows of eight floats, 32 floats apart.
+#[cfg(target_arch = "aarch64")]
+unsafe fn transpose_rows8(src: *const f32, k: usize, dst: *mut f32, blocks: usize) {
+    unsafe {
+        std::arch::asm!(
+            "2:",
+            "ldp q0, q1, [{p0}], #32",
+            "ldp q2, q3, [{p1}], #32",
+            "ldp q4, q5, [{p2}], #32",
+            "ldp q6, q7, [{p3}], #32",
+            "ldp q16, q17, [{p4}], #32",
+            "ldp q18, q19, [{p5}], #32",
+            "ldp q20, q21, [{p6}], #32",
+            "ldp q22, q23, [{p7}], #32",
+            // Columns 0 to 3 of rows 0 to 3, then of rows 4 to 7.
+            "trn1 v24.4s, v0.4s, v2.4s",
+            "trn2 v25.4s, v0.4s, v2.4s",
+            "trn1 v26.4s, v4.4s, v6.4s",
+            "trn2 v27.4s, v4.4s, v6.4s",
+            "trn1 v28.4s, v16.4s, v18.4s",
+            "trn2 v29.4s, v16.4s, v18.4s",
+            "trn1 v30.4s, v20.4s, v22.4s",
+            "trn2 v31.4s, v20.4s, v22.4s",
+            "trn1 v0.2d, v24.2d, v26.2d",
+            "trn1 v2.2d, v25.2d, v27.2d",
+            "trn2 v4.2d, v24.2d, v26.2d",
+            "trn2 v6.2d, v25.2d, v27.2d",
+            "trn1 v16.2d, v28.2d, v30.2d",
+            "trn1 v18.2d, v29.2d, v31.2d",
+            "trn2 v20.2d, v28.2d, v30.2d",
+            "trn2 v22.2d, v29.2d, v31.2d",
+            // Columns 4 to 7.
+            "trn1 v24.4s, v1.4s, v3.4s",
+            "trn2 v25.4s, v1.4s, v3.4s",
+            "trn1 v26.4s, v5.4s, v7.4s",
+            "trn2 v27.4s, v5.4s, v7.4s",
+            "trn1 v28.4s, v17.4s, v19.4s",
+            "trn2 v29.4s, v17.4s, v19.4s",
+            "trn1 v30.4s, v21.4s, v23.4s",
+            "trn2 v31.4s, v21.4s, v23.4s",
+            "trn1 v1.2d, v24.2d, v26.2d",
+            "trn1 v3.2d, v25.2d, v27.2d",
+            "trn2 v5.2d, v24.2d, v26.2d",
+            "trn2 v7.2d, v25.2d, v27.2d",
+            "trn1 v17.2d, v28.2d, v30.2d",
+            "trn1 v19.2d, v29.2d, v31.2d",
+            "trn2 v21.2d, v28.2d, v30.2d",
+            "trn2 v23.2d, v29.2d, v31.2d",
+            "stp q0, q16, [{d}]",
+            "stp q2, q18, [{d}, #128]",
+            "stp q4, q20, [{d}, #256]",
+            "stp q6, q22, [{d}, #384]",
+            "stp q1, q17, [{d}, #512]",
+            "stp q3, q19, [{d}, #640]",
+            "stp q5, q21, [{d}, #768]",
+            "stp q7, q23, [{d}, #896]",
+            "add {d}, {d}, #1024",
+            "subs {n}, {n}, #1",
+            "b.ne 2b",
+            p0 = inout(reg) src => _,
+            p1 = inout(reg) src.add(k) => _,
+            p2 = inout(reg) src.add(2 * k) => _,
+            p3 = inout(reg) src.add(3 * k) => _,
+            p4 = inout(reg) src.add(4 * k) => _,
+            p5 = inout(reg) src.add(5 * k) => _,
+            p6 = inout(reg) src.add(6 * k) => _,
+            p7 = inout(reg) src.add(7 * k) => _,
+            d = inout(reg) dst => _,
+            n = inout(reg) blocks => _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl AmxPointwise {
+    /// The whole product. `add` is there when the op has one, of the output's length.
+    fn run(&self, x: &[f32], add: Option<&[f32]>, out: &mut [f32]) {
+        let (k, m, n) = (self.k, self.m, self.n);
+        assert!(x.len() == k * m && out.len() == m * n && m % 16 == 0 && add.is_none_or(|a| a.len() == m * n && !self.hwc_out));
+        assert!(self.weights.len() == n.div_ceil(16) * k * 16 && self.bias.as_ref().is_none_or(|b| b.len() == n.div_ceil(16) * 16));
+        assert!(if self.hwc_in { k % 8 == 0 } else { true } && (!self.hwc_out || n % 8 == 0));
+        // Two panels of 32 pixels, `panel[kk * 32 + pixel]`, when the input's channels are together.
+        let mut panels = vec![0f32; if self.hwc_in { 64 * k } else { 0 }];
+        let floor = [f32::from_bits(self.max.unwrap_or(0)); 16];
+        // SAFETY: the op is only swapped in where tract runs AMX itself. Every pointer below is
+        // inside the slices whose lengths are asserted above: pixels p0..p0 + 16 * tiles are below
+        // m, channels below n (weights and bias are padded to whole blocks), and a tile that is
+        // not used reads tile 0's pixels again. Nothing between set and clr returns or unwinds.
+        unsafe {
+            amx::set();
+            // X7 holds the floor of a max throughout.
+            amx::op::<{ amx::LDX }>(floor.as_ptr() as u64 | 7 << 56);
+            for p0 in (0..m).step_by(64) {
+                let tiles = ((m - p0) / 16).min(4);
+                let (mut pixels, mut stride) = ([x.as_ptr().wrapping_add(p0); 4], m * 4);
+                if self.hwc_in {
+                    stride = 128;
+                    pixels = [panels.as_ptr(); 4];
+                    for i in (0..tiles * 16).step_by(8) {
+                        transpose_rows8(x.as_ptr().add((p0 + i) * k), k, panels.as_mut_ptr().add(i / 32 * 32 * k + i % 32), k / 8);
+                    }
+                }
+                for (v, p) in pixels.iter_mut().enumerate().take(tiles) {
+                    *p = p.add(if self.hwc_in { v / 2 * 32 * k + v % 2 * 16 } else { v * 16 });
+                }
+                for c0 in (0..n).step_by(16) {
+                    if self.hwc_out {
+                        self.tile_hwc(pixels, stride, p0, tiles, c0, out.as_mut_ptr());
+                    } else {
+                        self.tile_chw(pixels, stride, p0, tiles, c0, add.map(|a| a.as_ptr()), out.as_mut_ptr());
+                    }
+                }
+            }
+            amx::clr();
+        }
+    }
+
+    /// Pixels on Y, channels on X: a row of Z is one pixel's 16 channels.
+    #[inline(always)]
+    unsafe fn tile_hwc(&self, pixels: [*const f32; 4], stride: usize, p0: usize, tiles: usize, c0: usize, out: *mut f32) {
+        unsafe {
+            let n = self.n;
+            for v in 0..4u64 {
+                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z | v << 20);
+            }
+            let w = self.weights.as_ptr().cast::<f32>().add(c0 * self.k);
+            amx_tiles::<{ amx::LDX }, { amx::LDY }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 6), self.k);
+            if let Some(bias) = &self.bias {
+                amx::op::<{ amx::LDX }>(bias.as_ptr().add(c0) as u64 | 4 << 56);
+                for v in 0..4u64 {
+                    amx::op::<{ amx::FMA32 }>(amx::SKIP_Y | v << 20 | (4 * 64) << 10);
+                }
+            }
+            let part = n - c0 < 16;
+            let mut lanes = [0f32; 16];
+            for v in 0..tiles {
+                for j in 0..16 {
+                    let row = (4 * j + v) as u64;
+                    if self.max.is_some() {
+                        amx::op::<{ amx::VECFP }>(amx::MAX_F32 | (7 * 64) << 10 | row << 20);
+                    }
+                    let to = out.add((p0 + 16 * v + j) * n + c0);
+                    if part {
+                        // The last 8 channels: a store of 16 would run into the next pixel.
+                        amx::op::<{ amx::STZ }>(lanes.as_mut_ptr() as u64 | row << 56);
+                        std::ptr::copy_nonoverlapping(lanes.as_ptr(), to, 8);
+                    } else {
+                        amx::op::<{ amx::STZ }>(to as u64 | row << 56);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Pixels on X, channels on Y: a row of Z is 16 pixels of one channel.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tile_chw(&self, pixels: [*const f32; 4], stride: usize, p0: usize, tiles: usize, c0: usize, add: Option<*const f32>, out: *mut f32) {
+        unsafe {
+            for v in 0..4u64 {
+                amx::op::<{ amx::FMA32 }>(amx::SKIP_X | amx::SKIP_Y | amx::SKIP_Z | v << 20);
+            }
+            let w = self.weights.as_ptr().cast::<f32>().add(c0 * self.k);
+            amx_tiles::<{ amx::LDY }, { amx::LDX }>(w, pixels, stride, std::array::from_fn(|v| (v as u64) << 20 | (v as u64) << 16), self.k);
+            if let Some(bias) = &self.bias {
+                amx::op::<{ amx::LDY }>(bias.as_ptr().add(c0) as u64 | 4 << 56);
+                for v in 0..4u64 {
+                    amx::op::<{ amx::FMA32 }>(amx::SKIP_X | v << 20 | 4 * 64);
+                }
+            }
+            for j in 0..(self.n - c0).min(16) {
+                for v in 0..tiles {
+                    let row = (4 * j + v) as u64;
+                    let at = (c0 + j) * self.m + p0 + 16 * v;
+                    if let Some(add) = add {
+                        amx::op::<{ amx::LDY }>(add.add(at) as u64 | 5 << 56);
+                        amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | row << 20 | 5 * 64);
+                    }
+                    if self.max.is_some() {
+                        amx::op::<{ amx::VECFP }>(amx::MAX_F32 | (7 * 64) << 10 | row << 20);
+                    }
+                    amx::op::<{ amx::STZ }>(out.add(at) as u64 | row << 56);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Op for AmxPointwise {
+    fn name(&self) -> StaticName {
+        "AmxPointwise".into()
+    }
+
+    op_as_typed_op!();
+}
+
+#[cfg(target_arch = "aarch64")]
+impl EvalOp for AmxPointwise {
+    op_out_of_plan!();
+
+    fn eval(&self, _ctx: &EvalContext, inputs: TVec<TValue>) -> TractResult<TVec<TValue>> {
+        let natural = |t: &Tensor| t.strides() == &*Tensor::natural_strides(t.shape());
+        ensure!(natural(&inputs[self.act]) && self.add.is_none_or(|a| natural(&inputs[a])), "AmxPointwise inputs are not contiguous");
+        let xv = inputs[self.act].try_as_plain_ram()?;
+        let x = xv.as_slice::<f32>()?;
+        let av = self.add.map(|a| inputs[a].try_as_plain_ram()).transpose()?;
+        let add = av.as_ref().map(|a| a.as_slice::<f32>()).transpose()?;
+        ensure!(x.len() == self.k * self.m && add.is_none_or(|a| a.len() == self.m * self.n), "AmxPointwise input sizes changed");
+        // SAFETY: f32 has no invalid bit patterns, and every output is written by run.
+        let mut out = unsafe { Tensor::uninitialized::<f32>(&self.output)? };
+        self.run(x, add, out.try_as_plain_ram_mut()?.as_slice_mut::<f32>()?);
+        Ok(tvec!(out.into_tvalue()))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl TypedOp for AmxPointwise {
     fn output_facts(&self, _inputs: &[&TypedFact]) -> TractResult<TVec<TypedFact>> {
         Ok(tvec!(f32::fact(&self.output)))
     }
@@ -8602,6 +9073,58 @@ mod tests {
                     let got = op.eval(&EvalContext::out_of_plan(), tvec!(input, b.clone().into_tvalue())).unwrap().remove(0);
                     assert_eq!(bits(&got), bits(&expect), "{kind:?} {sb:?} shared {shared}");
                     assert!(keep.is_none_or(|k| bits(&k) == bits(&a)), "a shared input was written to");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn amx_pointwise_matches_tract_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        for (w, h) in [(256usize, 144usize), (192, 112), (128, 80), (144, 256)] {
+            let mut sized = proto.clone();
+            retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (w, h)).unwrap();
+            let mut model = onnx_loader()
+                .model_for_proto_model(&sized)
+                .unwrap()
+                .with_input_fact(0, f32::fact([1, 3, h, w]).into())
+                .unwrap()
+                .into_optimized()
+                .unwrap();
+            let on_amx = model.nodes.iter().any(|n| n.op.info().unwrap().join(" ").contains("apple_amx_mmm_f32"));
+            let outlets: Vec<OutletId> = model.nodes.iter().filter(|n| n.op.name() == "OptMatMul").map(|n| OutletId::new(n.id, 0)).collect();
+            model.select_output_outlets(&outlets).unwrap();
+            let mut fast = model.clone();
+            let swapped = swap_in_amx_pointwise(&mut fast).unwrap();
+            eprintln!("{w}x{h}: {swapped} of {} matmuls swapped", outlets.len());
+            assert!((swapped > 0) == on_amx && ((w, h) != (256, 144) || !on_amx || swapped >= 20), "{w}x{h}: {swapped} swapped");
+            let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
+            let mut seed = 0x2545f4914f6cdd1du64;
+            for case in 0..5 {
+                let v: Vec<f32> = (0..3 * h * w)
+                    .map(|i| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        match case {
+                            0 => 0.0,
+                            1 => (seed % 1000) as f32 / 999.0,
+                            2 => if i % 7 == 0 { -0.0 } else { (seed as i32) as f32 / 2.0e9 },
+                            3 => (i % w) as f32 / w as f32,
+                            _ => (seed as i32) as f32 / 2.0e7,
+                        }
+                    })
+                    .collect();
+                let input = tract_ndarray::Array4::from_shape_vec((1, 3, h, w), v).unwrap().into_tensor();
+                let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
+                let b = fast_plan.run(tvec!(input.into())).unwrap();
+                for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                    assert_eq!(a.shape(), b.shape());
+                    let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+                    let (a, b) = (bits(a), bits(b));
+                    let first = a.iter().zip(&b).position(|(a, b)| a != b);
+                    assert!(first.is_none(), "{w}x{h} case {case}, matmul {i} differs first at {first:?}: {:?} {:?}", first.map(|f| f32::from_bits(a[f])), first.map(|f| f32::from_bits(b[f])));
                 }
             }
         }
