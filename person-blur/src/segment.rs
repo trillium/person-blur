@@ -178,6 +178,8 @@ impl SelfieSegmenter {
             #[cfg(target_arch = "aarch64")]
             use_amx_in_fast_spatial(&mut model)?;
             #[cfg(target_arch = "aarch64")]
+            use_amx_in_depthwise_hwc(&mut model)?;
+            #[cfg(target_arch = "aarch64")]
             swap_in_amx_pointwise(&mut model)?;
             let borrows = input_read_by_fast_spatial(&model)?;
             self.unit_output.insert((width, height), output_is_unit_sigmoid(&model)?);
@@ -1728,7 +1730,7 @@ fn swap_in_fast_depthwise_hwc(proto: &pb::ModelProto, model: &mut TypedModel) ->
         {
             continue;
         }
-        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow };
+        let op = FastDepthWiseHwc { output: o.to_vec(), c, ih, iw, kh, kw, sh, sw, pt, pl, oh, ow, amx: false };
         model.nodes[id].op = Box::new(op);
         swapped += 1;
     }
@@ -1763,6 +1765,38 @@ struct FastDepthWiseHwc {
     pl: usize,
     oh: usize,
     ow: usize,
+    /// Run on Apple's AMX unit (see [`use_amx_in_depthwise_hwc`]).
+    amx: bool,
+}
+
+/// Whether tract runs a matmul of the model on its Apple AMX kernel.
+#[cfg(target_arch = "aarch64")]
+fn tract_uses_amx(model: &TypedModel) -> bool {
+    use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
+    let on_amx = |op: &OptMatMul| op.mmm.len() == 1 && op.mmm[0].name().starts_with("apple_amx_mmm_f32");
+    model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx))
+}
+
+/// Moves the [`FastDepthWiseHwc`] nodes to AMX where tract uses it and the kernel has a tile
+/// there. A tile starts from `0.0 + bias`, so no bias may be -0.0. Returns how many it moved.
+#[cfg(target_arch = "aarch64")]
+fn use_amx_in_depthwise_hwc(model: &mut TypedModel) -> Result<usize> {
+    if !tract_uses_amx(model) {
+        return Ok(0);
+    }
+    let mut moved = 0;
+    for id in 0..model.nodes.len() {
+        let Some(op) = model.nodes[id].op_as::<FastDepthWiseHwc>().filter(|op| op.fits_amx()) else { continue };
+        let mut op = op.clone();
+        let Some(bias) = model.outlet_fact(model.nodes[id].inputs[2])?.konst.clone() else { continue };
+        if bias.try_as_plain_ram()?.as_slice::<f32>()?.iter().any(|b| b.to_bits() == (-0.0f32).to_bits()) {
+            continue;
+        }
+        op.amx = true;
+        model.nodes[id].op = Box::new(op);
+        moved += 1;
+    }
+    Ok(moved)
 }
 
 /// `P` output positions by `4 * V` channels: positions `ix0 + p * sw` (input column of kernel
@@ -1848,7 +1882,144 @@ impl FastDepthWiseHwc {
         }
     }
 
+    /// The tiles of [`FastDepthWiseHwc::run_amx`] are written for these kernels.
+    fn fits_amx(&self) -> bool {
+        self.c >= 16 && matches!((self.kw, self.sw), (3 | 5, 1 | 2))
+    }
+
+    /// [`FastDepthWiseHwc::run`] on AMX, one instruction per tap for 16 channels. Channels past
+    /// the last whole block, and interior columns past the last whole tile, are covered by a
+    /// block or tile that ends with them: it writes some outputs again, with the same values.
+    fn run_amx(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
+        let (c, ow) = (self.c, self.ow);
+        assert!(self.fits_amx() && x.len() == self.ih * self.iw * c && k.len() == self.kh * self.kw * c && b.len() == c && out.len() == self.oh * ow * c);
+        let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
+        let lo = (0..ow).find(|&ox| full(ox)).unwrap_or(ow);
+        let hi = (lo..ow).find(|&ox| !full(ox)).unwrap_or(ow);
+        // SAFETY: the op uses AMX only where tract does. Every read is of a tap inside the input
+        // (ky and kx ranges) and every write of an output, at the 16 channels from cb, which end
+        // at or below c. Nothing between set and clr returns or unwinds.
+        unsafe {
+            amx::set();
+            let mut cb = 0;
+            loop {
+                // Y7 holds the biases of the block throughout.
+                amx::op::<{ amx::LDY }>(b.as_ptr().add(cb) as u64 | 7 << 56);
+                for oy in 0..self.oh {
+                    let iy0 = (oy * self.sh) as isize - self.pt as isize;
+                    let ky = ((-iy0).max(0) as usize, (self.ih as isize - iy0).clamp(0, self.kh as isize) as usize);
+                    let from = x.as_ptr().add((iy0 + ky.0 as isize) as usize * self.iw * c + cb);
+                    let kp = k.as_ptr().add(ky.0 * self.kw * c + cb);
+                    let o = out.as_mut_ptr().add(oy * ow * c + cb);
+                    let rows = ky.1 - ky.0;
+                    for ox in (0..lo).chain(hi..ow) {
+                        self.amx_edge(from, kp, o.add(ox * c), ox, rows);
+                    }
+                    match (self.kw, self.sw) {
+                        (3, 1) => self.amx_row::<3, 1, 6, 8, 18>(from, kp, o, rows, (lo, hi)),
+                        (5, 1) => self.amx_row::<5, 1, 4, 8, 20>(from, kp, o, rows, (lo, hi)),
+                        (3, _) => self.amx_row::<3, 2, 3, 7, 9>(from, kp, o, rows, (lo, hi)),
+                        _ => self.amx_row::<5, 2, 2, 7, 10>(from, kp, o, rows, (lo, hi)),
+                    }
+                }
+                if cb + 16 >= c {
+                    break;
+                }
+                cb = (cb + 16).min(c - 16);
+            }
+            amx::clr();
+        }
+    }
+
+    /// 16 channels of output column `ox`, from the kernel columns that land inside the input.
+    /// `from` is column 0 of the first input row, `k` the kernel row that reads it.
+    #[inline(always)]
+    unsafe fn amx_edge(&self, from: *const f32, k: *const f32, out: *mut f32, ox: usize, rows: usize) {
+        unsafe {
+            let (kx0, kx1) = self.kx_range(ox);
+            let ix = (ox * self.sw + kx0).wrapping_sub(self.pl);
+            amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | 7 * 64);
+            for ky in 0..rows {
+                let xp = from.add((ky * self.iw).wrapping_add(ix).wrapping_mul(self.c) * (kx1 > kx0) as usize);
+                let kp = k.add((ky * self.kw + kx0) * self.c);
+                for i in 0..kx1.saturating_sub(kx0) {
+                    amx::op::<{ amx::LDX }>(xp.add(i * self.c) as u64);
+                    amx::op::<{ amx::LDY }>(kp.add(i * self.c) as u64);
+                    amx::op::<{ amx::FMA32 }>(amx::VECTOR);
+                }
+            }
+            amx::op::<{ amx::STZ }>(out as u64);
+        }
+    }
+
+    /// 16 channels of the output columns `lo..hi`, whose taps are all inside the input, in tiles
+    /// of `P` columns: per kernel row the `NX` input columns they read go to X, the `KW` weights
+    /// to Y, and then `NF = P * KW` multiply-adds follow, kernel column by kernel column.
+    #[inline(always)]
+    unsafe fn amx_row<const KW: usize, const SW: usize, const P: usize, const NX: usize, const NF: usize>(
+        &self,
+        from: *const f32,
+        k: *const f32,
+        out: *mut f32,
+        rows: usize,
+        (lo, hi): (usize, usize),
+    ) {
+        const { assert!(NX == (P - 1) * SW + KW && NX <= 8 && KW < 8 && NF == P * KW) };
+        unsafe {
+            let c = self.c;
+            if hi - lo < P {
+                for ox in lo..hi {
+                    self.amx_edge(from, k, out.add(ox * c), ox, rows);
+                }
+                return;
+            }
+            // Operands the compiler keeps in registers rather than building again per use.
+            let fmas: [u64; NF] = std::hint::black_box(std::array::from_fn(|i| {
+                let (kx, p) = ((i / P) as u64, i % P);
+                amx::VECTOR | (p as u64) << 20 | (((p * SW) as u64 + kx) * 64) << 10 | kx * 64
+            }));
+            // One pixel on in memory and one register on.
+            let step = (4 * c) as u64 + (1 << 56);
+            let mut ox = lo;
+            loop {
+                for p in 0..P as u64 {
+                    amx::op::<{ amx::FMA32 }>(amx::VECTOR | amx::SKIP_X | amx::SKIP_Z | p << 20 | 7 * 64);
+                }
+                let (mut xp, mut kp) = (from.add((ox * SW - self.pl) * c), k);
+                for _ in 0..rows {
+                    let mut at = xp as u64;
+                    for _ in 0..NX {
+                        amx::op::<{ amx::LDX }>(at);
+                        at = at.wrapping_add(step);
+                    }
+                    let mut at = kp as u64;
+                    for _ in 0..KW {
+                        amx::op::<{ amx::LDY }>(at);
+                        at = at.wrapping_add(step);
+                    }
+                    for f in fmas {
+                        amx::fma32(f);
+                    }
+                    xp = xp.wrapping_add(self.iw * c);
+                    kp = kp.wrapping_add(KW * c);
+                }
+                let mut at = out.add(ox * c) as u64;
+                for _ in 0..P {
+                    amx::op::<{ amx::STZ }>(at);
+                    at = at.wrapping_add(step);
+                }
+                if ox + P >= hi {
+                    break;
+                }
+                ox = (ox + P).min(hi - P);
+            }
+        }
+    }
+
     fn run(&self, x: &[f32], k: &[f32], b: &[f32], out: &mut [f32]) {
+        if self.amx {
+            return self.run_amx(x, k, b, out);
+        }
         // Output columns whose kernel columns are all inside the input.
         let full = |ox: usize| self.kx_range(ox) == (0, self.kw);
         let lo = (0..self.ow).find(|&ox| full(ox)).unwrap_or(self.ow);
@@ -2113,6 +2284,21 @@ mod amx {
                 op = const OP,
                 x = in(reg) operand,
                 options(nostack, preserves_flags),
+            );
+        }
+    }
+
+    /// `op::<FMA32>`, which touches no memory: operands held in local values stay in registers.
+    ///
+    /// # Safety
+    /// The processor has AMX and it is switched on.
+    #[inline(always)]
+    pub unsafe fn fma32(operand: u64) {
+        unsafe {
+            std::arch::asm!(
+                ".word (0x201000 + (12 << 5) + 0{x} - ((0{x} >> 4) * 6))",
+                x = in(reg) operand,
+                options(nomem, nostack, preserves_flags),
             );
         }
     }
@@ -5553,9 +5739,7 @@ impl FastSpatialConv {
 /// (see [`FastSpatialConv::compute_amx`]). Returns how many can.
 #[cfg(target_arch = "aarch64")]
 fn use_amx_in_fast_spatial(model: &mut TypedModel) -> Result<usize> {
-    use tract_onnx::tract_core::ops::matmul::optimized::OptMatMul;
-    let on_amx = |op: &OptMatMul| op.mmm.len() == 1 && op.mmm[0].name().starts_with("apple_amx_mmm_f32");
-    if !model.nodes.iter().any(|n| n.op_as::<OptMatMul>().is_some_and(on_amx)) {
+    if !tract_uses_amx(model) {
         return Ok(0);
     }
     let mut swapped = 0;
@@ -9645,6 +9829,11 @@ mod tests {
         model.select_output_outlets(&outlets).unwrap();
         let mut fast = model.clone();
         assert_eq!(swap_in_fast_depthwise_hwc(&sized, &mut fast).unwrap(), outlets.len());
+        let mut amx = fast.clone();
+        let (on_amx, moved) = (tract_uses_amx(&amx), use_amx_in_depthwise_hwc(&mut amx).unwrap());
+        eprintln!("{moved} of {} depthwise convs on AMX", outlets.len());
+        assert_eq!(moved, if on_amx { outlets.len() } else { 0 });
+        let amx_plan = amx.into_runnable().unwrap();
         let (tract_plan, fast_plan) = (model.into_runnable().unwrap(), fast.into_runnable().unwrap());
         let mut seed = 0x2545f4914f6cdd1du64;
         let n = 3 * 144 * 256;
@@ -9664,11 +9853,60 @@ mod tests {
                 .collect();
             let input = tract_ndarray::Array4::from_shape_vec((1, 3, 144, 256), v).unwrap().into_tensor();
             let a = tract_plan.run(tvec!(input.clone().into())).unwrap();
-            let b = fast_plan.run(tvec!(input.into())).unwrap();
+            let b = fast_plan.run(tvec!(input.clone().into())).unwrap();
+            let c = amx_plan.run(tvec!(input.into())).unwrap();
             for (i, (a, b)) in a.iter().zip(&b).enumerate() {
                 assert_eq!(a.shape(), b.shape());
                 let bits = |t: &Tensor| t.try_as_plain_ram().unwrap().as_slice::<f32>().unwrap().iter().map(|v| v.to_bits()).collect::<Vec<_>>();
                 assert!(bits(a) == bits(b), "case {case}, depthwise {i} differs");
+                assert!(bits(a) == bits(&c[i]), "case {case}, depthwise {i} differs on AMX");
+            }
+        }
+    }
+
+    /// Every AMX depthwise tile (3 and 5 wide, stride 1 and 2) against the NEON op, on channel
+    /// counts that end inside a block and on widths that end inside a tile or have none.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn depthwise_hwc_amx_matches_neon_to_the_bit() {
+        let proto = onnx_loader().proto_model_for_path(Path::new("assets/selfie_segmentation_landscape.onnx")).unwrap();
+        let mut sized = proto.clone();
+        retarget_decoder(&mut sized, native_input_size(&proto).unwrap(), (256, 144)).unwrap();
+        let model = onnx_loader()
+            .model_for_proto_model(&sized)
+            .unwrap()
+            .with_input_fact(0, f32::fact([1, 3, 144, 256]).into())
+            .unwrap()
+            .into_optimized()
+            .unwrap();
+        if !tract_uses_amx(&model) {
+            return;
+        }
+        let mut seed = 0x9e3779b9u32;
+        let mut values = |n: usize| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    if seed % 11 == 0 { 0.0 } else { (seed as f32 / u32::MAX as f32 - 0.5) * 7.0 }
+                })
+                .collect()
+        };
+        for (kh, kw, s, pad) in [(3, 3, 1, 1), (5, 5, 1, 2), (3, 3, 2, 1), (5, 5, 2, 2), (3, 3, 2, 0), (5, 3, 1, 1)] {
+            for c in [16, 24, 40, 64, 100] {
+                for (ih, iw) in [(9, 16), (6, 5), (11, 33), (7, 7)] {
+                    let (oh, ow) = ((ih + 2 * pad - kh) / s + 1, (iw + 2 * pad - kw) / s + 1);
+                    let mut op = FastDepthWiseHwc { output: vec![oh, ow, c], c, ih, iw, kh, kw, sh: s, sw: s, pt: pad, pl: pad, oh, ow, amx: false };
+                    assert!(op.fits_amx());
+                    let (x, k, b) = (values(ih * iw * c), values(kh * kw * c), values(c));
+                    let (mut neon, mut amx) = (vec![0f32; oh * ow * c], vec![f32::NAN; oh * ow * c]);
+                    op.run(&x, &k, &b, &mut neon);
+                    op.amx = true;
+                    op.run(&x, &k, &b, &mut amx);
+                    let first = neon.iter().zip(&amx).position(|(a, b)| a.to_bits() != b.to_bits());
+                    assert!(first.is_none(), "{kh}x{kw} stride {s} pad {pad}, {ih}x{iw}x{c}: differs first at {first:?}");
+                }
             }
         }
     }
