@@ -344,14 +344,17 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
   in steps of a few milliseconds, so it is read over a whole run), and the heat level before and after
   (`thermal_before`, `thermal_after`, the notify key `com.apple.system.thermalpressurelevel`, 0 normal).
   A run is disturbed when its threads waited for more than a quarter of their CPU time, kept under 80% of
-  its cycles on performance cores (checked only for a run that kept under 1.5 cores busy: the cpu
-  variant uses every core, efficiency cores included, by design), or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
+  its cycles on performance cores (checked only for an unpaced run that kept under 1.5 cores busy: the cpu
+  variant uses every core, efficiency cores included, by design, and a paced run that keeps a fifth of a
+  core busy sits on efficiency cores on a quiet Mac), or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
   twice, and never waits for a quiet Mac. A pair with a run still disturbed is left out of the frame
   times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
   use every run, since load only adds to them. Only unpaced runs are compared. The two limits are
   provisional: they come from quiet runs on an M4, and no loaded reading has separated from them yet
-  (busy loops at ordinary priority did not disturb the bench there), so they are to be set from the M1
-  Studio's quiet and loaded readings.
+  (busy loops at ordinary priority did not disturb the bench there). On the M1 Studio, 120 unpaced
+  baseline runs waited under 13% of their CPU time and sat on performance cores, so that variant
+  separates cleanly; the cpu variant's waits ran from 13% to 71% in one continuum, with 25% in the middle,
+  so its marks say "slower than the quietest runs", not "loaded". No idle Studio has been read yet.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then

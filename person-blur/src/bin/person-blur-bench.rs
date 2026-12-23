@@ -391,7 +391,9 @@ fn fastest_frames(laps: &[Option<Lap>], cycle: usize) -> Option<Fastest> {
 const WAITED_SHARE_MAX: f64 = 0.25;
 /// A run left the performance cores when less than this share of its cycles ran on them. Checked only
 /// for a run that kept under [`FEW_CORES`] cores busy: a run on every core uses the efficiency cores by
-/// design (the cpu variant read 53% to 60% on an M4 with 4 performance cores among 10).
+/// design (the cpu variant read 53% to 60% on an M4 with 4 performance cores among 10), and never for a
+/// paced run: the scheduler puts a run that keeps a fifth of a core busy on efficiency cores when the
+/// Mac is quiet (the paced GPU baseline read 3% to 4% on the Studio at a load average of 5).
 const P_CORE_PCT_MIN: f64 = 80.0;
 const FEW_CORES: f64 = 1.5;
 
@@ -402,13 +404,14 @@ fn disturbance(
     p_core_pct: Option<f64>,
     waited_share: Option<f64>,
     cores_busy: f64,
+    paced: bool,
     thermal: (Option<u32>, Option<u32>),
 ) -> Vec<&'static str> {
     let mut why = Vec::new();
     if waited_share.is_some_and(|w| w > WAITED_SHARE_MAX) {
         why.push("waited for a core");
     }
-    if cores_busy < FEW_CORES && p_core_pct.is_some_and(|p| p < P_CORE_PCT_MIN) {
+    if !paced && cores_busy < FEW_CORES && p_core_pct.is_some_and(|p| p < P_CORE_PCT_MIN) {
         why.push("left the performance cores");
     }
     if let (Some(before), Some(after)) = thermal {
@@ -525,7 +528,7 @@ fn run_variant(
     let disturbed = (p_core_pct.is_some() || waited_ms_per_frame.is_some() || thermal_after.is_some())
         .then(|| {
             let waited_share = waited_ms_per_frame.map(|w| w / (cpu * 1000.0 / frames.len() as f64));
-            disturbance(p_core_pct, waited_share, cpu / wall, (thermal_before, thermal_after))
+            disturbance(p_core_pct, waited_share, cpu / wall, !args.unpaced, (thermal_before, thermal_after))
         });
     let held_by_run = (snapshots.iter().map(|(_, f)| f.rgba.len()).sum::<usize>()
         + times.capacity() * 8
@@ -1060,15 +1063,18 @@ mod tests {
     #[test]
     fn a_run_is_disturbed_by_waiting_by_leaving_performance_cores_or_by_heat() {
         // One thread on an M4: 99.97% on performance cores, 0.039 of 2.0 ms CPU time waited.
-        assert!(disturbance(Some(99.97), Some(0.02), 0.7, (Some(0), Some(0))).is_empty());
-        assert_eq!(disturbance(Some(48.7), Some(0.02), 0.7, (Some(0), Some(0))), ["left the performance cores"]);
-        assert_eq!(disturbance(Some(99.9), Some(0.6), 0.7, (Some(0), Some(0))), ["waited for a core"]);
-        assert_eq!(disturbance(Some(99.9), Some(0.02), 0.7, (Some(0), Some(1))), ["heat level rose"]);
-        assert!(disturbance(Some(99.9), Some(0.02), 0.7, (Some(1), Some(0))).is_empty());
-        assert!(disturbance(None, None, 0.7, (None, None)).is_empty());
+        assert!(disturbance(Some(99.97), Some(0.02), 0.7, false, (Some(0), Some(0))).is_empty());
+        assert_eq!(disturbance(Some(48.7), Some(0.02), 0.7, false, (Some(0), Some(0))), ["left the performance cores"]);
+        assert_eq!(disturbance(Some(99.9), Some(0.6), 0.7, false, (Some(0), Some(0))), ["waited for a core"]);
+        assert_eq!(disturbance(Some(99.9), Some(0.02), 0.7, false, (Some(0), Some(1))), ["heat level rose"]);
+        assert!(disturbance(Some(99.9), Some(0.02), 0.7, false, (Some(1), Some(0))).is_empty());
+        assert!(disturbance(None, None, 0.7, false, (None, None)).is_empty());
         // The cpu variant on an M4: 10 threads, 53% on performance cores by design, not a disturbance.
-        assert!(disturbance(Some(53.0), Some(0.05), 9.5, (Some(0), Some(0))).is_empty());
-        assert_eq!(disturbance(Some(53.0), Some(2.1), 9.5, (Some(0), Some(0))), ["waited for a core"]);
+        assert!(disturbance(Some(53.0), Some(0.05), 9.5, false, (Some(0), Some(0))).is_empty());
+        assert_eq!(disturbance(Some(53.0), Some(2.1), 9.5, false, (Some(0), Some(0))), ["waited for a core"]);
+        // The paced GPU baseline on a quiet M1 Max Studio: 3.9% on performance cores at 0.19 cores busy.
+        assert!(disturbance(Some(3.9), Some(0.05), 0.19, true, (Some(0), Some(0))).is_empty());
+        assert_eq!(disturbance(Some(3.9), Some(0.6), 0.19, true, (Some(0), Some(0))), ["waited for a core"]);
     }
 
     fn run(cpu_ms_per_frame: f64, instr: f64, mask: f64, output: Option<f64>) -> RunResult {
