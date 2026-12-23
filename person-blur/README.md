@@ -351,7 +351,7 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
   times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
   use every run, since load only adds to them. Only unpaced runs are compared. The two limits are
   provisional: they come from quiet runs on an M4, and no loaded reading has separated from them yet
-  (busy loops at ordinary priority did not disturb the bench there). On the M1 Studio, unpaced baseline runs read well clear of both limits at a load average of 5 and of about 500 alike (waits under 13% of CPU time, on performance cores), so there its marks have not yet caught any load. The cpu variant's waits ran from 13% to 93% of CPU time in one continuum, with 25% in the middle, so its marks say "slower than the quietest runs", not "loaded". No idle Studio has been read yet.
+  (busy loops at ordinary priority did not disturb the bench there). On the M1 Studio, unpaced baseline runs read well clear of both limits at a load average of about 5 (waits under 13% of CPU time, on performance cores), and none of the 60 pairs at about 500 was marked, so there its marks have not yet caught any load. The cpu variant's waits ran from 13% to 93% of CPU time in one continuum, with 25% in the middle, so its marks say "slower than the quietest runs", not "loaded". No idle Studio has been read yet.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
