@@ -49,20 +49,23 @@ const TIMES = { faster: "faster", slower: "slower", same: "the same speed", unse
 /** What marked the runs of one variant: the reasons bench-ab kept in each run's `disturbed`. */
 export function disturbance({ runs = [], disturbed: pairs = 0, pairs: total = 0 }) {
   const reasons = new Set();
+  const replayReasons = new Set();
   let replayed = 0;
   for (const pair of runs) {
     for (const side of sides) {
       const run = pair[side];
       if (run?.replays) replayed += 1;
+      for (const reason of run?.replayed_for ?? []) replayReasons.add(reason);
       for (const reason of run?.disturbed ?? []) reasons.add(reason);
     }
   }
-  return { pairs, total, replayed, reasons: [...reasons] };
+  return { pairs, total, replayed, reasons: [...reasons], replayReasons: [...replayReasons] };
 }
 
-function disturbedText({ pairs, total, replayed, reasons }) {
-  if (pairs > 0) return `${pairs} of ${total} pairs still had a disturbed run after replays and were left out of the frame times (${reasons.join(", ")})`;
-  if (replayed > 0) return `${replayed} runs were disturbed (${reasons.join(", ")}) and played again clean`;
+function disturbedText({ pairs, total, replayed, reasons, replayReasons }) {
+  const again = replayed > 0 ? `${replayed} runs were disturbed (${replayReasons.join(", ")}) and played again` : "";
+  if (pairs > 0) return `${pairs} of ${total} pairs still had a disturbed run after replays and were left out of the frame times (${reasons.join(", ")})${again ? `; ${again}` : ""}`;
+  if (replayed > 0) return `${again} clean`;
   return "no run was disturbed by heat or waiting";
 }
 
@@ -75,14 +78,16 @@ export function comment(ab) {
     const work = workVerdict(variant);
     const disturbed = disturbance(variant);
     const time = TIMES[variant.verdict] ?? "unsettled";
+    const speed = time === "unsettled" ? "speed unsettled" : time;
+    const workWords = work.verdict === "not measured" ? "work not measured" : work.verdict;
     const countLine = work.verdict === "not measured"
       ? "the instruction counts are missing"
       : `${signed(work.change_pct)}, ${work.base.toFixed(2)} → ${work.head.toFixed(2)} M instructions per frame (${round1(work.margin_pct)}% margin, set by ${work.margin_pct > WORK_MARGIN_PCT ? "the spread between this side's passes" : "the loop's keep rule"})`;
     const timeLine = variant.time
-      ? `${signed(variant.time.change_pct)}${variant.time.range_pct ? ` (${variant.time.range_pct.map(signed).join(" to ")} across ${variant.pairs} pairs)` : ""}, ${variant.time.base.toFixed(2)} → ${variant.time.head.toFixed(2)} ms`
+      ? `${signed(variant.time.change_pct)}${variant.time.range_pct ? ` (${variant.time.range_pct.map(signed).join(" to ")} across ${variant.timed} timed of ${variant.pairs} pairs)` : ""}, ${variant.time.base.toFixed(2)} → ${variant.time.head.toFixed(2)} ms`
       : `no clean pair to time, of ${variant.pairs}`;
     lines.push(
-      `**${variant.variant}: ${work.verdict}, ${time}.**`,
+      `**${variant.variant}: ${workWords}, ${speed}.**`,
       "",
       `- Work: ${countLine}.`,
       `- Frame time, unpaced, fastest 5%: ${timeLine}.`,

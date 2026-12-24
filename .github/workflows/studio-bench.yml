@@ -134,14 +134,19 @@ jobs:
             started=$SECONDS
             sandboxed node scripts/bench-ab.mjs --base "$base" --head "$COMMIT" --out results "${ab[@]}"
             # The verdict first, then the table it comes from. Both are this run's own pairs: nothing
-            # stored from another day or Mac is compared.
-            sandboxed node scripts/studio-compare.mjs results > /dev/null
-            {
-              cat results/verdict.md
-              echo "Timed \`${COMMIT:0:7}\` in turn with \`${base:0:7}\` in $(( (SECONDS - started + 30) / 60 )) min. This informs and does not block the merge."
-              echo
-              cat results/ab.md
-            } > results/change.md
+            # stored from another day or Mac is compared. A branch cut before the verdict script
+            # existed has the old workflow's line and table.
+            if [ -f scripts/studio-compare.mjs ]; then
+              sandboxed node scripts/studio-compare.mjs results > /dev/null
+              {
+                cat results/verdict.md
+                echo "Timed \`${COMMIT:0:7}\` in turn with \`${base:0:7}\` in $(( (SECONDS - started + 30) / 60 )) min. This informs and does not block the merge."
+                echo
+                cat results/ab.md
+              } > results/change.md
+            else
+              { echo "Timed in turn with $base in $(( (SECONDS - started + 30) / 60 )) min:"; echo; cat results/ab.md; } > results/change.md
+            fi
           fi
 
       - name: Post the timings to the job summary

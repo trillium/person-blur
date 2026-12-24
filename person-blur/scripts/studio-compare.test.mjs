@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { compare } from "./bench-ab.mjs";
+import { compare, playInPairs } from "./bench-ab.mjs";
 import { comment, workVerdict } from "./studio-compare.mjs";
 
 const rounds = {};
@@ -41,7 +41,7 @@ test("main against itself reads the same work and is never faster or slower", ()
   for (const load of Object.keys(rounds)) {
     const variant = variantOf(load, "before", "before-again");
     assert.equal(workVerdict(variant).verdict, "the same work", load);
-    assert.match(comment({ results: [variant] }), /the same work, (the same speed|unsettled)\./, load);
+    assert.match(comment({ results: [variant] }), /the same work, (the same speed|speed unsettled)\./, load);
   }
 });
 
@@ -61,9 +61,26 @@ test("the comment names disturbed runs and pairs left out", () => {
   const pairs = Array.from({ length: 4 }, () => ({ base: run, head: hot }));
   const text = comment({ results: [{ variant: "baseline", ...compare(pairs), runs: pairs }] });
   assert.match(text, /4 of 4 pairs still had a disturbed run after replays.*\(heat rose\)/);
-  assert.match(text, /unsettled\./);
+  assert.match(text, /speed unsettled\./);
 });
 
 test("clean runs say that nothing disturbed them", () => {
   assert.match(comment({ results: [variantOf("idle", "before", "after")] }), /no run was disturbed by heat or waiting/);
+});
+
+test("a run replayed clean still tells what disturbed it, and the range counts only the pairs timed", () => {
+  const clean = rounds.idle[0].before;
+  const marked = { ...clean, disturbed: ["waited for a core", "heat rose"] };
+  let calls = 0;
+  const pairs = playInPairs((side) => (side === "base" && calls++ === 0 ? marked : clean));
+  const variant = { variant: "baseline", ...compare(pairs), runs: pairs };
+  const text = comment({ results: [variant] });
+  assert.match(text, /1 runs were disturbed \(waited for a core, heat rose\) and played again clean/);
+  assert.equal(variant.timed, pairs.length);
+  const left = [{ base: marked, head: clean }, ...pairs.slice(1)];
+  assert.equal(compare(left).timed, pairs.length - 1);
+});
+
+test("work with no counts says so in the heading", () => {
+  assert.match(comment({ results: [{ variant: "baseline", verdict: "unsettled", pairs: 0, time: null, instructions: null, runs: [] }] }), /\*\*baseline: work not measured, speed unsettled\.\*\*/);
 });
