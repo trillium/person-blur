@@ -79,6 +79,8 @@ test("a run replayed clean still tells what disturbed it, and the range counts o
   assert.equal(variant.timed, pairs.length);
   const left = [{ base: marked, head: clean }, ...pairs.slice(1)];
   assert.equal(compare(left).timed, pairs.length - 1);
+  const leftOut = comment({ results: [{ variant: "baseline", ...compare(left), runs: left }] });
+  assert.ok(leftOut.includes(`across ${pairs.length - 1} timed of ${pairs.length} pairs`), leftOut);
 });
 
 test("work with no counts says so in the heading", () => {
