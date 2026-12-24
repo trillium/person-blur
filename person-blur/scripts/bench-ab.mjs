@@ -96,7 +96,7 @@ export function compare(pairs) {
   const used = calm.filter(sameClock);
   const counts = (side) => pairs.map((pair) => pair[side].instructions_m_per_frame);
   const times = (side) => used.map((pair) => pair[side].fastest.frame_ms);
-  const result = { verdict: "unsettled", pairs: pairs.length, clock_differed: calm.length - used.length, disturbed: pairs.filter((pair) => SIDES.some((side) => disturbed(pair[side]))).length, paced: pairs.filter((pair) => SIDES.some((side) => pair[side].paced === true)).length, time: null, instructions: null };
+  const result = { verdict: "unsettled", pairs: pairs.length, timed: used.length, clock_differed: calm.length - used.length, disturbed: pairs.filter((pair) => SIDES.some((side) => disturbed(pair[side]))).length, paced: pairs.filter((pair) => SIDES.some((side) => pair[side].paced === true)).length, time: null, instructions: null };
   if (pairs.length > 0 && SIDES.every((side) => counts(side).every(Number.isFinite))) {
     // Other programs only ever add to a count, so each side's lowest is the closest to its own work.
     const [base, head] = SIDES.map((side) => Math.min(...counts(side)));
@@ -123,7 +123,12 @@ export function compare(pairs) {
 export function playInPairs(measureOnce, now = Date.now, minutes = MAX_MINUTES) {
   const measure = (side, pair) => {
     let run = measureOnce(side, pair);
-    for (let replay = 0; disturbed(run) && replay < MAX_REPLAYS; replay++) run = { ...measureOnce(side, pair), replays: replay + 1 };
+    // The replay replaces the marked run, so what marked it is kept beside it for the verdict's comment.
+    const earlier = new Set();
+    for (let replay = 0; disturbed(run) && replay < MAX_REPLAYS; replay++) {
+      run.disturbed.forEach((reason) => earlier.add(reason));
+      run = { ...measureOnce(side, pair), replays: replay + 1, replayed_for: [...earlier] };
+    }
     return run;
   };
   const pairs = [];

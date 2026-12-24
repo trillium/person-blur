@@ -111,11 +111,27 @@ runs update.
 Other work on that Mac moves the times in those tables (see [Noise](#noise)), so the summary gives the
 load average before the build.
 
-Above the tables it says whether the change made the library faster or slower, which that load does not
-decide: the job times the commit in turn with the code it changes
+Above the tables it gives a verdict on the change, which load does not decide: the job builds the commit
+and the code it changes, and plays the clip to each in turn
 ([Measuring on a busy machine](#measuring-on-a-busy-machine)). A branch is compared with the commit of
 `main` it started from, and `main` with its commit before. A change to nothing that the bench builds or
-plays is not timed. The verdict is a report, not a check: the job passes whatever it says.
+plays is not timed. `scripts/studio-compare.mjs` writes the verdict from that run's own pairs, three answers
+to a line each, and never compares with a number stored from another day or another Mac:
+
+- **Work**, from the M1's instructions per frame: *less work*, *more work* or *the same work*. A change
+  counts when it is at least 0.5% (the loop's keep rule) and more than how far each side's second-lowest count sits
+  above its lowest. Load only adds to a count, so the highest says how busy the Mac was once and the lowest pair
+  is the estimate: a side whose lowest count does not repeat needs a larger gain.
+- **Frame time**, unpaced: *faster*, *slower*, *the same speed* or *unsettled*, which `bench-ab` gives only when the range of the
+  pairs' changes lies clear of zero (or, for the same speed, within 2 points). Time can be unsettled while work
+  is decided, since the clock moves frame times and counts it does not.
+- **Disturbance**: whether heat or waiting for a core marked a run, how many were played again clean, and
+  how many pairs stayed marked and were left out of the frame times.
+
+A pull request's one comment, updated by each run, carries this verdict. The verdict is a report, not a
+check: the job passes whatever it says and it never blocks a merge. A change tuned in the cloud (the
+autoresearch loop's x86 count, or its arm64 filter below) needs this Studio comparison before it merges: the
+cloud count is a filter, and only this comment shows what the M1 does.
 
 Every pull request gets quick mode, which keeps the job to a few minutes and is what an autoresearch run waits on: only
 the in-turn timing of the GPU backend, at 150 frames a run, with no report tables. Its builds and crates
@@ -219,8 +235,9 @@ two, and a change is rejected only when the lowest of up to three counts of it i
 without the setup fail instead of skipping it.
 
 The count is a filter, not the score of record. It read PR 19 as 2.0% less work where the Studio
-read 6.5%, and it cannot model the matrix unit or Metal. The Studio comparison (Studio bench)
-confirms a kept change before it merges.
+read 6.5%, and it cannot model the matrix unit or Metal. The Studio comparison (Studio bench,
+its pull request comment) confirms a kept change before it merges: a change tuned in the cloud is not
+merged on the cloud's count alone.
 
 ## Tuning kit for pi-autoresearch
 
@@ -608,7 +625,7 @@ measures, retries a change that fails its guard, and has no keep margin or per-f
 neither share this loop's log nor hold its floor. The skill here is one page and does only this loop.
 
 ```sh
-node --test scripts/claude-experiment.test.ts scripts/claude-progress.test.mjs scripts/studio-verdict.test.mjs
+node --test scripts/claude-experiment.test.ts scripts/claude-progress.test.mjs scripts/studio-verdict.test.mjs scripts/studio-compare.test.mjs
 bash scripts/autoresearch-claude.test.sh       # the runner end to end, with a stand-in claude
 ```
 
