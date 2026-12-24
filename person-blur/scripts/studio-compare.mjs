@@ -86,7 +86,7 @@ export function comment(ab) {
     const workWords = work.verdict === "not measured" ? "work not measured" : work.verdict;
     const countLine = work.verdict === "not measured"
       ? "the instruction counts are missing"
-      : `${signed(work.change_pct)}, ${work.base.toFixed(2)} → ${work.head.toFixed(2)} M instructions per frame (${round1(work.margin_pct)}% margin, set by ${work.margin_pct > WORK_MARGIN_PCT ? "the spread between this side's passes" : "the loop's keep rule"})`;
+      : `${signed(work.change_pct)}, ${work.base.toFixed(2)} → ${work.head.toFixed(2)} M instructions per frame (${round1(work.margin_pct)}% margin, set by ${work.margin_pct > WORK_MARGIN_PCT ? "how far this side's second-lowest count sits above its lowest" : "the loop's keep rule"})`;
     const timeLine = variant.time
       ? `${signed(variant.time.change_pct)}${variant.time.range_pct ? ` (${variant.time.range_pct.map(signed).join(" to ")} across ${variant.timed} timed of ${variant.pairs} pairs)` : ""}, ${variant.time.base.toFixed(2)} → ${variant.time.head.toFixed(2)} ms`
       : `no clean pair to time, of ${variant.pairs}`;
