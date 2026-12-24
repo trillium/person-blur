@@ -87,6 +87,11 @@ note = "backend = cpu"
 backend = "cpu"
 
 [[variant]]
+name = "tract"
+note = "segmentation.runtime = tract: the model on tract on every system (the baseline's auto picks Core ML on a Mac)"
+segmentation.runtime = "tract"
+
+[[variant]]
 name = "coreml"
-note = "segmentation.runtime = coreml: the model on Core ML (Neural Engine), macOS only"
+note = "segmentation.runtime = coreml: the model on Core ML only, an error where it is missing (macOS only)"
 segmentation.runtime = "coreml"
