@@ -25,6 +25,14 @@ pub struct Usage {
     pub peak_bytes: u64,
     /// CPU energy billed to the process, in joules (`ri_energy_nj`); macOS only.
     pub energy_j: Option<f64>,
+    /// CPU cycles on performance cores (`ri_pcycles`); macOS on a real Mac only.
+    pub pcycles: Option<u64>,
+    /// Milliseconds the process's threads were runnable, running or waiting for a core
+    /// (`ri_runnable_time`); macOS only. The kernel counts it in a few milliseconds' steps.
+    pub runnable_ms: Option<f64>,
+    /// Milliseconds the process ran on a CPU, user and system (`ri_user_time` + `ri_system_time`);
+    /// macOS only.
+    pub cpu_ms: Option<f64>,
 }
 
 /// `ru_maxrss`: bytes on macOS, KiB on Linux.
@@ -46,9 +54,24 @@ fn peak_resident_bytes() -> u64 {
 /// energy counter that is filled on Apple silicon.
 #[cfg(target_os = "macos")]
 mod field {
+    pub const USER_TIME: usize = 0;
+    pub const SYSTEM_TIME: usize = 1;
     pub const PHYS_FOOTPRINT: usize = 7;
     pub const INSTRUCTIONS: usize = 29;
     pub const CYCLES: usize = 30;
+    pub const RUNNABLE_TIME: usize = 34;
+    pub const PCYCLES: usize = 39;
+}
+
+/// Milliseconds in one mach absolute-time unit: the time fields of `rusage_info_v6` count in them,
+/// and on Apple silicon a unit is 125/3 ns, not 1 ns.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // the libc crate points to mach2, which this crate does not otherwise need
+fn mach_unit_ms() -> Option<f64> {
+    let mut base = libc::mach_timebase_info { numer: 0, denom: 0 };
+    // SAFETY: mach_timebase_info only writes into the struct we pass.
+    let rc = unsafe { libc::mach_timebase_info(&mut base) };
+    (rc == 0 && base.denom != 0).then(|| base.numer as f64 / base.denom as f64 / 1e6)
 }
 
 #[cfg(target_os = "macos")]
@@ -73,13 +96,50 @@ pub fn read() -> Option<Usage> {
     let mut info: RusageInfoV6 = unsafe { std::mem::zeroed() };
     // SAFETY: the kernel writes at most size_of::<RusageInfoV6>() bytes for flavor 6.
     let rc = unsafe { libc::proc_pid_rusage(libc::getpid(), RUSAGE_INFO_V6, (&mut info as *mut RusageInfoV6).cast()) };
+    let unit = mach_unit_ms();
+    let ms = |units: u64| unit.map(|u| units as f64 * u);
     (rc == 0).then(|| Usage {
+        pcycles: counter(info.before[field::PCYCLES]),
+        runnable_ms: ms(info.before[field::RUNNABLE_TIME]),
+        cpu_ms: ms(info.before[field::USER_TIME] + info.before[field::SYSTEM_TIME]),
         instructions: counter(info.before[field::INSTRUCTIONS]),
         cycles: counter(info.before[field::CYCLES]),
         footprint_bytes: info.before[field::PHYS_FOOTPRINT],
         peak_bytes: peak_resident_bytes(),
         energy_j: Some(info.energy_nj as f64 / 1e9),
     })
+}
+
+/// The system's heat level, from the notify key `com.apple.system.thermalpressurelevel`: 0 is
+/// normal, and a higher number is the system asking programs to do less. Needs no administrator
+/// rights. `None` off macOS or when the key cannot be read.
+#[cfg(target_os = "macos")]
+pub fn thermal_level() -> Option<u32> {
+    use std::ffi::c_char;
+    extern "C" {
+        fn notify_register_check(name: *const c_char, token: *mut libc::c_int) -> u32;
+        fn notify_get_state(token: libc::c_int, state: *mut u64) -> u32;
+        fn notify_cancel(token: libc::c_int) -> u32;
+    }
+    const NOTIFY_STATUS_OK: u32 = 0;
+    let mut token: libc::c_int = 0;
+    let mut state: u64 = 0;
+    // SAFETY: the name is a NUL-terminated string and both out-pointers are valid for writes.
+    let level = unsafe {
+        let key = c"com.apple.system.thermalpressurelevel";
+        if notify_register_check(key.as_ptr(), &mut token) != NOTIFY_STATUS_OK {
+            return None;
+        }
+        let ok = notify_get_state(token, &mut state) == NOTIFY_STATUS_OK;
+        notify_cancel(token);
+        ok.then_some(state as u32)
+    };
+    level
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn thermal_level() -> Option<u32> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -95,6 +155,9 @@ pub fn read() -> Option<Usage> {
         footprint_bytes: resident * page.max(0) as u64,
         peak_bytes: peak_resident_bytes(),
         energy_j: None,
+        pcycles: None,
+        runnable_ms: None,
+        cpu_ms: None,
     })
 }
 
@@ -211,6 +274,70 @@ mod tests {
         let grown = b.footprint_bytes.saturating_sub(a.footprint_bytes);
         assert!(grown >= 200 << 20, "footprint grew by only {grown} bytes after touching 256 MiB");
         assert!(b.energy_j.unwrap() >= a.energy_j.unwrap());
+    }
+
+    /// Spins `threads` threads for `seconds` and returns the process's readings before and after.
+    #[cfg(target_os = "macos")]
+    fn spin(threads: usize, seconds: f64) -> (Usage, Usage) {
+        let a = read().unwrap();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(seconds);
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut acc = 1u64;
+                    while std::time::Instant::now() < end {
+                        for i in 0..10_000u64 {
+                            acc = std::hint::black_box(acc.wrapping_mul(31).wrapping_add(i));
+                        }
+                    }
+                    acc
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        (a, read().unwrap())
+    }
+
+    /// Intent: a run is marked disturbed when it waited for a core, so the wait must grow when threads
+    /// outnumber cores, and the time units that the 0.5 ms limit rests on must be right. Nothing here
+    /// bounds what a busy Mac does to the lone thread, so load cannot fail it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn waiting_follows_oversubscription_and_times_are_in_milliseconds() {
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let rusage_cpu_ms = || {
+            let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: getrusage only writes into the struct we pass.
+            unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+            let tv = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+            tv(usage.ru_utime) + tv(usage.ru_stime)
+        };
+        let before = rusage_cpu_ms();
+        let (a, b) = spin(1, 1.5);
+        let kernel_ms = rusage_cpu_ms() - before;
+        let counted_ms = b.cpu_ms.unwrap() - a.cpu_ms.unwrap();
+        // getrusage counts in microseconds, the mach unit is 125/3 ns: an unconverted count is 40 times off.
+        assert!((counted_ms - kernel_ms).abs() < 0.1 * kernel_ms + 100.0, "{counted_ms} ms counted, {kernel_ms} ms by getrusage");
+        // The thread was runnable for the whole spin, whatever else the Mac was doing.
+        let runnable_ms = b.runnable_ms.unwrap() - a.runnable_ms.unwrap();
+        assert!(runnable_ms >= 1400.0, "runnable for only {runnable_ms} ms of a 1500 ms spin");
+
+        let (a, b) = spin(cores * 3, 1.5);
+        let runnable = b.runnable_ms.unwrap() - a.runnable_ms.unwrap();
+        let waited = runnable - (b.cpu_ms.unwrap() - a.cpu_ms.unwrap());
+        // Three threads for every core: at most a third of each thread's time can be on a core.
+        assert!(waited / runnable > 0.5, "the crowd waited only {waited} of {runnable} ms");
+        let p = (b.pcycles.unwrap() - a.pcycles.unwrap()) as f64 / (b.cycles.unwrap() - a.cycles.unwrap()) as f64;
+        assert!((0.0..=1.0).contains(&p), "performance-core share {p}");
+    }
+
+    /// Intent: the bench reads the heat level before and after each run; 0 is normal on a cool Mac.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn heat_level_is_readable() {
+        assert!(thermal_level().is_some_and(|level| level < 4), "{:?}", thermal_level());
     }
 
     /// Intent: the bench reports memory growth and peak memory on Linux, so

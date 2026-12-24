@@ -337,10 +337,25 @@ node scripts/bench-ab.mjs --base main --head HEAD --out results
 - Each run records the clock of those fastest frames (cycles over CPU time), and a pair whose two clocks
   differ by more than 2% is left out. Linux and virtual machines report no clock, so there every pair
   counts.
+- On a Mac each run says whether it was disturbed (`disturbed` in `results.json`, empty when clean), from
+  three readings that need no administrator rights: the share of its cycles on performance cores
+  (`p_core_pct`, `ri_pcycles` over `ri_cycles`), the time per frame its threads waited for a core
+  (`waited_ms_per_frame`: `ri_runnable_time` minus CPU time, in mach time units, which the kernel counts
+  in steps of a few milliseconds, so it is read over a whole run), and the heat level before and after
+  (`thermal_before`, `thermal_after`, the notify key `com.apple.system.thermalpressurelevel`, 0 normal).
+  A run is disturbed when its threads waited for more than a quarter of their CPU time, kept under 80% of
+  its cycles on performance cores (checked only for an unpaced run that kept under 1.5 cores busy: the cpu
+  variant uses every core, efficiency cores included, by design, and a paced run that keeps a fifth of a
+  core busy sits on efficiency cores on a quiet Mac), or saw the heat level rise. `bench-ab` plays a disturbed run again at once, up to
+  twice, and never waits for a quiet Mac. A pair with a run still disturbed is left out of the frame
+  times and counted in the table, so a comparison with too few clean pairs is `unsettled`; counts still
+  use every run, since load only adds to them. Only unpaced runs are compared. The two limits are
+  provisional: they come from quiet runs on an M4, and no loaded reading has separated from them yet
+  (busy loops at ordinary priority did not disturb the bench there). On the M1 Studio, unpaced baseline runs read well clear of both limits at a load average of about 5 (waits under 13% of CPU time, on performance cores), and none of the 60 pairs at about 500 was marked, so there its marks have not yet caught any load. The cpu variant's waits ran from 13% to 93% of CPU time in one continuum, with 25% in the middle, so its marks say "slower than the quietest runs", not "loaded". No idle Studio has been read yet.
 - The result is the median change over at least 12 pairs, with the range that holds it at 99.8%
   confidence. It is `faster` or `slower` when that range lies on one side of zero and the median is at
   least 1%, and `same` when the median is under 1% and the range is at most 2 points wide. Until then
-  more pairs follow, up to 60 pairs or 20 minutes, and after that it is `unsettled`, which decides
+  more pairs follow, up to 60 pairs or 20 minutes (`--minutes`; pull request quick runs and autoresearch tries pass 8, to end inside their 15-minute job), and after that it is `unsettled`, which decides
   nothing.
 
 So load costs pairs rather than the answer. Each row is 4,000 comparisons drawn from 24 recorded rounds
