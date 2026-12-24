@@ -7,8 +7,8 @@
 //
 // Three answers, each from this run's own pairs and never from a number stored on another day or Mac:
 //   work       less work, more work or the same: M instructions per frame, base against head. A change
-//              counts only when it exceeds WORK_MARGIN_PCT and the spread of that side's counts across the
-//              pairs, so a run that load made noisy needs a larger gain to count.
+//              counts only when it exceeds WORK_MARGIN_PCT and how far each side's second-lowest count sits above
+//              its lowest, so a side whose lowest count does not repeat needs a larger gain to count.
 //   time       faster, slower, the same speed or unsettled: bench-ab's verdict on unpaced frame times,
 //              given only when the pairs agree on it.
 //   disturbed  whether heat or waiting for a core marked any run.
@@ -24,12 +24,16 @@ const sides = ["base", "head"];
 const round1 = (n) => n.toFixed(1);
 const signed = (pct) => `${pct > 0 ? "+" : ""}${pct.toFixed(1)}%`;
 
-/** Percent between the lowest and highest count a side showed across the pairs. */
+/**
+ * Percent between each side's lowest and second-lowest count across the pairs, the larger of the two.
+ * Load only ever adds to a count, so the lowest is the estimate and how far the next one sits above it says
+ * how well it repeats; the highest count says only how loaded the Mac was once (one Studio run's read 25%).
+ */
 function countSpreadPct(runs) {
   return Math.max(
     ...sides.map((side) => {
-      const counts = runs.map((pair) => pair[side]?.instructions_m_per_frame).filter(Number.isFinite);
-      return counts.length === 0 ? 0 : (Math.max(...counts) / Math.min(...counts) - 1) * 100;
+      const counts = runs.map((pair) => pair[side]?.instructions_m_per_frame).filter(Number.isFinite).sort((x, y) => x - y);
+      return counts.length < 2 ? 0 : (counts[1] / counts[0] - 1) * 100;
     }),
   );
 }

@@ -50,6 +50,16 @@ test("a gain inside the spread of a side's own passes is not less work", () => {
   assert.equal(workVerdict(noisy).verdict, "the same work");
 });
 
+test("one count that load raised does not hide a real gain", () => {
+  const side = (counts) => counts.map((count) => ({ instructions_m_per_frame: count }));
+  const base = side([48.0, 48.1, 60.0, 48.05]);
+  const head = side([44.9, 45.0, 56.0, 44.95]);
+  const runs = base.map((run, i) => ({ base: run, head: head[i] }));
+  const work = workVerdict({ instructions: { base: 48.0, head: 44.9, change_pct: -6.46 }, runs });
+  assert.equal(work.verdict, "less work");
+  assert.ok(work.margin_pct < 1, `${work.margin_pct}`);
+});
+
 test("missing counts are not measured, never the same", () => {
   assert.equal(workVerdict({ instructions: null, runs: [] }).verdict, "not measured");
   assert.match(comment({ results: [{ variant: "baseline", verdict: "unsettled", pairs: 0, time: null, instructions: null, runs: [] }] }), /instruction counts are missing/);

@@ -119,8 +119,9 @@ plays is not timed. `scripts/studio-compare.mjs` writes the verdict from that ru
 to a line each, and never compares with a number stored from another day or another Mac:
 
 - **Work**, from the M1's instructions per frame: *less work*, *more work* or *the same work*. A change
-  counts when it is at least 0.5% (the loop's keep rule) and more than the spread of that side's counts across
-  its pairs, which load widens.
+  counts when it is at least 0.5% (the loop's keep rule) and more than how far each side's second-lowest count sits
+  above its lowest. Load only adds to a count, so the highest says how busy the Mac was once and the lowest pair
+  is the estimate: a side whose lowest count does not repeat needs a larger gain.
 - **Frame time**, unpaced: *faster*, *slower*, *the same speed* or *unsettled*, which `bench-ab` gives only when the range of the
   pairs' changes lies clear of zero (or, for the same speed, within 2 points). Time can be unsettled while work
   is decided, since the clock moves frame times and counts it does not.
