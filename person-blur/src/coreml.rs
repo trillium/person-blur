@@ -45,6 +45,19 @@ pub struct CoreMlSegmenter {
     fallback: SelfieSegmenter,
     /// The `.mlmodelc` compiled at load, removed on drop. `None` when a compiled model was given.
     compiled: Option<PathBuf>,
+    /// Move to tract for good if a Core ML run fails (`runtime = "auto"`), rather than return
+    /// the error (`runtime = "coreml"`).
+    fall_back_on_error: bool,
+    /// A run failed and every later frame goes to tract.
+    failed: bool,
+}
+
+/// Why filling Core ML's input did not finish.
+enum FillError {
+    /// Core ML's buffer was not usable; the caller's fill was not called.
+    CoreMl(anyhow::Error),
+    /// The caller's fill failed.
+    Caller(anyhow::Error),
 }
 
 // SAFETY: the Core ML objects are owned by this segmenter alone and used through `&mut self`,
@@ -73,8 +86,10 @@ fn units(u: ComputeUnits) -> MLComputeUnits {
 
 impl CoreMlSegmenter {
     /// Loads `package` (an `.mlpackage`, `.mlmodel` or compiled `.mlmodelc`) for Core ML and
-    /// `onnx` for tract, which runs any size the package was not converted for.
-    pub fn load(package: &Path, compute_units: ComputeUnits, onnx: &Path) -> Result<CoreMlSegmenter> {
+    /// `onnx` for tract, which runs any size the package was not converted for. With
+    /// `fall_back_on_error`, a failed Core ML run moves the model to tract for good, with one
+    /// message on stderr; without it the error is returned.
+    pub fn load(package: &Path, compute_units: ComputeUnits, onnx: &Path, fall_back_on_error: bool) -> Result<CoreMlSegmenter> {
         let fallback = SelfieSegmenter::load(onnx)?;
         let url = file_url(package)?;
         let (url, compiled) = if package.extension().is_some_and(|e| e == "mlmodelc") {
@@ -123,6 +138,8 @@ impl CoreMlSegmenter {
             size,
             fallback,
             compiled,
+            fall_back_on_error,
+            failed: false,
         })
     }
 
@@ -131,27 +148,39 @@ impl CoreMlSegmenter {
         self.size
     }
 
-    fn run(&mut self, fill: &mut dyn FnMut(&mut [f32]) -> Result<()>) -> Result<Mask> {
+    fn uses_core_ml(&self, width: usize, height: usize) -> bool {
+        !self.failed && (width, height) == self.size
+    }
+
+    /// Writes the next input into Core ML's own buffer through `fill`.
+    fn fill_input(&self, fill: &mut dyn FnMut(&mut [f32]) -> Result<()>) -> std::result::Result<(), FillError> {
         let (w, h) = self.size;
         let n = w * h * 3;
         let fill = RefCell::new(fill);
-        let result: RefCell<Result<()>> = RefCell::new(Ok(()));
+        let result: RefCell<std::result::Result<(), FillError>> =
+            RefCell::new(Err(FillError::CoreMl(anyhow::anyhow!("Core ML did not hand over its input buffer"))));
         let block = StackBlock::new(|bytes: NonNull<c_void>, len: NSInteger, strides: NonNull<NSArray<NSNumber>>| {
             // SAFETY: Core ML passes the live strides array for the duration of the call.
             let strides = strides_of(unsafe { strides.as_ref() });
             let r = if strides != [n as isize, (w * h) as isize, w as isize, 1] || (len as usize) < n * 4 {
-                Err(anyhow::anyhow!("Core ML input buffer is not contiguous float32: strides {strides:?}, {len} bytes"))
+                Err(FillError::CoreMl(anyhow::anyhow!(
+                    "Core ML input buffer is not contiguous float32: strides {strides:?}, {len} bytes"
+                )))
             } else {
                 // SAFETY: the buffer holds `len` >= 4n bytes of float32, writable inside this
                 // block, and nothing else touches it until the block returns.
                 let slice = unsafe { std::slice::from_raw_parts_mut(bytes.as_ptr().cast::<f32>(), n) };
-                (fill.borrow_mut())(slice)
+                (fill.borrow_mut())(slice).map_err(FillError::Caller)
             };
             *result.borrow_mut() = r;
         });
         unsafe { self.input.getMutableBytesWithHandler(&block) };
-        result.into_inner()?;
+        result.into_inner()
+    }
 
+    /// Runs the model on the input buffer as it stands.
+    fn predict(&self) -> Result<Mask> {
+        let (w, h) = self.size;
         autoreleasepool(|_| {
             let provider = ProtocolObject::from_ref(&*self.provider);
             let out = unsafe { self.model.predictionFromFeatures_error(provider) }.map_err(ns_error)?;
@@ -159,6 +188,33 @@ impl CoreMlSegmenter {
             let array = unsafe { value.multiArrayValue() }.context("Core ML output is not a multiarray")?;
             read_mask(&array, w, h)
         })
+    }
+
+    /// A copy of the input buffer, so tract can take over a frame that Core ML failed on.
+    fn input_copy(&self) -> Result<Vec<f32>> {
+        let n = self.size.0 * self.size.1 * 3;
+        let out: RefCell<Result<Vec<f32>>> = RefCell::new(Err(anyhow::anyhow!("Core ML did not hand over its input buffer")));
+        let block = StackBlock::new(|bytes: NonNull<c_void>, len: NSInteger| {
+            *out.borrow_mut() = if (len as usize) < n * 4 {
+                Err(anyhow::anyhow!("Core ML input buffer is {len} bytes, expected {}", n * 4))
+            } else {
+                // SAFETY: the buffer holds at least 4n bytes of float32 during the block.
+                Ok(unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<f32>(), n) }.to_vec())
+            };
+        });
+        unsafe { self.input.getBytesWithHandler(&block) };
+        out.into_inner()
+    }
+
+    /// Records a Core ML failure: with `fall_back_on_error`, says so once and moves every later
+    /// frame to tract; otherwise returns the error.
+    fn give_up(&mut self, e: anyhow::Error) -> Result<()> {
+        if !self.fall_back_on_error {
+            return Err(e);
+        }
+        eprintln!("person-blur: Core ML failed ({e:#}); running the model on tract from now on");
+        self.failed = true;
+        Ok(())
     }
 }
 
@@ -171,19 +227,25 @@ impl Drop for CoreMlSegmenter {
 }
 
 impl Segmenter for CoreMlSegmenter {
-    fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
-        if (width, height) != self.size {
-            return self.fallback.segment(rgb, width, height);
+    fn runtime(&self, width: usize, height: usize) -> &'static str {
+        if self.uses_core_ml(width, height) {
+            "coreml"
+        } else {
+            "tract"
         }
+    }
+
+    fn segment(&mut self, rgb: &[f32], width: usize, height: usize) -> Result<Mask> {
         ensure!(rgb.len() == width * height * 3, "segmentation input has the wrong size");
-        self.run(&mut |dst| {
+        let mut copy = |dst: &mut [f32]| {
             dst.copy_from_slice(rgb);
             Ok(())
-        })
+        };
+        self.segment_filled(width, height, &mut copy)
     }
 
     fn segment_owned(&mut self, rgb: Vec<f32>, width: usize, height: usize) -> Result<Mask> {
-        if (width, height) != self.size {
+        if !self.uses_core_ml(width, height) {
             return self.fallback.segment_owned(rgb, width, height);
         }
         self.segment(&rgb, width, height)
@@ -196,10 +258,27 @@ impl Segmenter for CoreMlSegmenter {
         height: usize,
         fill: &mut dyn FnMut(&mut [f32]) -> Result<()>,
     ) -> Result<Mask> {
-        if (width, height) != self.size {
+        if !self.uses_core_ml(width, height) {
             return self.fallback.segment_filled(width, height, fill);
         }
-        self.run(fill)
+        match self.fill_input(fill) {
+            Ok(()) => {}
+            Err(FillError::Caller(e)) => return Err(e),
+            Err(FillError::CoreMl(e)) => {
+                // `fill` has not run, so tract can take this frame from the start.
+                self.give_up(e)?;
+                return self.fallback.segment_filled(width, height, fill);
+            }
+        }
+        match self.predict() {
+            Ok(mask) => Ok(mask),
+            Err(e) => {
+                self.give_up(e)?;
+                // `fill` has run, so tract takes what it wrote rather than calling it twice.
+                let rgb = self.input_copy()?;
+                self.fallback.segment_owned(rgb, width, height)
+            }
+        }
     }
 }
 

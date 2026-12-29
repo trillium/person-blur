@@ -13,6 +13,8 @@ model_path = "assets/selfie_segmentation_landscape.onnx"
 long_side = 256
 every_n_frames = 1
 temporal_alpha = 0.6
+# The loop tunes the tract path, so it stays on tract where the default (auto) would pick Core ML.
+runtime = "tract"
 
 [base.blur]
 scale = "half"
